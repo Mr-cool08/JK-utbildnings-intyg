@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote_plus
 
 from sqlalchemy import (
+    Boolean,
     Column,
     Date,
     DateTime,
@@ -25,6 +26,7 @@ from sqlalchemy import (
     case,
     create_engine as sqlalchemy_create_engine,
     event,
+    false,
     func,
     insert,
     inspect,
@@ -88,6 +90,7 @@ user_pdfs_table = Table(
     Column("id", Integer, primary_key=True),
     Column("personnummer", String, nullable=False, index=True),
     Column("filename", String, nullable=False),
+    Column("original_filename", Boolean, nullable=False, server_default=false()),
     Column("content", LargeBinary, nullable=False),
     Column("categories", String, nullable=False, server_default=""),
     Column("note", String, nullable=False, server_default=""),
@@ -1513,6 +1516,18 @@ def _migration_0023_migrate_legacy_course_categories(conn: Connection) -> None:
         )
 
 
+def _migration_0024_mark_original_pdf_filenames(conn: Connection) -> None:
+    # Befintliga intyg kan ha tidsstämpeln kvar i filnamnet.
+    inspector = inspect(conn)
+    if user_pdfs_table.name not in inspector.get_table_names():
+        return
+    columns = {column["name"] for column in inspector.get_columns(user_pdfs_table.name)}
+    if "original_filename" not in columns:
+        conn.execute(
+            text("ALTER TABLE user_pdfs ADD COLUMN original_filename BOOLEAN DEFAULT FALSE NOT NULL")
+        )
+
+
 MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0001_companies", _migration_0001_companies),
     ("0002_remove_phone_columns", _migration_0002_remove_phone_columns),
@@ -1573,6 +1588,7 @@ MIGRATIONS: List[Tuple[str, MigrationFn]] = [
         "0023_migrate_legacy_course_categories",
         _migration_0023_migrate_legacy_course_categories,
     ),
+    ("0024_mark_original_pdf_filenames", _migration_0024_mark_original_pdf_filenames),
 ]
 
 

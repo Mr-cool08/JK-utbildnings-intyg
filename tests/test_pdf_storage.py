@@ -6,12 +6,14 @@ from __future__ import annotations
 from datetime import date, datetime
 from types import SimpleNamespace
 
+import pytest
 from sqlalchemy import event, select
 from sqlalchemy.dialects import sqlite
 from sqlalchemy.exc import OperationalError
 
 import functions
 from course_categories import COURSE_CATEGORIES
+from functions.pdf_storage import DuplicatePdfFilenameError
 
 
 def _personnummer_hash(personnummer: str) -> str:
@@ -127,6 +129,7 @@ def test_get_user_pdfs_retries_once_after_operational_error(monkeypatch):
         personnummer=pnr_hash,
         id=7,
         filename="retry.pdf",
+        original_filename=False,
         categories="truck,hlr",
         uploaded_at=expected_uploaded_at,
     )
@@ -167,6 +170,7 @@ def test_get_user_pdfs_retries_once_after_operational_error(monkeypatch):
         {
             "id": 7,
             "filename": "retry.pdf",
+            "original_filename": False,
             "categories": ["truck", "hlr"],
             "uploaded_at": expected_uploaded_at,
             "note": "",
@@ -279,8 +283,35 @@ def test_update_user_pdf_metadata_updates_only_editable_fields(empty_db):
 
     assert updated_row is not None
     assert updated_row.filename == "nytt_intyg.pdf"
+    assert updated_row.original_filename is True
     assert updated_row.note == "Ny anteckning"
     assert updated_row.expires_on is None
     assert updated_row.categories == original_row.categories
     assert updated_row.content == original_content
     assert updated_row.uploaded_at == original_row.uploaded_at
+
+
+def test_metadata_update_rejects_rename_to_existing_filename(empty_db):
+    pnr = "9001011234"
+    pnr_hash = _personnummer_hash(pnr)
+    first_id = functions.store_pdf_blob(pnr_hash, "first.pdf", b"%PDF-1.4 first")
+    functions.store_pdf_blob(pnr_hash, "second.pdf", b"%PDF-1.4 second")
+
+    with pytest.raises(DuplicatePdfFilenameError):
+        functions.update_user_pdf_metadata(pnr, first_id, "second.pdf", "Ny anteckning", None)
+
+    stored = functions.get_pdf_metadata(pnr_hash, first_id)
+    assert stored["filename"] == "first.pdf"
+    assert stored["note"] == ""
+
+
+def test_metadata_update_keeps_existing_duplicate_editable(empty_db):
+    pnr = "9001011234"
+    pnr_hash = _personnummer_hash(pnr)
+    first_id = functions.store_pdf_blob(pnr_hash, "same.pdf", b"%PDF-1.4 first")
+    functions.store_pdf_blob(pnr_hash, "same.pdf", b"%PDF-1.4 second")
+
+    assert functions.update_user_pdf_metadata(pnr, first_id, "same.pdf", "Ny anteckning", None)
+    stored = functions.get_pdf_metadata(pnr_hash, first_id)
+    assert stored["note"] == "Ny anteckning"
+    assert stored["original_filename"] is False

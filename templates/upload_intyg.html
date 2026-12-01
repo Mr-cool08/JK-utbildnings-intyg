@@ -28,7 +28,7 @@
             enctype="multipart/form-data"
             class="upload-form"
             id="userUploadForm"
-            data-redirect-url="{{ url_for('dashboard') }}"
+            data-filename-check-url="{{ url_for('user_upload_filename_check_route') }}"
         >
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <div class="form-field">
@@ -47,7 +47,12 @@
             </div>
             <div class="form-field">
                 <label for="note">Anteckning</label>
-                <textarea id="note" name="note" maxlength="300" rows="4" placeholder="Valfritt"></textarea>
+                <textarea id="note" name="note" rows="4" placeholder="Valfritt"
+                    data-max-chars="{{ max_note_chars }}" aria-describedby="noteLength noteLengthError"></textarea>
+                <p id="noteLength" class="form-help">0 av {{ max_note_chars }} tecken</p>
+                <p id="noteLengthError" class="message error" role="alert" hidden>
+                    Anteckningen får vara högst {{ max_note_chars }} tecken.
+                </p>
             </div>
             <div class="form-field">
                 <label for="expiry_mode">Utgångsdatum</label>
@@ -144,6 +149,7 @@
 (() => {
   const form = document.getElementById("userUploadForm");
   const certificateInput = document.getElementById("certificate");
+  const noteInput = document.getElementById("note");
   const expiryModeSelect = document.getElementById("expiry_mode");
   const expiryFields = {
     date: {
@@ -158,12 +164,15 @@
       ],
     },
   };
-  if (!form || !certificateInput) {
+  if (!form || !certificateInput || !noteInput) {
     return;
   }
 
   const maxBytes = Number(certificateInput.dataset.maxBytes || 0);
   const maxMb = certificateInput.dataset.maxMb || "100";
+  const maxNoteChars = Number(noteInput.dataset.maxChars);
+  const noteLength = document.getElementById("noteLength");
+  const noteLengthError = document.getElementById("noteLengthError");
   const submitButton = document.getElementById("uploadSubmitButton");
   const submitLabel = document.getElementById("uploadSubmitLabel");
   const progressSection = document.getElementById("uploadProgress");
@@ -174,7 +183,6 @@
   const progressDetail = document.getElementById("uploadProgressDetail");
   const progressError = document.getElementById("uploadProgressError");
   const progressAssistive = document.getElementById("uploadProgressAssistive");
-  const fallbackRedirect = form.dataset.redirectUrl || "/dashboard";
   const formControls = Array.from(
     form.querySelectorAll("input, select, textarea, button")
   );
@@ -217,6 +225,19 @@
     }
 
     certificateInput.setCustomValidity("");
+  }
+
+  function validateNote() {
+    const count = Array.from(noteInput.value).length;
+    const isValid = count <= maxNoteChars;
+    noteLength.textContent = `${count} av ${maxNoteChars} tecken`;
+    noteLengthError.hidden = isValid;
+    if (isValid) {
+      noteInput.removeAttribute("aria-invalid");
+    } else {
+      noteInput.setAttribute("aria-invalid", "true");
+    }
+    return isValid;
   }
 
   function formatFileSize(bytes) {
@@ -292,6 +313,9 @@
       }
       control.disabled = loading;
     });
+    if (!loading && expiryModeSelect) {
+      setExpiryMode(expiryModeSelect.value);
+    }
 
     if (submitLabel) {
       submitLabel.textContent = loading ? "Laddar upp..." : "Ladda upp intyg";
@@ -314,6 +338,9 @@
     setProgressState("");
     isSubmitting = false;
 
+    if (progressSection) {
+      progressSection.hidden = true;
+    }
     if (progressError) {
       progressError.textContent = message;
       progressError.hidden = false;
@@ -373,6 +400,9 @@
     }
   });
 
+  noteInput.addEventListener("input", validateNote);
+  validateNote();
+
   if (expiryModeSelect) {
     setExpiryMode(expiryModeSelect.value);
     expiryModeSelect.addEventListener("change", () => {
@@ -380,7 +410,13 @@
     });
   }
 
-  form.addEventListener("submit", (event) => {
+  form.addEventListener("submit", async (event) => {
+    if (!validateNote()) {
+      event.preventDefault();
+      noteInput.focus();
+      return;
+    }
+
     validateSelectedFile();
     if (!certificateInput.checkValidity()) {
       event.preventDefault();
@@ -401,6 +437,7 @@
     const supportsRichUploadProgress =
       typeof window.FormData !== "undefined" &&
       typeof window.XMLHttpRequest !== "undefined" &&
+      typeof window.fetch === "function" &&
       "upload" in new XMLHttpRequest();
 
     if (!supportsRichUploadProgress) {
@@ -411,13 +448,37 @@
 
     event.preventDefault();
 
-    const selectedFile = certificateInput.files && certificateInput.files[0];
-    const totalBytes = selectedFile ? selectedFile.size : 0;
+    const selectedFile = certificateInput.files[0];
     const formData = new FormData(form);
-    const xhr = new XMLHttpRequest();
+    formData.set("certificate_filename", selectedFile.name);
 
     isSubmitting = true;
     clearProgressError();
+    setSubmittingState(true);
+    updateAssistiveStatus("Kontrollerar filnamnet...");
+
+    try {
+      const checkResponse = await fetch(form.dataset.filenameCheckUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          filename: selectedFile.name,
+          mimetype: selectedFile.type,
+          csrf_token: formData.get("csrf_token"),
+        }),
+      });
+      if (checkResponse.status !== 204) {
+        const error = await checkResponse.json().catch(() => null);
+        showProgressError(
+          error?.fel || "Filnamnet kunde inte kontrolleras. Försök igen."
+        );
+        return;
+      }
+    } catch {
+      showProgressError("Det gick inte att ansluta till servern. Försök igen.");
+      return;
+    }
+
     clearProcessingTimer();
     showProgress();
     setProgressState("");
@@ -426,10 +487,11 @@
       "Förbereder uppladdningen...",
       "Startar överföringen till servern."
     );
-    setSubmittingState(true);
 
+    const xhr = new XMLHttpRequest();
     xhr.open(form.method || "POST", form.action, true);
     xhr.setRequestHeader("X-Requested-With", "XMLHttpRequest");
+    xhr.responseType = "json";
 
     xhr.upload.addEventListener("loadstart", () => {
       setProgressCopy(
@@ -457,7 +519,7 @@
       setProgressCopy(
         "Laddar upp filen...",
         `${formatFileSize(progressEvent.loaded)} av ${formatFileSize(
-          totalBytes || progressEvent.total
+          progressEvent.total
         )} uppladdat.`
       );
     });
@@ -469,7 +531,8 @@
     xhr.addEventListener("load", () => {
       clearProcessingTimer();
 
-      if (xhr.status >= 200 && xhr.status < 400) {
+      const redirectUrl = xhr.response?.redirect_url;
+      if (xhr.status >= 200 && xhr.status < 300 && redirectUrl) {
         setProgressState("");
         setProgress(100);
         setProgressCopy(
@@ -477,14 +540,15 @@
           "Skickar dig vidare..."
         );
         window.setTimeout(() => {
-          window.location.assign(xhr.responseURL || fallbackRedirect);
+          window.location.assign(redirectUrl);
         }, 180);
         return;
       }
 
-      showProgressError(
-        "Uppladdningen kunde inte slutföras. Försök igen om en liten stund."
-      );
+      const fallbackError = xhr.status === 413
+        ? `Uppladdningen är för stor. Max ${maxMb} MB tillåts.`
+        : "Uppladdningen kunde inte slutföras. Försök igen om en liten stund.";
+      showProgressError(xhr.response?.fel || fallbackError);
     });
 
     xhr.addEventListener("error", () => {

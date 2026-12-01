@@ -338,13 +338,20 @@ def test_upload_page_renders_form_for_logged_in_user(user_db):
     assert 'name="csrf_token"' in body
     assert 'id="certificate"' in body
     assert 'id="category"' in body
-    assert 'id="note"' in body
+    note_field = re.search(r'<textarea\b[^>]*\bid="note"[^>]*>', body)
+    assert note_field is not None
+    assert "maxlength" not in note_field.group()
+    assert 'data-max-chars="300"' in note_field.group()
+    assert 'aria-describedby="noteLength noteLengthError"' in note_field.group()
+    assert "0 av 300 tecken" in body
+    assert "Anteckningen får vara högst 300 tecken." in body
     assert 'id="expiry_mode"' in body
     assert 'id="expiry_date"' in body
     assert 'id="expiry_months"' in body
     assert 'id="expiry_years"' in body
     assert "Antal år och månader från idag" in body
     assert 'id="userUploadForm"' in body
+    assert 'data-filename-check-url="' in body
     assert 'id="uploadProgress"' in body
     assert 'id="uploadProgressBar"' in body
     assert "Vi laddar upp ditt intyg" in body

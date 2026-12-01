@@ -4,7 +4,9 @@ import io
 
 import app
 import functions
+import pytest
 from course_categories import COURSE_CATEGORIES
+from werkzeug.http import parse_options_header
 
 
 def _login_user_and_get_csrf(client):
@@ -31,6 +33,7 @@ def _future_expiry_date() -> date:
 
 def test_user_can_upload_pdf_from_dashboard(user_db):
     pdf_bytes = b"%PDF-1.4 via upload"
+    filename = "Säkerhet på väg %22.pdf"
 
     with app.app.test_client() as client:
         with client.session_transaction() as session_data:
@@ -53,7 +56,8 @@ def test_user_can_upload_pdf_from_dashboard(user_db):
             "/dashboard/ladda-upp",
             data={
                 "category": COURSE_CATEGORIES[1][0],
-                "certificate": (io.BytesIO(pdf_bytes), "intyg.pdf"),
+                "certificate": (io.BytesIO(pdf_bytes), filename),
+                "certificate_filename": filename,
                 "csrf_token": csrf_token,
                 "note": "Min anteckning",
             },
@@ -72,7 +76,7 @@ def test_user_can_upload_pdf_from_dashboard(user_db):
         ).first()
 
     assert row is not None
-    assert row.filename.endswith(".pdf")
+    assert row.filename == filename
     assert row.note == "Min anteckning"
     assert row.expires_on is None
 
@@ -129,40 +133,123 @@ def test_user_can_upload_pdf_with_exact_expiry_date(user_db):
     assert row.expires_on == future_expiry
 
 
-def test_user_upload_rejects_too_long_note(user_db):
+def test_user_upload_stores_300_character_multiline_note(user_db):
     pdf_bytes = b"%PDF-1.4 via upload"
+    note = "Gällande utbildning för arbete på väg.\n".ljust(299, "å") + "🚧"
+    personnummer_hash = functions.hash_value("9001011234")
 
     with app.app.test_client() as client:
-        with client.session_transaction() as session_data:
-            session_data["csrf_token"] = "test-token"
-        client.post(
-            "/login",
-            data={
-                "personnummer": "9001011234",
-                "password": "secret",
-                "csrf_token": "test-token",
-            },
-        )
-
-        client.get("/dashboard")
-
-        with client.session_transaction() as session_data:
-            csrf_token = session_data.get("csrf_token")
-
+        csrf_token = _login_user_and_get_csrf(client)
         response = client.post(
             "/dashboard/ladda-upp",
             data={
                 "category": COURSE_CATEGORIES[1][0],
                 "certificate": (io.BytesIO(pdf_bytes), "intyg.pdf"),
-                "note": "a" * 301,
+                "note": note.replace("\n", "\r\n"),
                 "csrf_token": csrf_token,
             },
             content_type="multipart/form-data",
-            follow_redirects=True,
+            headers={"X-Requested-With": "XMLHttpRequest"},
         )
 
     assert response.status_code == 200
-    assert "Anteckningen får vara högst 300 tecken.".encode("utf-8") in response.data
+    assert response.get_json() == {"redirect_url": "/dashboard"}
+    [certificate] = functions.get_user_pdfs(personnummer_hash)
+    assert certificate["note"] == note
+    assert functions.get_pdf_content(personnummer_hash, certificate["id"]) == (
+        "intyg.pdf",
+        pdf_bytes,
+    )
+
+
+@pytest.mark.parametrize("ajax", [True, False])
+def test_user_upload_explains_note_length_limit(user_db, ajax):
+    headers = {"X-Requested-With": "XMLHttpRequest"} if ajax else {}
+    with app.app.test_client() as client:
+        csrf_token = _login_user_and_get_csrf(client)
+        response = client.post(
+            "/dashboard/ladda-upp",
+            data={
+                "category": COURSE_CATEGORIES[0][0],
+                "certificate": (io.BytesIO(b"%PDF-1.4 test"), "intyg.pdf"),
+                "csrf_token": csrf_token,
+                "note": "å" * 301,
+            },
+            headers=headers,
+            follow_redirects=not ajax,
+        )
+
+    message = "Anteckningen får vara högst 300 tecken."
+    if ajax:
+        assert response.status_code == 400
+        assert response.get_json() == {"fel": message}
+    else:
+        assert response.status_code == 200
+        assert message.encode("utf-8") in response.data
+    assert functions.count_user_pdfs(functions.hash_value("9001011234")) == 0
+
+
+def test_user_checks_filename_before_upload_and_duplicate_cannot_overwrite(user_db):
+    personnummer_hash = functions.hash_value("9001011234")
+    other_personnummer_hash = functions.hash_value("0001011234")
+    category = COURSE_CATEGORIES[0][0]
+    filename = "1700000000_Säkerhet på väg.PDF"
+    pdf_content = b"%PDF-1.4 original"
+    functions.store_pdf_blob(other_personnummer_hash, filename, pdf_content, [category])
+    check_url = "/dashboard/ladda-upp/kontrollera-filnamn"
+
+    with app.app.test_client() as client:
+        csrf_token = _login_user_and_get_csrf(client)
+        check_data = {"filename": filename, "mimetype": "", "csrf_token": csrf_token}
+        assert client.post(check_url, json=check_data).status_code == 204
+        assert functions.get_user_pdfs(personnummer_hash) == []
+
+        response = client.post(
+            "/dashboard/ladda-upp",
+            data={
+                "category": category,
+                "certificate": (io.BytesIO(pdf_content), filename),
+                "csrf_token": csrf_token,
+            },
+        )
+        assert response.status_code == 302
+
+        duplicate = client.post(check_url, json=check_data)
+        assert duplicate.status_code == 409
+        assert duplicate.get_json() == {"fel": "Det finns redan ett intyg med det här filnamnet."}
+
+        response = client.post(
+            "/dashboard/ladda-upp",
+            data={
+                "category": category,
+                "certificate": (io.BytesIO(b"%PDF-1.4 duplicate"), filename),
+                "csrf_token": csrf_token,
+            },
+            headers={"X-Requested-With": "XMLHttpRequest"},
+        )
+        assert response.status_code == 409
+        assert response.get_json() == duplicate.get_json()
+
+        [certificate] = functions.get_user_pdfs(personnummer_hash)
+        dashboard = client.get("/dashboard")
+        assert b'data-editable-name="1700000000_' in dashboard.data
+        download = client.get(f"/my_pdfs/{certificate['id']}")
+        assert parse_options_header(download.headers["Content-Disposition"]) == (
+            "attachment",
+            {"filename": filename},
+        )
+        assert download.data == pdf_content
+
+
+def test_user_filename_check_requires_login_and_csrf(user_db):
+    check_url = "/dashboard/ladda-upp/kontrollera-filnamn"
+    with app.app.test_client() as client:
+        assert client.post(check_url, json={"filename": "intyg.pdf"}).status_code == 401
+        _login_user_and_get_csrf(client)
+        response = client.post(check_url, json={"filename": "intyg.pdf"})
+        assert response.status_code == 400
+        assert response.get_json() == {"fel": app.CSRF_EXPIRED_MESSAGE}
+        assert client.post(check_url, json=["intyg.pdf"]).status_code == 400
 
 
 def test_resolve_certificate_expiry_supports_combined_duration_inputs():
@@ -303,7 +390,10 @@ def test_user_can_update_pdf_metadata_from_dashboard(user_db):
     filename, stored_content = functions.get_pdf_content(personnummer_hash, pdf_id)
     assert filename == "Nytt_intyg.pdf"
     assert stored_content == pdf_content
-    assert download_response.headers["Content-Disposition"] == 'attachment; filename="Nytt_intyg.pdf"'
+    assert parse_options_header(download_response.headers["Content-Disposition"]) == (
+        "attachment",
+        {"filename": "Nytt_intyg.pdf"},
+    )
 
 
 def test_user_can_clear_pdf_expiry_date_from_dashboard(user_db):
@@ -417,33 +507,35 @@ def test_user_update_pdf_rejects_invalid_filename(user_db):
     assert response.get_json()["fel"] == "Intygsnamnet innehåller inga tillåtna tecken."
 
 
-def test_user_update_pdf_rejects_too_long_note(user_db):
+def test_user_can_update_note_without_renaming_pdf(user_db):
     personnummer_hash = functions.hash_value("9001011234")
+    filename = "Säkerhet på väg.pdf"
+    note = "Gällande utbildning för arbete på väg.\n".ljust(300, "å")
     pdf_id = functions.store_pdf_blob(
         personnummer_hash,
-        "gammalt.pdf",
+        filename,
         b"%PDF-1.4 long-note",
         [COURSE_CATEGORIES[0][0]],
     )
 
     with app.app.test_client() as client:
         csrf_token = _login_user_and_get_csrf(client)
+        url = f"/dashboard/intyg/{pdf_id}/uppdatera"
+        payload = {
+            "csrf_token": csrf_token,
+            "filename": "Säkerhet på väg",
+            "expiry_mode": "none",
+        }
+        too_long = client.post(url, json={**payload, "note": note + "å"})
+        response = client.post(url, json={**payload, "note": note})
 
-        response = client.post(
-            f"/dashboard/intyg/{pdf_id}/uppdatera",
-            json={
-                "csrf_token": csrf_token,
-                "filename": "gammalt",
-                "note": "a" * 301,
-                "expiry_mode": "none",
-                "expiry_date": "",
-                "expiry_years": "",
-                "expiry_months": "",
-            },
-        )
-
-    assert response.status_code == 400
-    assert response.get_json()["fel"] == "Anteckningen får vara högst 300 tecken."
+    assert too_long.status_code == 400
+    assert too_long.get_json()["fel"] == "Anteckningen får vara högst 300 tecken."
+    assert response.status_code == 200
+    assert response.get_json()["data"]["filename"] == filename
+    stored = functions.get_pdf_metadata(personnummer_hash, pdf_id)
+    assert stored["filename"] == filename
+    assert stored["note"] == note
 
 
 def test_user_update_pdf_rejects_non_string_metadata_fields(user_db):

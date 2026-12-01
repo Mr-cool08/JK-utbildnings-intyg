@@ -26,12 +26,13 @@ def _file_storage(data: bytes, filename: str, mimetype: str = "application/pdf")
 
 
 def test_save_pdf_stores_in_database(empty_db):
-    pdf = _file_storage(b"%PDF-1.4 test", "9001011234_resume.pdf")
+    original_filename = "9001011234 Säkerhetsutbildning.PDF"
+    pdf = _file_storage(b"%PDF-1.4 test", original_filename)
     category = COURSE_CATEGORIES[0][0]
     result = app.pdf.save_pdf_for_user("9001011234", pdf, [category])
 
     assert "id" in result and "filename" in result
-    assert "9001011234" not in result["filename"]
+    assert result["filename"] == original_filename
 
     pnr_hash = functions.hash_value("9001011234")
 
@@ -43,6 +44,7 @@ def test_save_pdf_stores_in_database(empty_db):
         ).first()
     assert row is not None
     assert row.filename == result["filename"]
+    assert row.original_filename is True
     assert row.personnummer == pnr_hash
 
     filename, decrypted = functions.get_pdf_content(pnr_hash, row.id)
@@ -82,3 +84,8 @@ def test_extract_editable_pdf_name_strips_legacy_timestamp_prefix():
 
 def test_extract_editable_pdf_name_keeps_user_numeric_prefixes():
     assert app.pdf.extract_editable_pdf_name("2024010112_kursintyg.pdf") == "2024010112_kursintyg"
+
+
+def test_extract_editable_pdf_name_keeps_original_timestamp_prefix():
+    filename = "1717171717_Kursintyg.PDF"
+    assert app.pdf.extract_editable_pdf_name(filename, legacy=False) == "1717171717_Kursintyg"

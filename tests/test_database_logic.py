@@ -1098,8 +1098,7 @@ def test_migration_0023_consolidates_legacy_course_categories_idempotently():
 
 
 def test_migration_0023_is_registered_and_handles_missing_storage():
-    version, migration_fn = database_module.MIGRATIONS[-1]
-    assert version == "0023_migrate_legacy_course_categories"
+    migration_fn = dict(database_module.MIGRATIONS)["0023_migrate_legacy_course_categories"]
     assert migration_fn is database_module._migration_0023_migrate_legacy_course_categories
 
     engine = create_engine("sqlite:///:memory:", future=True)
@@ -1107,6 +1106,22 @@ def test_migration_0023_is_registered_and_handles_missing_storage():
         database_module._migration_0023_migrate_legacy_course_categories(conn)
         conn.execute(text("CREATE TABLE user_pdfs (id INTEGER PRIMARY KEY)"))
         database_module._migration_0023_migrate_legacy_course_categories(conn)
+
+
+def test_migration_0024_marks_existing_pdf_filenames_as_legacy():
+    migration_fn = dict(database_module.MIGRATIONS)["0024_mark_original_pdf_filenames"]
+    engine = create_engine("sqlite:///:memory:", future=True)
+    with engine.begin() as conn:
+        migration_fn(conn)
+        conn.execute(text("CREATE TABLE user_pdfs (id INTEGER PRIMARY KEY, filename TEXT)"))
+        conn.execute(text("INSERT INTO user_pdfs (filename) VALUES ('1717171717_intyg.pdf')"))
+
+        migration_fn(conn)
+        migration_fn(conn)
+
+        stored = conn.execute(text("SELECT filename, original_filename FROM user_pdfs")).one()
+
+    assert stored == ("1717171717_intyg.pdf", False)
 
 
 def test_migration_0014_postgres_repairs_org_request_defaults(monkeypatch):

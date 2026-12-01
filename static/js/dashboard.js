@@ -870,7 +870,9 @@
         typeof data.filename === 'string' ? data.filename : pdfItem.dataset.pdfFilename || '';
       const note = typeof data.note === 'string' ? data.note : '';
       const expiresOn = typeof data.expires_on === 'string' ? data.expires_on : '';
-      const editableName = filename.replace(/\.pdf$/i, '');
+      const editableName = filename === pdfItem.dataset.pdfFilename
+        ? pdfItem.dataset.editableName
+        : filename.replace(/\.pdf$/i, '');
       const groupLabel = pdfItem.dataset.groupLabel || '';
 
       pdfItem.dataset.pdfFilename = filename;

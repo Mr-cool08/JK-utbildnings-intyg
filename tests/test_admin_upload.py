@@ -110,6 +110,36 @@ def test_admin_upload_existing_email(empty_db):
     assert decrypted == pdf_bytes
 
 
+def test_admin_upload_with_duplicate_filename_saves_no_files(user_db):
+    personnummer_hash = functions.hash_value("9001011234")
+    filename = "Befintligt intyg.pdf"
+    pdf_content = b"%PDF-1.4 original"
+    category = COURSE_CATEGORIES[0][0]
+    pdf_id = functions.store_pdf_blob(personnummer_hash, filename, pdf_content, [category])
+    data = MultiDict(
+        [
+            ("email", "test@example.com"),
+            ("username", "Test"),
+            ("personnummer", "19900101-1234"),
+            ("pdf", (io.BytesIO(b"%PDF-1.4 new"), "annat.pdf")),
+            ("pdf", (io.BytesIO(b"%PDF-1.4 duplicate"), filename)),
+            ("categories", category),
+            ("categories", category),
+        ]
+    )
+
+    with _admin_client() as client:
+        response = client.post("/admin", data=data)
+
+    assert response.status_code == 409
+    assert response.get_json() == {
+        "status": "error",
+        "message": "Det finns redan ett intyg med det här filnamnet.",
+    }
+    assert functions.count_user_pdfs(personnummer_hash) == 1
+    assert functions.get_pdf_content(personnummer_hash, pdf_id) == (filename, pdf_content)
+
+
 def test_admin_upload_pending_user(empty_db):
     engine = empty_db
     email = "pending@example.com"

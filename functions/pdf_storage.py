@@ -1,12 +1,17 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import date
 import logging
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from threading import Lock
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.pool import StaticPool
 
 from functions.database import user_pdfs_table, get_engine
 from functions.hashing import _hash_personnummer, _is_valid_hash
@@ -14,6 +19,67 @@ from functions.logging import configure_module_logger, mask_hash
 
 
 logger = configure_module_logger(__name__)
+_shared_sqlite_pdf_lock = Lock()
+
+
+class DuplicatePdfFilenameError(ValueError):
+    def __init__(self) -> None:
+        super().__init__("Det finns redan ett intyg med det här filnamnet.")
+
+
+@dataclass(frozen=True)
+class PdfBlob:
+    filename: str
+    content: bytes
+    categories: Sequence[str] | None = None
+    note: str = ""
+    expires_on: date | None = None
+
+
+@contextmanager
+def _pdf_write_transaction(personnummer_hash: str) -> Iterator[Connection]:
+    engine = get_engine()
+    lock = _shared_sqlite_pdf_lock if isinstance(engine.pool, StaticPool) else nullcontext()
+    with lock, engine.begin() as conn:
+        # Lås namnkontrollen och skrivningen så att samtidiga uppladdningar serialiseras.
+        if conn.dialect.name == "sqlite":
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+        elif conn.dialect.name == "postgresql":
+            conn.execute(
+                select(func.pg_advisory_xact_lock(func.hashtext(f"user_pdfs:{personnummer_hash}")))
+            )
+        yield conn
+
+
+def _check_filenames_available(
+    conn: Connection,
+    personnummer_hash: str,
+    filenames: Sequence[str],
+) -> None:
+    if len(set(filenames)) != len(filenames):
+        raise DuplicatePdfFilenameError()
+    if not filenames:
+        return
+
+    existing = conn.execute(
+        select(user_pdfs_table.c.id)
+        .where(
+            user_pdfs_table.c.personnummer == personnummer_hash,
+            user_pdfs_table.c.filename.in_(filenames),
+        )
+        .limit(1)
+    ).first()
+    if existing is not None:
+        raise DuplicatePdfFilenameError()
+
+
+def check_pdf_filenames_available(
+    personnummer_hash: str, filenames: Sequence[str]
+) -> None:
+    engine = get_engine()
+    lock = _shared_sqlite_pdf_lock if isinstance(engine.pool, StaticPool) else nullcontext()
+    with lock, engine.connect() as conn:
+        _check_filenames_available(conn, personnummer_hash, filenames)
 
 
 def _serialize_categories(categories: Sequence[str] | None) -> str:
@@ -92,18 +158,25 @@ def update_user_pdf_metadata(
 ) -> bool:
     # Uppdatera redigerbar metadata för en PDF utan att röra innehållet.
     personnummer_hash = _hash_personnummer(personnummer)
-    with get_engine().begin() as conn:
+    with _pdf_write_transaction(personnummer_hash) as conn:
+        criteria = (
+            user_pdfs_table.c.personnummer == personnummer_hash,
+            user_pdfs_table.c.id == pdf_id,
+        )
+        current_filename = conn.execute(
+            select(user_pdfs_table.c.filename).where(*criteria)
+        ).scalar_one_or_none()
+        if current_filename is None:
+            return False
+        values: dict[str, str | date | bool | None] = {
+            "note": note,
+            "expires_on": expires_on,
+        }
+        if current_filename != filename:
+            _check_filenames_available(conn, personnummer_hash, [filename])
+            values.update(filename=filename, original_filename=True)
         result = conn.execute(
-            update(user_pdfs_table)
-            .where(
-                user_pdfs_table.c.personnummer == personnummer_hash,
-                user_pdfs_table.c.id == pdf_id,
-            )
-            .values(
-                filename=filename,
-                note=note,
-                expires_on=expires_on,
-            )
+            update(user_pdfs_table).where(*criteria).values(**values)
         )
     updated = result.rowcount > 0
     if updated:
@@ -121,6 +194,38 @@ def update_user_pdf_metadata(
     return updated
 
 
+def _insert_pdf_blob(
+    conn: Connection,
+    personnummer_hash: str,
+    blob: PdfBlob,
+    *,
+    original_filename: bool,
+) -> int:
+    result = conn.execute(
+        insert(user_pdfs_table).values(
+            personnummer=personnummer_hash,
+            filename=blob.filename,
+            original_filename=original_filename,
+            content=blob.content,
+            categories=_serialize_categories(blob.categories),
+            uploaded_at=func.now(),
+            note=blob.note,
+            expires_on=blob.expires_on,
+        )
+    )
+    return int(result.inserted_primary_key[0])
+
+
+def store_new_pdf_blobs(personnummer_hash: str, blobs: Sequence[PdfBlob]) -> list[int]:
+    # Spara hela uppladdningen tillsammans efter en ny namnkontroll under låset.
+    with _pdf_write_transaction(personnummer_hash) as conn:
+        _check_filenames_available(conn, personnummer_hash, [blob.filename for blob in blobs])
+        return [
+            _insert_pdf_blob(conn, personnummer_hash, blob, original_filename=True)
+            for blob in blobs
+        ]
+
+
 def store_pdf_blob(
     personnummer_hash: str,
     filename: str,
@@ -131,25 +236,18 @@ def store_pdf_blob(
 ) -> int:
     # Store a PDF for the hashed personnummer and return its database id.
     with get_engine().begin() as conn:
-        result = conn.execute(
-            insert(user_pdfs_table).values(
-                personnummer=personnummer_hash,
-                filename=filename,
-                content=content,
-                categories=_serialize_categories(categories),
-                uploaded_at=func.now(),
-                note=note,
-                expires_on=expires_on,
-            )
+        pdf_id = _insert_pdf_blob(
+            conn,
+            personnummer_hash,
+            PdfBlob(filename, content, categories, note, expires_on),
+            original_filename=False,
         )
-        pdf_id = result.inserted_primary_key[0]
     logger.info(
-        "Sparade PDF %s för %s med id %s",
-        filename,
+        "Sparade PDF för %s med id %s",
         mask_hash(personnummer_hash),
         pdf_id,
     )
-    return int(pdf_id)
+    return pdf_id
 
 
 def get_user_pdfs_for_users(
@@ -172,6 +270,7 @@ def get_user_pdfs_for_users(
             user_pdfs_table.c.personnummer,
             user_pdfs_table.c.id,
             user_pdfs_table.c.filename,
+            user_pdfs_table.c.original_filename,
             user_pdfs_table.c.categories,
             user_pdfs_table.c.uploaded_at,
             user_pdfs_table.c.note,
@@ -202,6 +301,7 @@ def get_user_pdfs_for_users(
                             {
                                 "id": row.id,
                                 "filename": row.filename,
+                                "original_filename": bool(row.original_filename),
                                 "categories": _deserialize_categories(row.categories),
                                 "uploaded_at": row.uploaded_at,
                                 "note": getattr(row, "note", "") or "",
@@ -263,6 +363,7 @@ def get_pdf_metadata(personnummer_hash: str, pdf_id: int) -> Optional[Dict[str, 
             select(
                 user_pdfs_table.c.id,
                 user_pdfs_table.c.filename,
+                user_pdfs_table.c.original_filename,
                 user_pdfs_table.c.categories,
                 user_pdfs_table.c.uploaded_at,
                 user_pdfs_table.c.note,
@@ -277,6 +378,7 @@ def get_pdf_metadata(personnummer_hash: str, pdf_id: int) -> Optional[Dict[str, 
     return {
         "id": row.id,
         "filename": row.filename,
+        "original_filename": bool(row.original_filename),
         "categories": _deserialize_categories(row.categories),
         "uploaded_at": row.uploaded_at,
         "note": getattr(row, "note", "") or "",

@@ -1,6 +1,8 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 import io
+from threading import Barrier
 
 import pytest
 
@@ -80,14 +82,14 @@ def test_save_png_converts_to_pdf(empty_db):
     png_bytes = png_buffer.getvalue()
     file_storage = FileStorage(
         stream=io.BytesIO(png_bytes),
-        filename="bevis.png",
+        filename="Färdigt bevis.png",
         content_type="image/png",
     )
 
     category = COURSE_CATEGORIES[0][0]
     result = app.pdf.save_pdf_for_user("19900101-1234", file_storage, [category])
 
-    assert result["filename"].endswith(".pdf")
+    assert result["filename"] == "Färdigt bevis.pdf"
     personnummer_hash = functions.hash_value(
         functions.normalize_personnummer("19900101-1234")
     )
@@ -115,3 +117,91 @@ def test_save_pdf_rejects_blocked_scan(monkeypatch, empty_db):
 
     with pytest.raises(ValueError):
         app.pdf.save_pdf_for_user(personnummer, file_storage, [category])
+
+
+def _pdf_file(filename, content=b"%PDF-1.4 test"):
+    return FileStorage(
+        stream=io.BytesIO(content),
+        filename=filename,
+        content_type="application/pdf",
+    )
+
+
+def test_duplicate_is_rejected_before_pdf_scanning(empty_db, monkeypatch):
+    pnr = "19900101-1234"
+    other_pnr = "19900102-1234"
+    filename = "Övningsintyg.pdf"
+    categories = [COURSE_CATEGORIES[0][0]]
+    first = app.pdf.save_pdf_for_user(pnr, _pdf_file(filename), categories)
+    second = app.pdf.save_pdf_for_user(other_pnr, _pdf_file(filename), categories)
+    assert first["id"] != second["id"]
+
+    def fail_if_scanned(*_args):
+        pytest.fail("En dubblett ska upptäckas före PDF-skanningen.")
+
+    monkeypatch.setattr("functions.pdf.service.scan_pdf_bytes", fail_if_scanned)
+    with pytest.raises(app.pdf.DuplicatePdfFilenameError):
+        app.pdf.save_pdf_for_user(pnr, _pdf_file(filename), categories)
+
+    pnr_hash = functions.hash_value(functions.normalize_personnummer(pnr))
+    assert functions.get_pdf_content(pnr_hash, first["id"]) == (filename, b"%PDF-1.4 test")
+    assert functions.count_user_pdfs(pnr_hash) == 1
+
+
+def test_preflight_checks_converted_filename_when_browser_mime_is_missing(empty_db):
+    pnr = "19900101-1234"
+    filename = "Övningsintyg"
+    categories = [COURSE_CATEGORIES[0][0]]
+    app.pdf.save_pdf_for_user(pnr, _pdf_file(f"{filename}.pdf"), categories)
+
+    with pytest.raises(app.pdf.DuplicatePdfFilenameError):
+        app.pdf.ensure_pdf_upload_filenames_available(pnr, [(f"{filename}.JPG", "")])
+
+
+@pytest.mark.parametrize("filename", ["../intyg.pdf", "mapp\\intyg.pdf", "rad\nbrott.pdf"])
+def test_pdf_upload_rejects_invalid_filename(empty_db, filename):
+    categories = [COURSE_CATEGORIES[0][0]]
+    with pytest.raises(ValueError, match=app.pdf.INVALID_UPLOAD_FILENAME_ERROR):
+        app.pdf.save_pdf_for_user("19900101-1234", _pdf_file(filename), categories)
+
+
+def test_batch_upload_does_not_save_other_files_when_one_has_duplicate_name(empty_db):
+    pnr = "19900101-1234"
+    pnr_hash = functions.hash_value(functions.normalize_personnummer(pnr))
+    categories = [COURSE_CATEGORIES[0][0]]
+    app.pdf.save_pdf_for_user(pnr, _pdf_file("Befintligt.pdf"), categories)
+
+    with pytest.raises(app.pdf.DuplicatePdfFilenameError):
+        app.pdf.save_pdfs_for_user(
+            pnr,
+            [(_pdf_file("Nytt.pdf"), categories), (_pdf_file("Befintligt.pdf"), categories)],
+        )
+
+    assert [entry["filename"] for entry in functions.get_user_pdfs(pnr_hash)] == [
+        "Befintligt.pdf"
+    ]
+
+
+def test_save_pdf_rechecks_filename_when_uploads_overlap(empty_db, monkeypatch):
+    pnr = "19900101-1234"
+    pnr_hash = functions.hash_value(functions.normalize_personnummer(pnr))
+    categories = [COURSE_CATEGORIES[0][0]]
+    barrier = Barrier(2, timeout=10)
+
+    def synchronized_scan(*_args):
+        barrier.wait()
+        return ScanVerdict("ALLOW", [])
+
+    def upload():
+        try:
+            app.pdf.save_pdf_for_user(pnr, _pdf_file("Samma.pdf"), categories)
+        except app.pdf.DuplicatePdfFilenameError:
+            return False
+        return True
+
+    monkeypatch.setattr("functions.pdf.service.scan_pdf_bytes", synchronized_scan)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(lambda _index: upload(), range(2)))
+
+    assert sorted(outcomes) == [False, True]
+    assert functions.count_user_pdfs(pnr_hash) == 1

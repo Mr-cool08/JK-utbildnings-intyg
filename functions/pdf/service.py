@@ -4,26 +4,37 @@ from __future__ import annotations
 from datetime import date
 import io
 import logging
+from mimetypes import guess_type
 import os
 import re
 import time
 from typing import Sequence
 
 from PIL import Image
+from werkzeug.datastructures import FileStorage
 from werkzeug.utils import secure_filename
 
 import functions
 from course_categories import normalize_category_slugs
 from functions.logging import mask_hash
+from functions.pdf_storage import (
+    DuplicatePdfFilenameError as DuplicatePdfFilenameError,
+    PdfBlob,
+    check_pdf_filenames_available,
+    store_new_pdf_blobs,
+)
 from services.pdf_scanner import ScanVerdict, scan_pdf_bytes
 
 ALLOWED_MIMES = {"application/pdf", "image/png", "image/jpeg", "image/jpg"}
+NO_UPLOAD_FILE_ERROR = "Ingen fil vald."
+INVALID_UPLOAD_FILENAME_ERROR = "Filnamnet innehåller ogiltiga tecken."
+UNSUPPORTED_UPLOAD_FORMAT_ERROR = "Endast PDF, PNG eller JPG tillåts."
 EDITABLE_PDF_NAME_MAX_LENGTH = 120
 LEGACY_PDF_FILENAME_PATTERN = re.compile(r"^(?P<timestamp>\d{10})_(?P<name>.+)$")
 LEGACY_PDF_TIMESTAMP_MIN = 946684800
 
 
-def _convert_image_to_pdf(file_storage) -> bytes:
+def _convert_image_to_pdf(file_storage: FileStorage) -> bytes:
     file_storage.stream.seek(0)
     raw_bytes = file_storage.stream.read()
     try:
@@ -37,14 +48,29 @@ def _convert_image_to_pdf(file_storage) -> bytes:
         raise ValueError("Bilden kunde inte konverteras till PDF.")
 
 
-def _build_pdf_filename(file_storage, normalized_pnr: str) -> str:
-    base = secure_filename(file_storage.filename)
-    base = base.replace(normalized_pnr, "")
-    base = base.lstrip("_- ")
-    name, _ext = os.path.splitext(base)
-    if not name:
-        name = "intyg"
-    return f"{int(time.time())}_{name}.pdf"
+def _pdf_upload_name(filename: str | None, mimetype: str | None) -> tuple[str, str]:
+    if not filename:
+        raise ValueError(NO_UPLOAD_FILE_ERROR)
+    if filename in {".", ".."} or re.search(r"[/\\\x00-\x1f\x7f]", filename):
+        raise ValueError(INVALID_UPLOAD_FILENAME_ERROR)
+
+    mime = mimetype.lower() if mimetype else guess_type(filename)[0]
+    if mime not in ALLOWED_MIMES:
+        raise ValueError(UNSUPPORTED_UPLOAD_FORMAT_ERROR)
+    if mime == "application/pdf":
+        return filename, mime
+
+    stem, _extension = os.path.splitext(filename)
+    return f"{stem}.pdf", mime
+
+
+def ensure_pdf_upload_filenames_available(
+    pnr: str, files: Sequence[tuple[str | None, str | None]]
+) -> None:
+    # Kontrollera filnamnen utan att behöva läsa filinnehållet.
+    filenames = [_pdf_upload_name(filename, mime)[0] for filename, mime in files]
+    pnr_hash = functions.hash_value(functions.normalize_personnummer(pnr))
+    check_pdf_filenames_available(pnr_hash, filenames)
 
 
 def _is_legacy_pdf_timestamp(raw_timestamp: str) -> bool:
@@ -55,8 +81,11 @@ def _is_legacy_pdf_timestamp(raw_timestamp: str) -> bool:
     return LEGACY_PDF_TIMESTAMP_MIN <= timestamp <= int(time.time())
 
 
-def extract_editable_pdf_name(filename: str) -> str:
+def extract_editable_pdf_name(filename: str, *, legacy: bool = True) -> str:
     """Returnera ett användarvänligt namn för redigering av sparade PDF:er."""
+
+    if not legacy:
+        return os.path.splitext(filename)[0]
 
     stem, _extension = os.path.splitext((filename or "").strip())
     legacy_match = LEGACY_PDF_FILENAME_PATTERN.match(stem)
@@ -90,76 +119,97 @@ def build_editable_pdf_filename(raw_value: str) -> str:
 
 def save_pdf_for_user(
     pnr: str,
-    file_storage,
+    file_storage: FileStorage,
     categories: Sequence[str],
     note: str = "",
     expires_on: date | None = None,
     logger: logging.Logger | None = None,
 ):
     """Validera och spara PDF i databasen för angivet personnummer."""
+    return save_pdfs_for_user(
+        pnr,
+        [(file_storage, categories)],
+        note=note,
+        expires_on=expires_on,
+        logger=logger,
+    )[0]
+
+
+def save_pdfs_for_user(
+    pnr: str,
+    uploads: Sequence[tuple[FileStorage, Sequence[str]]],
+    *,
+    note: str = "",
+    expires_on: date | None = None,
+    logger: logging.Logger | None = None,
+) -> list[dict]:
+    """Validera samtliga PDF:er före gemensam lagring."""
     logger = logger or logging.getLogger(__name__)
-    if file_storage.filename == "":
-        logger.warning("Ingen fil valdes för uppladdning")
-        raise ValueError("Ingen fil vald.")
+    pnr_hash = functions.hash_value(functions.normalize_personnummer(pnr))
+    masked_pnr = mask_hash(pnr_hash)
+    names_and_mimes = [
+        _pdf_upload_name(file_storage.filename, file_storage.mimetype)
+        for file_storage, _categories in uploads
+    ]
+    check_pdf_filenames_available(pnr_hash, [name for name, _mime in names_and_mimes])
 
-    mime = (file_storage.mimetype or "").lower()
-    if mime not in ALLOWED_MIMES:
-        logger.warning("Otillåten MIME-typ %s", mime)
-        raise ValueError("Endast PDF, PNG eller JPG tillåts.")
+    if expires_on is not None and not isinstance(expires_on, date):
+        raise ValueError("Ogiltigt utgångsdatum.")
+    note = note.strip()
 
+    blobs = []
+    for (file_storage, categories), (filename, mime) in zip(uploads, names_and_mimes):
+        selected_categories = normalize_category_slugs(categories)
+        if len(selected_categories) != 1:
+            logger.warning(
+                "Ogiltigt antal kategorier (%d) för hash %s",
+                len(selected_categories),
+                masked_pnr,
+            )
+            raise ValueError("Exakt en kurskategori måste väljas.")
+        content = _read_upload_pdf(file_storage, mime, masked_pnr, logger)
+        blobs.append(PdfBlob(filename, content, selected_categories, note, expires_on))
+
+    pdf_ids = store_new_pdf_blobs(pnr_hash, blobs)
+    for pdf_id in pdf_ids:
+        logger.info("Sparade PDF för %s med id %s", masked_pnr, pdf_id)
+    return [
+        {
+            "id": pdf_id,
+            "filename": blob.filename,
+            "categories": blob.categories,
+            "note": blob.note,
+            "expires_on": blob.expires_on,
+        }
+        for pdf_id, blob in zip(pdf_ids, blobs)
+    ]
+
+
+def _read_upload_pdf(
+    file_storage: FileStorage,
+    mime: str,
+    masked_pnr: str,
+    logger: logging.Logger,
+) -> bytes:
     head = file_storage.stream.read(5)
     file_storage.stream.seek(0)
     if mime == "application/pdf" and head != b"%PDF-":
         logger.warning("Filen verkar inte vara en giltig PDF")
         raise ValueError("Filen verkar inte vara en giltig PDF.")
 
-    pnr_norm = functions.normalize_personnummer(pnr)
-    pnr_hash = functions.hash_value(pnr_norm)
-    logger.debug("Sparar PDF för person %s", mask_hash(pnr_hash))
-
-    selected_categories = normalize_category_slugs(categories)
-    if len(selected_categories) != 1:
-        logger.warning(
-            "Ogiltigt antal kategorier (%d) för hash %s",
-            len(selected_categories),
-            mask_hash(pnr_hash),
-        )
-        raise ValueError("Exakt en kurskategori måste väljas.")
-
-    filename = _build_pdf_filename(file_storage, pnr_norm)
-
     if mime == "application/pdf":
-        file_storage.stream.seek(0)
         content = file_storage.stream.read()
     else:
         content = _convert_image_to_pdf(file_storage)
-        logger.info("Konverterade %s till PDF för %s", mime, mask_hash(pnr_hash))
+        logger.info("Konverterade %s till PDF för %s", mime, masked_pnr)
 
     verdict: ScanVerdict = scan_pdf_bytes(content, logger)
     logger.info(
         "PDF-skanning för %s: %s (fynd: %s)",
-        mask_hash(pnr_hash),
+        masked_pnr,
         verdict.decision,
         ", ".join(verdict.findings) if verdict.findings else "inga",
     )
     if verdict.decision != "ALLOW":
         raise ValueError("PDF:en blockerades av säkerhetsskannern.")
-    if expires_on is not None and not isinstance(expires_on, date):
-        raise ValueError("Ogiltigt utgångsdatum.")
-
-    pdf_id = functions.store_pdf_blob(
-        pnr_hash,
-        filename,
-        content,
-        selected_categories,
-        note=note.strip(),
-        expires_on=expires_on,
-    )
-    logger.info("Sparade PDF för %s med id %s", mask_hash(pnr_hash), pdf_id)
-    return {
-        "id": pdf_id,
-        "filename": filename,
-        "categories": selected_categories,
-        "note": note.strip(),
-        "expires_on": expires_on,
-    }
+    return content

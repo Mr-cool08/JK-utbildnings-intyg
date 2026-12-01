@@ -8,6 +8,7 @@ import atexit
 from functools import partial
 import importlib
 import importlib.util
+import io
 import logging
 import mimetypes
 import os
@@ -28,10 +29,10 @@ from flask import (
     g,
     jsonify,
     send_from_directory,
-    make_response,
     redirect,
     render_template,
     request,
+    send_file,
     session,
     url_for,
 )
@@ -126,8 +127,9 @@ def render_markdown_content(text: str) -> Markup:
 
 
 ALLOWED_PDF_UPLOAD_ERRORS = {
-    "Ingen fil vald.",
-    "Endast PDF, PNG eller JPG tillåts.",
+    pdf.NO_UPLOAD_FILE_ERROR,
+    pdf.INVALID_UPLOAD_FILENAME_ERROR,
+    pdf.UNSUPPORTED_UPLOAD_FORMAT_ERROR,
     "Filen verkar inte vara en giltig PDF.",
     "Exakt en kurskategori måste väljas.",
     "Bilden kunde inte konverteras till PDF.",
@@ -177,6 +179,8 @@ CLIENT_LOG_TRUNCATION_LIMITS = {
 }
 
 UPLOAD_MAX_MB = 50
+PDF_NOTE_MAX_LENGTH = 300
+PDF_NOTE_TOO_LONG_MESSAGE = f"Anteckningen får vara högst {PDF_NOTE_MAX_LENGTH} tecken."
 UPLOAD_MAX_BYTES = 52_428_800
 SUPERVISOR_SHARE_MAX_CERTIFICATES = 20
 SUPERVISOR_SHARE_MAX_TOTAL_BYTES = UPLOAD_MAX_BYTES
@@ -291,11 +295,11 @@ def _format_display_name(name: str | None) -> str:
     return " ".join(part[:1].upper() + part[1:] for part in cleaned_name.split())
 
 
-def _editable_pdf_name(filename: str) -> str:
-    # Visa gamla timestamp-prefixade filnamn utan teknisk prefix i redigeringsfältet.
-    extracted = pdf.extract_editable_pdf_name(filename)
-    cleaned = re.sub(r"\.pdf$", "", extracted, flags=re.IGNORECASE).strip()
-    return cleaned or "intyg"
+def _editable_pdf_name(entry: dict[str, Any]) -> str:
+    return pdf.extract_editable_pdf_name(
+        entry.get("filename", ""),
+        legacy=not entry.get("original_filename", False),
+    ) or "intyg"
 
 
 def _request_error_context(extra: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -650,7 +654,10 @@ def _log_request_start() -> None:
         "Begäran query-parametrar: %s",
         mask_sensitive_data(request.args.to_dict(flat=False)),
     )
-    if request.is_json:
+    if request.is_json and request.endpoint not in {
+        "user_upload_filename_check_route",
+        "user_update_pdf_route",
+    }:
         logger.debug(
             "Begäran JSON-body: %s",
             mask_sensitive_data(request.get_json(silent=True)),
@@ -1164,16 +1171,18 @@ def supervisor_download_pdf(person_hash: str, pdf_id: int):
     filename, content = pdf
     as_attachment = request.args.get("download", "1") != "0"
     logger.info(
-        "Handledare %s hämtar %s för %s",
-        email_hash,
-        filename,
-        person_hash,
+        "Handledare %s hämtar PDF %s för %s",
+        mask_hash(email_hash),
+        pdf_id,
+        mask_hash(person_hash),
     )
-    response = make_response(content)
-    response.headers["Content-Type"] = "application/pdf"
-    disposition = "attachment" if as_attachment else "inline"
-    response.headers["Content-Disposition"] = f'{disposition}; filename="{filename}"'
-    return response
+    return send_file(
+        io.BytesIO(content),
+        mimetype="application/pdf",
+        as_attachment=as_attachment,
+        download_name=filename,
+        conditional=False,
+    )
 
 
 def _share_supervisor_pdf_items(
@@ -1970,7 +1979,7 @@ def dashboard():
     pdfs = functions.get_user_pdfs(pnr_hash)
     for pdf in pdfs:
         pdf["category_labels"] = labels_for_slugs(pdf.get("categories", []))
-        pdf["editable_name"] = _editable_pdf_name(pdf.get("filename", ""))
+        pdf["editable_name"] = _editable_pdf_name(pdf)
     grouped_pdfs = []
     groups_by_slug = {}
     for slug, label in COURSE_CATEGORIES:
@@ -2030,43 +2039,87 @@ def dashboard():
     )
 
 
+def _is_ajax_pdf_upload() -> bool:
+    return request.headers.get("X-Requested-With") == "XMLHttpRequest"
+
+
+def _user_pdf_upload_error(message: str, status: int = 400) -> ResponseReturnValue:
+    if _is_ajax_pdf_upload():
+        return jsonify({"fel": message}), status
+    flash(message, "error")
+    return redirect(url_for("dashboard"))
+
+
+def _pdf_upload_error_message(exc: ValueError) -> str:
+    return _safe_user_error(
+        str(exc),
+        ALLOWED_PDF_UPLOAD_ERRORS,
+        "Filen kunde inte laddas upp. Kontrollera filformatet och försök igen.",
+    )
+
+
+@app.post("/dashboard/ladda-upp/kontrollera-filnamn")
+def user_upload_filename_check_route() -> ResponseReturnValue:
+    personnummer = session.get("personnummer_raw")
+    if not session.get("user_logged_in") or not personnummer:
+        return jsonify({"fel": "Du måste vara inloggad för att ladda upp intyg."}), 401
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"fel": "Ogiltig begäran."}), 400
+    if not validate_csrf_token():
+        return jsonify({"fel": CSRF_EXPIRED_MESSAGE}), 400
+
+    filename = payload.get("filename")
+    mimetype = payload.get("mimetype", "")
+    if not isinstance(filename, str) or not isinstance(mimetype, str):
+        return jsonify({"fel": "Ogiltigt filnamn eller filformat."}), 400
+
+    try:
+        pdf.ensure_pdf_upload_filenames_available(personnummer, [(filename, mimetype)])
+    except pdf.DuplicatePdfFilenameError as exc:
+        return jsonify({"fel": str(exc)}), 409
+    except ValueError as exc:
+        return jsonify({"fel": _pdf_upload_error_message(exc)}), 400
+
+    return "", 204
+
+
 @app.post("/dashboard/ladda-upp")
-def user_upload_pdf_route():
+def user_upload_pdf_route() -> ResponseReturnValue:
     if not session.get("user_logged_in"):
+        if _is_ajax_pdf_upload():
+            return _user_pdf_upload_error(
+                "Du måste vara inloggad för att ladda upp intyg.", 401
+            )
         return redirect("/login")
 
     if not validate_csrf_token():
-        flash("Formuläret är inte längre giltigt. Ladda om sidan och försök igen.", "error")
-        return redirect("/dashboard")
+        return _user_pdf_upload_error(CSRF_EXPIRED_MESSAGE)
 
     personnummer = session.get("personnummer_raw")
     if not personnummer:
-        flash("Kunde inte identifiera användaren. Logga in igen.", "error")
-        return redirect("/dashboard")
-
-    if not validate_csrf_token(allow_if_absent=True):
-        flash("Formuläret är inte längre giltigt. Ladda om sidan och försök igen.", "error")
-        return redirect("/dashboard")
+        return _user_pdf_upload_error("Kunde inte identifiera användaren. Logga in igen.")
 
     uploaded_file = request.files.get("certificate")
     category = request.form.get("category", "")
-    note = (request.form.get("note", "") or "").strip()
+    note = request.form.get("note", "").replace("\r\n", "\n").replace("\r", "\n")
     expiry_mode = request.form.get("expiry_mode", "none")
     expiry_date_raw = request.form.get("expiry_date", "")
     expiry_months_raw = request.form.get("expiry_months", "")
     expiry_years_raw = request.form.get("expiry_years", "")
 
     if not uploaded_file or uploaded_file.filename == "":
-        flash("Ingen fil vald.", "error")
-        return redirect("/dashboard")
+        return _user_pdf_upload_error(pdf.NO_UPLOAD_FILE_ERROR)
 
     if not category:
-        flash("Välj en kurskategori.", "error")
-        return redirect("/dashboard")
+        return _user_pdf_upload_error("Välj en kurskategori.")
 
-    if len(note) > 300:
-        flash("Anteckningen får vara högst 300 tecken.", "error")
-        return redirect("/dashboard")
+    if len(note) > PDF_NOTE_MAX_LENGTH:
+        return _user_pdf_upload_error(PDF_NOTE_TOO_LONG_MESSAGE)
+
+    # Formuläret skickar även namnet som text för att bevara tecken i filhuvudet.
+    uploaded_file.filename = request.form.get("certificate_filename", uploaded_file.filename)
 
     try:
         expires_on = _resolve_certificate_expiry(
@@ -2076,8 +2129,7 @@ def user_upload_pdf_route():
             expiry_years_raw,
         )
     except ValueError as exc:
-        flash(str(exc), "error")
-        return redirect("/dashboard")
+        return _user_pdf_upload_error(str(exc))
 
     try:
         pdf.save_pdf_for_user(
@@ -2088,23 +2140,19 @@ def user_upload_pdf_route():
             expires_on=expires_on,
             logger=logger,
         )
+    except pdf.DuplicatePdfFilenameError as exc:
+        return _user_pdf_upload_error(str(exc), 409)
     except ValueError as exc:
-        flash(
-            _safe_user_error(
-                str(exc),
-                ALLOWED_PDF_UPLOAD_ERRORS,
-                "Filen kunde inte laddas upp. Kontrollera filformatet och försök igen.",
-            ),
-            "error",
-        )
-        return redirect("/dashboard")
+        return _user_pdf_upload_error(_pdf_upload_error_message(exc))
     except Exception:
         logger.exception("Kunde inte spara intyg för användare")
-        flash("Ett fel inträffade när intyget skulle sparas.", "error")
-        return redirect("/dashboard")
+        return _user_pdf_upload_error("Ett fel inträffade när intyget skulle sparas.", 500)
 
     flash("Intyget har laddats upp och sparats som PDF.", "success")
-    return redirect("/dashboard")
+    dashboard_url = url_for("dashboard")
+    if _is_ajax_pdf_upload():
+        return jsonify({"redirect_url": dashboard_url})
+    return redirect(dashboard_url)
 
 
 @app.post("/dashboard/kopplingsforfragan/<supervisor_hash>/godkann")
@@ -2260,14 +2308,20 @@ def user_update_pdf_route(pdf_id: int):
             400,
         )
 
-    if len(note) > 300:
-        return jsonify({"fel": "Anteckningen får vara högst 300 tecken."}), 400
+    if len(note) > PDF_NOTE_MAX_LENGTH:
+        return jsonify({"fel": PDF_NOTE_TOO_LONG_MESSAGE}), 400
 
     current_pdf = functions.get_pdf_metadata(personnummer_hash, pdf_id)
     current_expires_on = current_pdf.get("expires_on") if current_pdf else None
 
     try:
-        filename = pdf.build_editable_pdf_filename(filename_raw)
+        if current_pdf and filename_raw in {
+            current_pdf["filename"].strip(),
+            _editable_pdf_name(current_pdf).strip(),
+        }:
+            filename = current_pdf["filename"]
+        else:
+            filename = pdf.build_editable_pdf_filename(filename_raw)
         expires_on = _resolve_certificate_expiry(
             expiry_mode,
             expiry_date_raw,
@@ -2287,6 +2341,8 @@ def user_update_pdf_route(pdf_id: int):
             note,
             expires_on,
         )
+    except pdf.DuplicatePdfFilenameError as exc:
+        return jsonify({"fel": str(exc)}), 409
     except Exception:
         logger.exception("Kunde inte uppdatera intyg %s för användare", pdf_id)
         return jsonify({"fel": "Ett fel inträffade när intyget skulle uppdateras."}), 500
@@ -2340,6 +2396,7 @@ def user_upload_page():
         today_iso=date.today().isoformat(),
         max_upload_mb=UPLOAD_MAX_MB,
         max_upload_bytes=UPLOAD_MAX_BYTES,
+        max_note_chars=PDF_NOTE_MAX_LENGTH,
     )
 
 
@@ -2358,12 +2415,19 @@ def download_pdf(pdf_id: int):
         logger.warning("PDF %s hittades inte för användare %s", pdf_id, pnr_hash)
         abort(404)
     filename, content = pdf
-    logger.info("Användare %s hämtar %s (as_attachment=%s)", pnr_hash, filename, as_attachment)
-    response = make_response(content)
-    response.headers["Content-Type"] = "application/pdf"
-    disposition = "attachment" if as_attachment else "inline"
-    response.headers["Content-Disposition"] = f'{disposition}; filename="{filename}"'
-    return response
+    logger.info(
+        "Användare %s hämtar PDF %s (as_attachment=%s)",
+        mask_hash(pnr_hash),
+        pdf_id,
+        as_attachment,
+    )
+    return send_file(
+        io.BytesIO(content),
+        mimetype="application/pdf",
+        as_attachment=as_attachment,
+        download_name=filename,
+        conditional=False,
+    )
 
 
 @app.route("/share_pdf", methods=["POST"])
@@ -2505,7 +2569,7 @@ def view_pdf(pdf_id: int):
     if not pdf:
         logger.warning("PDF %s hittades inte för användare %s", pdf_id, pnr_hash)
         abort(404)
-    logger.info("Användare %s laddar ned %s via direktlänk", pnr_hash, pdf["filename"])
+    logger.info("Användare %s laddar ned PDF %s via direktlänk", mask_hash(pnr_hash), pdf_id)
     return redirect(url_for("download_pdf", pdf_id=pdf_id))
 
 
@@ -2573,10 +2637,14 @@ def admin():  # pragma: no cover
             pending_exists = functions.check_pending_user_hash(pnr_hash)
 
             # --- Save PDFs ---
-            pdf_records = [
-                pdf.save_pdf_for_user(personnummer, file_storage, [category], logger=logger)
-                for file_storage, category in zip(pdf_files, normalized_categories)
-            ]
+            pdf_records = pdf.save_pdfs_for_user(
+                personnummer,
+                [
+                    (file_storage, [category])
+                    for file_storage, category in zip(pdf_files, normalized_categories)
+                ],
+                logger=logger,
+            )
 
             # --- Return early for existing or pending users ---
             if user_exists:
@@ -2631,9 +2699,14 @@ def admin():  # pragma: no cover
             logger.error("Misslyckades med att skapa väntande användare för %s", mask_hash(pnr_hash))
             return jsonify({"status": "error", "message": "Kunde inte skapa standardkonto"}), 500
 
+        except pdf.DuplicatePdfFilenameError as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 409
         except ValueError as ve:
             logger.error("Värdefel under adminuppladdning: %s", ve)
-            return jsonify({"status": "error", "message": "Felaktiga användardata."}), 400
+            message = _safe_user_error(
+                str(ve), ALLOWED_PDF_UPLOAD_ERRORS, "Felaktiga användardata."
+            )
+            return jsonify({"status": "error", "message": message}), 400
         except RequestEntityTooLarge:
             raise
         except Exception as e:
@@ -4518,6 +4591,10 @@ def request_entity_too_large(_):  # pragma: no cover
         "/admin/"
     ):
         return jsonify({"status": "error", "message": UPLOAD_TOO_LARGE_MESSAGE}), 413
+    if endpoint == "user_upload_filename_check_route" or (
+        endpoint == "user_upload_pdf_route" and _is_ajax_pdf_upload()
+    ):
+        return jsonify({"fel": UPLOAD_TOO_LARGE_MESSAGE}), 413
     if endpoint in {"user_upload_page", "user_upload_pdf_route"} or request.path in {
         "/dashboard/ladda-upp",
         "/dashboard/upload",
