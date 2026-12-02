@@ -1,48 +1,30 @@
-.certificate-filters,
+.certificate-fields,
 .certificate-metadata {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
     gap: .85rem 1rem;
+    align-items: start;
 }
 
-.certificate-filters label,
-.certificate-filters input,
-.certificate-filters select {
-    min-width: 0;
-}
-
-.admin-content form label:has(input:not([type="checkbox"])),
-.admin-content form label:has(select) {
-    display: block;
-}
-
-.admin-content form input:not([type="hidden"], [type="checkbox"]) {
-    display: block;
-    width: 100%;
-    min-height: 2.8rem;
-    padding: .5rem .75rem;
-    font: inherit;
-    color: var(--admin-ink);
-    border: 1px solid var(--admin-line);
-    border-radius: .45rem;
-    background: #fffafb;
-}
-
-.certificate-filters > .certificate-actions {
+.certificate-file-field {
     grid-column: 1 / -1;
 }
 
-.certificate-actions {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: .6rem 1rem;
-    margin-block: .6rem;
+.certificate-fieldset {
+    min-width: 0;
+    margin: 0;
+    padding: .75rem;
+    border: 1px solid var(--admin-line);
+    border-radius: .45rem;
 }
 
-.certificate-table-scroll {
-    overflow-x: auto;
-    max-width: 100%;
+.certificate-fieldset legend {
+    padding-inline: .25rem;
+    font-weight: 650;
+}
+
+.file-category-item {
+    overflow-wrap: anywhere;
 }
 
 .certificate-table {
@@ -51,14 +33,8 @@
     text-align: left;
 }
 
-.certificate-table th,
-.certificate-table td {
-    padding: .7rem .6rem;
-    border-bottom: 1px solid var(--admin-line);
-    vertical-align: top;
-}
-
 .certificate-file-name,
+.certificate-table th,
 .certificate-table td,
 .certificate-metadata dd {
     overflow-wrap: anywhere;
@@ -83,21 +59,6 @@
 
 .certificate-metadata dd {
     margin-inline-start: 0;
-}
-
-.admin-content details.panel > summary {
-    font-weight: 650;
-    cursor: pointer;
-}
-
-.certificate-confirmation {
-    display: flex;
-    align-items: baseline;
-    gap: .6rem;
-}
-
-.certificate-confirmation input {
-    width: auto;
 }
 
 /* Copyright (c) Liam Suorsa and Mika Suorsa */

@@ -64,6 +64,7 @@ def admin_audit():
         target = account_ref
     start = criteria.get("fran", "")
     end = criteria.get("till", "")
+    order = "aldst" if criteria.get("sortering") == "aldst" else "nyast"
     page = max(1, min(100000, criteria.get("sida", 1, type=int)))
     audit = admin_audit_log_table.c
     classified = case(
@@ -140,9 +141,14 @@ def admin_audit():
             .order_by(accounts.display_name, accounts.username, accounts.id)
         ).mappings().all()
         if error is None:
+            order_by = (
+                (audit.created_at.asc(), audit.id.asc())
+                if order == "aldst"
+                else (audit.created_at.desc(), audit.id.desc())
+            )
             rows = (
                 conn.execute(
-                    query.order_by(audit.created_at.desc(), audit.id.desc())
+                    query.order_by(*order_by)
                     .limit(_PAGE_SIZE + 1)
                     .offset((page - 1) * _PAGE_SIZE)
                 )
@@ -185,6 +191,7 @@ def admin_audit():
         target=target,
         start=start,
         end=end,
+        order=order,
     ), 400 if error else 200
 
 

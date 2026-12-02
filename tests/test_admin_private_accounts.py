@@ -1,3 +1,5 @@
+import re
+
 from conftest import bind_test_admin_session
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -139,6 +141,40 @@ def test_private_identity_correction_keeps_certificate_id(empty_db):
             )
         )
     assert old_identity not in details and new_identity not in details
+
+
+def test_account_list_filters_survive_detail_and_change(empty_db):
+    account_id = create_standard_account(_PERSONNUMMER, "test@example.test", "Testkonto", "test")
+    admin = _client(is_admin=True)
+    result = admin.post("/admin/konton", data={
+        "csrf_token": "csrf-test", "sok": "test@example.test", "status": "vantande",
+        "sortering": "namn-fallande",
+    })
+    assert result.status_code == 200
+    detail_link = re.search(
+        rf'href="(/admin/konton/vantande/{account_id}\?lista=[^"]+)"',
+        result.get_data(as_text=True),
+    ).group(1)
+    assert "test@example.test" not in detail_link
+    detail = admin.post(detail_link, data={
+        "csrf_token": "csrf-test", "namn": "Nytt namn", "epost": "test@example.test",
+        "atgard": "uppdatera",
+    }, follow_redirects=True)
+    assert detail.status_code == 200
+    back_link = re.search(
+        r'href="(/admin/konton\?lista=[^"]+)">Tillbaka till standardkonton',
+        detail.get_data(as_text=True),
+    ).group(1)
+    restored = admin.get(back_link).get_data(as_text=True)
+    assert 'type="search" value="test@example.test"' in restored
+    assert 'value="vantande" selected' in restored
+    assert 'value="namn-fallande" selected' in restored
+    assert "Nytt namn" in restored
+
+    second_session = _client(is_admin=True)
+    with second_session.session_transaction() as browser:
+        browser["csrf_token"] = "annat-testvärde"
+    assert 'type="search" value=""' in second_session.get(back_link).get_data(as_text=True)
 
 
 # Copyright (c) Liam Suorsa and Mika Suorsa

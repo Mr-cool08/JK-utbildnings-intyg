@@ -1,7 +1,7 @@
 {% extends 'admin_base.html' %}
 {% block title %}Ansökningar{% endblock %}
 {% block content %}
-<h1>Ansökningar</h1>
+<header class="admin-page-header"><h1>Ansökningar</h1></header>
 
 <section class="panel" aria-labelledby="application-search-title">
     <h2 id="application-search-title">Sök ansökningar</h2>
@@ -9,7 +9,7 @@
         <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
         <div class="admin-field">
             <label for="applicationSearch">Namn, e-post, företag eller ansökningsnummer</label>
-            <input id="applicationSearch" type="text" name="search" maxlength="200" autocomplete="off" value="{{ filters.search }}">
+            <input id="applicationSearch" type="search" name="search" maxlength="200" autocomplete="off" value="{{ filters.search }}">
         </div>
         <div class="admin-field">
             <label for="applicationStatus">Status</label>
@@ -29,24 +29,31 @@
                 {% endfor %}
             </select>
         </div>
-        <div class="admin-field">
-            <label for="applicationFrom">Inskickad från</label>
-            <input id="applicationFrom" type="date" name="from_date" value="{{ filters.from_date }}">
+        <details class="admin-filter-options"{% if filters.from_date or filters.through_date or filters.sort != 'newest' %} open{% endif %}>
+            <summary>Datum och sortering</summary>
+            <div class="admin-filters">
+                <div class="admin-field">
+                    <label for="applicationFrom">Inskickad från</label>
+                    <input id="applicationFrom" type="date" name="from_date" value="{{ filters.from_date }}">
+                </div>
+                <div class="admin-field">
+                    <label for="applicationThrough">Inskickad till</label>
+                    <input id="applicationThrough" type="date" name="through_date" value="{{ filters.through_date }}">
+                </div>
+                <div class="admin-field">
+                    <label for="applicationSort">Sortera efter</label>
+                    <select id="applicationSort" name="sort">
+                        {% for value, label in [('newest', 'Nyaste först'), ('oldest', 'Äldsta först'), ('name', 'Namn')] %}
+                        <option value="{{ value }}"{% if value == filters.sort %} selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+            </div>
+        </details>
+        <div class="button-row">
+            <button type="submit" class="btn">Visa ansökningar</button>
+            <a class="btn-link" href="{{ url_for('admin.admin_applications') }}">Rensa sökningen</a>
         </div>
-        <div class="admin-field">
-            <label for="applicationThrough">Inskickad till</label>
-            <input id="applicationThrough" type="date" name="through_date" value="{{ filters.through_date }}">
-        </div>
-        <div class="admin-field">
-            <label for="applicationSort">Sortera efter</label>
-            <select id="applicationSort" name="sort">
-                {% for value, label in [('newest', 'Nyaste först'), ('oldest', 'Äldsta först'), ('name', 'Namn')] %}
-                <option value="{{ value }}"{% if value == filters.sort %} selected{% endif %}>{{ label }}</option>
-                {% endfor %}
-            </select>
-        </div>
-        <button type="submit" class="btn">Visa ansökningar</button>
-        <a class="btn-link" href="{{ url_for('admin.admin_applications') }}">Rensa sökningen</a>
     </form>
 </section>
 
@@ -57,26 +64,26 @@
     {% elif not applications %}
     <p class="empty-state">Inga ansökningar matchar sökningen.</p>
     {% else %}
-    <div class="responsive-table" tabindex="0" role="region" aria-label="Ansökningar">
-        <table>
-            <thead><tr>
-                <th scope="col">Namn och kontakt</th>
-                <th scope="col">Kontotyp</th>
-                <th scope="col">Företag</th>
-                <th scope="col">Inskickad</th>
-                <th scope="col">Status</th>
+    <div class="admin-table-scroll" tabindex="0" role="region" aria-label="Ansökningar">
+        <table class="admin-card-table" role="table">
+            <thead role="rowgroup"><tr role="row">
+                <th scope="col" role="columnheader">Namn och kontakt</th>
+                <th scope="col" role="columnheader">Kontotyp</th>
+                <th scope="col" role="columnheader">Företag</th>
+                <th scope="col" role="columnheader">Inskickad</th>
+                <th scope="col" role="columnheader">Status</th>
             </tr></thead>
-            <tbody>
+            <tbody role="rowgroup">
                 {% for application in applications %}
-                <tr>
-                    <td>
-                        <a href="{{ url_for('admin.admin_application_detail', application_id=application.id) }}">{{ application.name }}</a>
+                <tr role="row">
+                    <th scope="row" role="rowheader">
+                        <a href="{{ url_for('admin.admin_application_detail', application_id=application.id, lista=list_ref or none) }}">{{ application.name }}</a>
                         <br>{{ application.email }}
-                    </td>
-                    <td>{{ account_type_labels.get(application.account_type, 'Okänd') }}</td>
-                    <td>{{ application.company_name or '–' }}</td>
-                    <td>{{ application.created_label }}</td>
-                    <td><span class="status-badge badge-{{ application.status }}">{{ status_labels.get(application.status, 'Okänd') }}</span></td>
+                    </th>
+                    <td role="cell" data-label="Kontotyp">{{ account_type_labels.get(application.account_type, 'Okänd') }}</td>
+                    <td role="cell" data-label="Företag">{{ application.company_name or '–' }}</td>
+                    <td role="cell" data-label="Inskickad">{{ application.created_label }}</td>
+                    <td role="cell" data-label="Status"><span class="status-badge badge-{{ application.status }}">{{ status_labels.get(application.status, 'Okänd') }}</span></td>
                 </tr>
                 {% endfor %}
             </tbody>
@@ -84,14 +91,14 @@
     </div>
     {% endif %}
     {% if not error and (page > 1 or has_next) %}
-    <form class="button-row" action="{{ url_for('admin.admin_search_applications') }}" method="post" aria-label="Sidindelning">
+    <form class="admin-pagination" action="{{ url_for('admin.admin_search_applications') }}" method="post" aria-label="Sidindelning">
         <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
         {% for name, value in filters.items() if name != 'page' %}
         <input type="hidden" name="{{ name }}" value="{{ value }}">
         {% endfor %}
-        {% if page > 1 %}<button class="btn btn-secondary" name="page" value="{{ page - 1 }}">Föregående sida</button>{% endif %}
-        <span>Sida {{ page }}</span>
-        {% if has_next %}<button class="btn btn-secondary" name="page" value="{{ page + 1 }}">Nästa sida</button>{% endif %}
+        {% if page > 1 %}<button type="submit" class="btn btn-outline" name="page" value="{{ page - 1 }}">Föregående sida</button>{% endif %}
+        <span aria-current="page">Sida {{ page }}</span>
+        {% if has_next %}<button type="submit" class="btn btn-outline" name="page" value="{{ page + 1 }}">Nästa sida</button>{% endif %}
     </form>
     {% endif %}
 </section>

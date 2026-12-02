@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from functools import lru_cache
 import os
 import secrets
@@ -102,6 +103,36 @@ def authenticate_admin_account(username: str, password: str) -> AdminActor | Non
             conn=conn,
         )
         return actor
+
+
+def record_admin_login(actor: AdminActor) -> AdminActor | None:
+    account = admin_accounts_table
+    with admin_accounts_transaction() as conn:
+        recorded = conn.execute(
+            account.update().where(
+                account.c.id == actor.id,
+                account.c.active.is_(True),
+                account.c.session_version == actor.session_version,
+            ).values(last_login_at=datetime.now(timezone.utc)).returning(
+                account.c.id,
+                account.c.username,
+                account.c.display_name,
+                account.c.session_version,
+            )
+        ).one_or_none()
+        if recorded is None:
+            return None
+        current = AdminActor(
+            recorded.id, recorded.username, recorded.display_name, recorded.session_version,
+        )
+        log_admin_action(
+            current.display_name,
+            "loggade in som administratör",
+            f"administratorskonto={current.id}",
+            actor=current,
+            conn=conn,
+        )
+    return current
 
 
 # Copyright (c) Liam Suorsa and Mika Suorsa

@@ -4,60 +4,78 @@
 <link rel="stylesheet" href="{{ url_for('static', filename='css/admin_certificates.css') }}">
 {% endblock %}
 {% block content %}
-<h1>Integrationer</h1>
+<header class="admin-page-header"><h1>Integrationer</h1></header>
 <section class="panel" aria-labelledby="internal-imports-heading">
   <h2 id="internal-imports-heading">Importer från interna intygs-API:et</h2>
-  <form id="integration-filters" class="certificate-filters" method="post" action="{{ url_for('admin.admin_integrations') }}">
+  <form id="integration-filters" class="admin-filters" method="post" action="{{ url_for('admin.admin_integrations') }}">
     <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
-    <label>Import-ID eller intygs-ID <input type="search" name="sok" value="{{ requested }}" maxlength="36"></label>
-    <label>Status
-      <select name="status">
+    <div class="admin-field">
+      <label for="import-search">Import-ID eller intygs-ID</label>
+      <input id="import-search" type="search" name="sok" value="{{ requested }}" maxlength="36">
+    </div>
+    <div class="admin-field">
+      <label for="import-status">Status</label>
+      <select id="import-status" name="status">
         <option value="">Alla importer</option>
         <option value="saknas"{{ ' selected' if status == 'saknas' }}>Intyg saknas</option>
         <option value="mottagare"{{ ' selected' if status == 'mottagare' }}>Mottagarkonto saknas</option>
         <option value="aktivering"{{ ' selected' if status == 'aktivering' }}>Aktiveringsmejl misslyckades</option>
       </select>
-    </label>
-    <label>Sortering
-      <select name="sortering">
+    </div>
+    <div class="admin-field">
+      <label for="import-order">Sortera efter</label>
+      <select id="import-order" name="sortering">
         <option value="">Nyaste importer</option>
         <option value="aldst"{{ ' selected' if order == 'aldst' }}>Äldsta importer</option>
       </select>
-    </label>
-    <div class="certificate-actions">
+    </div>
+    <div class="button-row">
       <button class="btn" type="submit">Filtrera</button>
-      <a href="{{ url_for('admin.admin_integrations') }}">Rensa filter</a>
+      <a class="btn-link" href="{{ url_for('admin.admin_integrations') }}">Rensa filter</a>
     </div>
   </form>
 
   {% if imports %}
-  <div class="certificate-table-scroll" tabindex="0" role="region" aria-label="Importresultat">
-    <table class="certificate-table">
-      <thead><tr><th scope="col">Import-ID</th><th scope="col">Intyg och version</th><th scope="col">Mottagare</th><th scope="col">Aktiveringsmejl</th><th scope="col">Tidpunkter (UTC)</th></tr></thead>
-      <tbody>
+  <div class="admin-table-scroll" tabindex="0" role="region" aria-label="Importresultat">
+    <table class="certificate-table admin-card-table" role="table">
+      <thead role="rowgroup">
+        <tr role="row">
+          <th scope="col" role="columnheader">Intyg och version</th>
+          <th scope="col" role="columnheader">Mottagare</th>
+          <th scope="col" role="columnheader">Aktiveringsmejl</th>
+          <th scope="col" role="columnheader">Import-ID</th>
+          <th scope="col" role="columnheader">Tidpunkter (UTC)</th>
+        </tr>
+      </thead>
+      <tbody role="rowgroup">
         {% for item in imports %}
-        <tr>
-          <td>{{ item.id }}</td>
-          <td>
+        <tr role="row">
+          <th scope="row" role="rowheader">
             {% if item.filename %}
-              <a href="{{ url_for('admin.admin_certificate_detail', pdf_id=item.pdf_id) }}">{{ item.filename }}</a>
+              <a href="{{ url_for('admin.admin_certificate_detail', pdf_id=item.pdf_id, lista=list_ref or none) }}">{{ item.filename }}</a>
             {% else %}<strong>Intyg saknas</strong>{% endif %}
-            <small>Intyg {{ item.pdf_id }} · Version {{ item.version }}</small>
-          </td>
-          <td>
-            {% if item.active_account_id %}<a href="{{ url_for('admin.admin_account_detail', account_id=item.active_account_id, status='aktiv') }}">{{ item.recipient }}</a>
-            {% elif item.pending_account_id %}<a href="{{ url_for('admin.admin_account_detail', account_id=item.pending_account_id, status='vantande') }}">{{ item.recipient }}</a>
+            <br><small>Intyg {{ item.pdf_id }} · Version {{ item.version }}</small>
+          </th>
+          <td role="cell" data-label="Mottagare">
+            {% if item.active_account_id %}<a href="{{ url_for('admin.admin_account_detail', account_id=item.active_account_id, status='aktiv', lista=list_ref or none) }}">{{ item.recipient }}</a>
+            {% elif item.pending_account_id %}<a href="{{ url_for('admin.admin_account_detail', account_id=item.pending_account_id, status='vantande', lista=list_ref or none) }}">{{ item.recipient }}</a>
             <small>Väntar på aktivering</small>
             {% elif item.filename %}Mottagarkonto saknas{% else %}Uppgift saknas{% endif %}
           </td>
-          <td>
+          <td role="cell" data-label="Aktiveringsmejl">
             {% if item.has_activation %}
               {{ activation_labels.get(item.activation_state, 'Status saknas') }}
-              {% if item.attempts is not none %}<small>Försök {{ item.attempts }}</small>{% endif %}
-              {% if item.error_code %}<small>{{ activation_errors.get(item.error_code, 'Utskicket behöver granskas i e-postöversikten.') }}</small>{% endif %}
+              {% if item.attempts is not none or item.error_code %}
+              <details>
+                <summary>Uppgifter om utskicket</summary>
+                {% if item.attempts is not none %}<p>Antal försök <strong>{{ item.attempts }}</strong></p>{% endif %}
+                {% if item.error_code %}<p>{{ activation_errors.get(item.error_code, 'Utskicket behöver granskas i e-postöversikten.') }}</p>{% endif %}
+              </details>
+              {% endif %}
             {% else %}Ingen aktivering skapades{% endif %}
           </td>
-          <td>
+          <td role="cell" data-label="Import-ID">{{ item.id }}</td>
+          <td role="cell" data-label="Tidpunkter (UTC)">
             {% if item.first_import %}{{ item.first_import.strftime('%Y-%m-%d %H:%M') }}{% else %}Importtid saknas{% endif %}
             {% if item.last_operation and item.last_operation != item.first_import %}<small>Senaste API-åtgärd {{ item.last_operation.strftime('%Y-%m-%d %H:%M') }}</small>{% endif %}
           </td>
@@ -67,38 +85,66 @@
     </table>
   </div>
   {% else %}
-  <p>Inga importer matchar filtret.</p>
+  <p role="status">Inga importer matchar filtret.</p>
   {% endif %}
   {% if page > 1 or has_next %}
-  <nav class="certificate-actions" aria-label="Resultatsidor">
-    {% if page > 1 %}<button type="submit" form="integration-filters" name="sida" value="{{ page - 1 }}">Föregående</button>{% endif %}
-    <span>Sida {{ page }}</span>
-    {% if has_next %}<button type="submit" form="integration-filters" name="sida" value="{{ page + 1 }}">Nästa</button>{% endif %}
+  <nav class="admin-pagination" aria-label="Resultatsidor">
+    {% if page > 1 %}<a class="btn btn-outline" href="{{ url_for('admin.admin_integrations', lista=list_ref, sida=page - 1, _anchor='internal-imports-heading') }}">Föregående</a>{% endif %}
+    <span aria-current="page">Sida {{ page }}</span>
+    {% if has_next %}<a class="btn btn-outline" href="{{ url_for('admin.admin_integrations', lista=list_ref, sida=page + 1, _anchor='internal-imports-heading') }}">Nästa</a>{% endif %}
   </nav>
   {% endif %}
 </section>
 <section class="panel" aria-labelledby="import-errors-heading">
-  <h2 id="import-errors-heading">Senaste registrerade importfel</h2>
+  <h2 id="import-errors-heading">Registrerade importfel</h2>
+  {% if import_errors or error_page > 1 %}
+  <details{% if error_page > 1 or request.args.get('fel_sida') %} open{% endif %}>
+  <summary>Fel från de senaste 30 dagarna</summary>
   {% if import_errors %}
-  <p>Fel från autentiserade anrop visas per timme för de senaste 30 dagarna.</p>
-  <div class="certificate-table-scroll" tabindex="0" role="region" aria-label="Importfel">
-    <table class="certificate-table">
-      <thead><tr><th scope="col">Timme (UTC)</th><th scope="col">Åtgärd</th><th scope="col">Fel</th><th scope="col">Antal</th><th scope="col">Senaste förfråge-ID</th></tr></thead>
-      <tbody>
+  <p>Fel från autentiserade anrop grupperas per timme.</p>
+  <div class="admin-table-scroll" tabindex="0" role="region" aria-label="Importfel">
+    <table class="certificate-table admin-card-table" role="table">
+      <thead role="rowgroup">
+        <tr role="row">
+          <th scope="col" role="columnheader">Fel</th>
+          <th scope="col" role="columnheader">Timme (UTC)</th>
+          <th scope="col" role="columnheader">Åtgärd</th>
+          <th scope="col" role="columnheader">Antal</th>
+          <th scope="col" role="columnheader">Senaste förfråge-ID</th>
+        </tr>
+      </thead>
+      <tbody role="rowgroup">
         {% for error in import_errors %}
-        <tr>
-          <td>{{ error.hour.strftime('%Y-%m-%d %H:00') }}</td>
-          <td>{{ 'Import' if error.operation == 'import' else 'PDF-ersättning' }}</td>
-          <td>{{ error_messages.get(error.code, 'Anropet misslyckades.') }} <small>HTTP {{ error.status }} · {{ error.code }}</small></td>
-          <td>{{ error.count }}</td>
-          <td>{{ error.last_request_id }}</td>
+        <tr role="row">
+          <th scope="row" role="rowheader">{{ error_messages.get(error.code, 'Anropet misslyckades.') }}</th>
+          <td role="cell" data-label="Timme (UTC)">{{ error.hour.strftime('%Y-%m-%d %H:00') }}</td>
+          <td role="cell" data-label="Åtgärd">{{ 'Import' if error.operation == 'import' else 'PDF-ersättning' }}</td>
+          <td role="cell" data-label="Antal">{{ error.count }}</td>
+          <td role="cell" data-label="Senaste förfråge-ID">
+            {{ error.last_request_id }}
+            <details>
+              <summary>Tekniska uppgifter</summary>
+              <p>HTTP {{ error.status }} · {{ error.code }}</p>
+            </details>
+          </td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
   {% else %}
-  <p>Inga importfel har registrerats.</p>
+  <p role="status">Inga importfel på den här sidan.</p>
+  {% endif %}
+  {% if error_page > 1 or errors_have_next %}
+  <nav class="admin-pagination" aria-label="Sidor med importfel">
+    {% if error_page > 1 %}<a class="btn btn-outline" href="{{ url_for('admin.admin_integrations', lista=list_ref, fel_sida=error_page - 1, _anchor='import-errors-heading') }}">Föregående</a>{% endif %}
+    <span aria-current="page">Sida {{ error_page }}</span>
+    {% if errors_have_next %}<a class="btn btn-outline" href="{{ url_for('admin.admin_integrations', lista=list_ref, fel_sida=error_page + 1, _anchor='import-errors-heading') }}">Nästa</a>{% endif %}
+  </nav>
+  {% endif %}
+  </details>
+  {% else %}
+  <p role="status">Inga importfel har registrerats under de senaste 30 dagarna.</p>
   {% endif %}
 </section>
 {% endblock %}

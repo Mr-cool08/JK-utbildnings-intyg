@@ -32,7 +32,7 @@ def main():
                 menu = page.get_by_text("Meny", exact=True)
                 menu.focus()
                 menu.press("Enter")
-            page.get_by_role("link", name="Konton", exact=True).click()
+            page.get_by_role("link", name="Standardkonton", exact=True).click()
             page.get_by_role("link", name="Skapa standardkonto").click()
             name = f"Syntetiskt testkonto {width}"
             personnummer = "19900101-0017" if width == 1440 else "19900201-0015"
@@ -52,9 +52,20 @@ def main():
             page.get_by_label("Jag vill ge kontot åtkomst igen.").check()
             page.get_by_role("button", name="Återaktivera kontot").click()
             expect(page.get_by_text("Väntar på aktivering", exact=True)).to_be_visible()
+            page.get_by_role("link", name="Tillbaka till standardkonton").click()
+            search = page.get_by_role("searchbox", name="Namn eller e-post")
+            search.fill(name)
+            page.get_by_role("button", name="Sök", exact=True).click()
+            page.get_by_role("link", name=name, exact=True).click()
+            assert name not in page.url
+            expect(page.locator(".admin-menu-links a[aria-current=location]")).to_have_text(
+                "Standardkonton"
+            )
             page.screenshot(
                 path=Path(screenshots) / f"admin-standardkonto-{width}.png", full_page=True
             )
+            page.get_by_role("link", name="Tillbaka till standardkonton").click()
+            expect(search).to_have_value(name)
             page.goto(f"{origin}/admin")
             page.screenshot(path=Path(screenshots) / f"admin-oversikt-{width}.png", full_page=True)
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")

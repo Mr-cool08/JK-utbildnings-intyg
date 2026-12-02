@@ -2,10 +2,13 @@
 {% block title %}Logga ut{% endblock %}
 {% block content %}
 <h1>Logga ut</h1>
-<form action="{{ url_for('admin.logout_admin') }}" method="post" class="panel">
+<form action="{{ url_for('admin.logout_admin') }}" method="post" class="panel admin-form">
   <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
   {% if error %}<p class="admin-feedback admin-feedback-error" role="alert">{{ error }}</p>{% endif %}
-  <button type="submit" class="btn">Logga ut</button>
+  <div class="button-row">
+    <button type="submit" class="btn">Logga ut</button>
+    <a class="btn btn-outline" href="{{ url_for('admin.admin') }}">Stanna kvar</a>
+  </div>
 </form>
 {% endblock %}
 <!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

@@ -2,25 +2,32 @@
 {% block title %}Fristående företagskonton{% endblock %}
 {% block content %}
 <header class="admin-page-header">
-    <a class="btn-link" href="{{ url_for('admin.admin_company_accounts') }}">Alla företag</a>
     <h1>Fristående företagskonton</h1>
-    <p>Koppla konton som saknar företag till ett bekräftat organisationsnummer.</p>
+    <a class="btn-link" href="{{ url_for('admin.admin_company_accounts') }}">Till alla företag</a>
 </header>
-<section class="panel admin-company-fields">
-    <form class="inline-form" method="get">
-        <label for="legacy-search">Namn eller e-post</label>
-        <input id="legacy-search" name="q" value="{{ search }}" type="search" maxlength="200">
+<section class="panel">
+    <p>Koppla konton som saknar företag till ett bekräftat organisationsnummer.</p>
+    <form class="admin-filters" method="get">
+        <div class="admin-field">
+            <label for="legacy-search">Namn eller e-post</label>
+            <input id="legacy-search" name="q" value="{{ search }}" type="search" maxlength="200">
+        </div>
         <button class="btn" type="submit">Sök</button>
     </form>
     {% for account in accounts %}
     <details class="admin-detail">
         <summary>{{ account.name }} · {{ account_statuses[account.kind] }}</summary>
         <p>{{ account.email or 'Äldre e-postreferens' }}</p>
-        <form class="stacked-form" method="post" action="{{ url_for('admin.admin_attach_legacy_company_account', kind=account.kind, credential_id=account.id) }}">
+        <form class="admin-form" method="post" action="{{ url_for('admin.admin_attach_legacy_company_account', kind=account.kind, credential_id=account.id, lista=list_ref or none) }}">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <label for="attach-{{ account.kind }}-{{ account.id }}">Bekräftat organisationsnummer</label>
-            <input id="attach-{{ account.kind }}-{{ account.id }}" name="orgnr" inputmode="numeric" maxlength="13" required>
-            <label><input type="checkbox" name="confirm" value="yes" required> Jag har kontrollerat att kontot tillhör det angivna företaget.</label>
+            <div class="admin-field">
+                <label for="attach-{{ account.kind }}-{{ account.id }}">Bekräftat organisationsnummer</label>
+                <input id="attach-{{ account.kind }}-{{ account.id }}" name="orgnr" inputmode="numeric" maxlength="13" required>
+            </div>
+            <label class="admin-check">
+                <input type="checkbox" name="confirm" value="yes" required>
+                <span>Jag har kontrollerat att kontot tillhör det angivna företaget.</span>
+            </label>
             <button class="btn" type="submit">Koppla till företag</button>
         </form>
     </details>

@@ -4,9 +4,9 @@ from datetime import date
 import importlib
 import logging
 from pathlib import Path
+from xml.etree.ElementTree import Element
 
 from flask import current_app, jsonify, render_template, request
-from markupsafe import Markup, escape
 
 from functions.admin_overview import load_admin_overview
 
@@ -16,29 +16,23 @@ from .http import _require_admin, blueprint
 logger = logging.getLogger(__name__)
 
 
-def _render_basic_markdown(text: str) -> str:
-    rendered_lines = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("## "):
-            rendered_lines.append(f"<h2>{escape(stripped[3:].strip())}</h2>")
-            continue
-        if stripped.startswith("# "):
-            rendered_lines.append(f"<h1>{escape(stripped[2:].strip())}</h1>")
-            continue
-        if stripped:
-            rendered_lines.append(f"<p>{escape(stripped)}</p>")
-    return "\n".join(rendered_lines)
-
-
-def render_markdown_content(text: str) -> Markup:
-    markdown_spec = importlib.util.find_spec("markdown")
-    if markdown_spec is None:
-        logger.warning("Markdown-biblioteket saknas, använder enkel renderare.")
-        return Markup(_render_basic_markdown(text))
-    markdown_module = importlib.import_module("markdown")
-    rendered = markdown_module.markdown(text, extensions=["extra"])
-    return Markup(rendered)
+def _guide_sections(text: str) -> tuple[str, list[tuple[str, list[Element]]]]:
+    # Tolka guidefilen till textelement. Jinja sköter kodning och tillåtna taggar.
+    lines = [line for line in text.splitlines() if not line.startswith("<!-- Copyright")]
+    markdown = importlib.import_module("markdown").Markdown()
+    markdown.inlinePatterns.deregister("html")
+    root = markdown.parser.parseDocument(lines).getroot()
+    markdown.treeprocessors["inline"].run(root)
+    title = "Guide för adminpanelen"
+    sections: list[tuple[str, list[Element]]] = [("", [])]
+    for node in root:
+        if node.tag == "h1":
+            title = "".join(node.itertext())
+        elif node.tag == "h2":
+            sections.append(("".join(node.itertext()), []))
+        else:
+            sections[-1][1].append(node)
+    return title, sections
 
 
 @blueprint.get("/admin")
@@ -55,9 +49,8 @@ def admin_guide():  # pragma: no cover
     except FileNotFoundError:
         logger.error("Admin guide-fil saknas")
         guide_content = "Guiden kunde inte hittas."
-    rendered_guide = render_markdown_content(guide_content)
-    logger.debug("Renderar admin guide-sida")
-    return render_template("admin_guide.html", guide_content=rendered_guide)
+    title, sections = _guide_sections(guide_content)
+    return render_template("admin_guide.html", guide_title=title, sections=sections)
 
 
 @blueprint.post("/admin/api/klientlogg")

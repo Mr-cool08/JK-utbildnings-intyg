@@ -5,6 +5,7 @@ import re
 
 from flask import abort, render_template, request
 from sqlalchemy import and_, func, or_, select
+from werkzeug.datastructures import MultiDict
 
 from functions.database import (
     certificate_import_errors_table,
@@ -18,6 +19,7 @@ from functions.database import (
 from functions.internal_activation import internal_activations_table
 
 from .http import _require_admin, blueprint
+from .list_context import list_reference, remember_list, restore_list
 
 
 _PAGE_SIZE = 25
@@ -49,13 +51,30 @@ _IMPORT_ERRORS = {
 @blueprint.route("/admin/integrationer", methods=["GET", "POST"])
 def admin_integrations():
     _require_admin()
-    filters = request.form if request.method == "POST" else request.args
+    restored = restore_list("integrationer") if request.method == "GET" else None
+    if restored is not None:
+        filters = MultiDict(restored)
+    else:
+        filters = request.form if request.method == "POST" else request.args
     requested = filters.get("sok", "").strip()
     if requested and not _IMPORT_SEARCH.fullmatch(requested):
         abort(400, description="Ange ett import-ID eller intygs-ID.")
     status = filters.get("status", "")
-    order = filters.get("sortering", "")
-    page = max(1, min(100_000, filters.get("sida", 1, type=int)))
+    if status not in {"saknas", "aktivering", "mottagare"}:
+        status = ""
+    order = "aldst" if filters.get("sortering") == "aldst" else ""
+    raw_page = request.args.get("sida", type=int) if restored else None
+    raw_error_page = request.args.get("fel_sida", type=int) if restored else None
+    page = max(1, min(100_000, raw_page or filters.get("sida", 1, type=int)))
+    error_page = max(1, min(100_000, raw_error_page or filters.get("fel_sida", 1, type=int)))
+    state = {
+        "sok": requested, "status": status, "sortering": order,
+        "sida": str(page), "fel_sida": str(error_page),
+    }
+    list_ref = (
+        list_reference("integrationer") if restored == state
+        else remember_list("integrationer", state)
+    )
     imports = certificate_imports_table.c
     operations = certificate_import_operations_table.c
     pdfs = user_pdfs_table.c
@@ -127,8 +146,10 @@ def admin_integrations():
                 .order_by(
                     certificate_import_errors_table.c.hour.desc(),
                     certificate_import_errors_table.c.code,
+                    certificate_import_errors_table.c.operation,
                 )
-                .limit(25)
+                .offset((error_page - 1) * _PAGE_SIZE)
+                .limit(_PAGE_SIZE + 1)
             )
             .mappings()
             .all()
@@ -141,9 +162,12 @@ def admin_integrations():
         order=order,
         page=page,
         has_next=len(rows) > _PAGE_SIZE,
+        list_ref=list_ref,
         activation_labels=_ACTIVATION_LABELS,
         activation_errors=_ACTIVATION_ERRORS,
-        import_errors=errors,
+        import_errors=errors[:_PAGE_SIZE],
+        error_page=error_page,
+        errors_have_next=len(errors) > _PAGE_SIZE,
         error_messages=_IMPORT_ERRORS,
     )
 

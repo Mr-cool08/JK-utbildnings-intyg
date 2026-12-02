@@ -1,6 +1,7 @@
 from conftest import bind_test_admin_session
 import csv
 import io
+import re
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
@@ -12,14 +13,18 @@ import functions
 from functions.company_administration import (
     add_company_account_connection,
     attach_legacy_company_account,
+    list_admin_companies,
+    list_legacy_company_accounts,
     move_company_membership,
     register_admin_company_account,
     remove_company_account_connection,
     save_admin_company,
+    search_company_targets,
     set_company_account_blocked,
 )
 from functions.database import (
     admin_mail_attempts_table,
+    companies_table,
     company_users_table,
     organization_link_requests_table,
     pending_supervisors_table,
@@ -77,6 +82,31 @@ def _add_standard_user(db):
             username="Testanvändare", email="anvandare@example.test", personnummer=identity, password="syntetiskt",
         ))
         return result.inserted_primary_key[0], identity
+
+
+def test_company_detail_keeps_search_and_sort_after_save(empty_db):
+    company_id = _company()
+    _company(OTHER_ORGNR, "Annat bolag")
+    with _admin_client() as client:
+        listing = client.get("/admin/foretagskonto?q=Exempelbolaget&sort=orgnr")
+        target = re.search(
+            rf'href="(/admin/foretag/{company_id}\?lista=([^"]+))"',
+            listing.get_data(as_text=True),
+        )
+        assert target is not None
+        saved = client.post(
+            target[1],
+            data={"csrf_token": "test-token", "action": "spara", "name": "Exempelbolaget AB"},
+            follow_redirects=True,
+        )
+        assert saved.status_code == 200
+        return_url = f"/admin/foretagskonto?lista={target[2]}"
+        assert f'href="{return_url}"' in saved.get_data(as_text=True)
+        returned = client.get(return_url).get_data(as_text=True)
+        assert 'value="Exempelbolaget"' in returned
+        assert 'value="orgnr" selected>' in returned
+        assert "Exempelbolaget AB" in returned
+        assert "Annat bolag" not in returned
 
 
 def test_company_accounts_login_individually_and_blocking_revokes_old_session(empty_db):
@@ -186,7 +216,8 @@ def test_company_membership_repair_requires_remediating_existing_data_access(emp
     assert functions.verify_supervisor_credentials(FIRST_EMAIL, PASSWORD)
 
 
-def test_invoicing_export_counts_users_once_and_prevents_formulas(empty_db):
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_invoicing_export_counts_users_once_and_prevents_formulas(empty_db, method):
     company_id = _company(name="=Testbolag")
     first = _account(company_id)
     _account(company_id, SECOND_EMAIL, activate=False)
@@ -199,7 +230,14 @@ def test_invoicing_export_counts_users_once_and_prevents_formulas(empty_db):
     page = client.get("/admin/fakturering?q=Testbolag")
     assert page.status_code == 200
     assert "Väntar på aktivering (1)" in page.text
-    export = client.get("/admin/fakturering?q=Testbolag&export=csv")
+    if method == "POST":
+        export = client.post("/admin/fakturering", data={
+            "q": "Testbolag", "export": "csv", "csrf_token": "test-token",
+        })
+    else:
+        export = client.get("/admin/fakturering?q=Testbolag&export=csv")
+    assert export.status_code == 200
+    assert export.mimetype == "text/csv"
     rows = list(csv.DictReader(io.StringIO(export.data.decode("utf-8-sig")), delimiter=";"))
     assert rows[0]["Företag"] == "'=Testbolag"
     assert rows[0]["Företagskonton"] == "2"
@@ -218,6 +256,23 @@ def test_move_existing_link_requires_reviewed_consent_and_preserves_service_id(e
     with empty_db.connect() as conn:
         connection_id = conn.scalar(select(supervisor_connections_table.c.id))
 
+    with _admin_client() as client:
+        detail = client.get(f"/admin/foretag/{source_company}").get_data(as_text=True)
+        assert f'id="move-target-{connection_id}"' not in detail
+        results = client.post(
+            f"/admin/foretag/{source_company}/standardkonton",
+            data={
+                "csrf_token": "test-token", "target_connection": connection_id,
+                "target_q": OTHER_ORGNR,
+            },
+        )
+        assert results.status_code == 200
+        html = results.get_data(as_text=True)
+        assert f'id="company-connection-{connection_id}" open' in html
+        assert f'id="move-target-{connection_id}"' in html
+        assert f'· {SECOND_EMAIL}</option>' in html
+        assert f'· {FIRST_EMAIL}</option>' not in html
+
     with pytest.raises(ValueError, match="samtycket"):
         remove_company_account_connection(
             source_company, source.account_id, connection_id, target_account_id=target.account_id,
@@ -232,6 +287,67 @@ def test_move_existing_link_requires_reviewed_consent_and_preserves_service_id(e
     assert relation.id == connection_id
     assert relation.supervisor_email == SECOND_EMAIL
     assert relation.user_personnummer == identity
+
+
+@pytest.fixture(params=["empty_db", "postgres_admin_db"])
+def company_list_db(request):
+    return request.getfixturevalue(request.param)
+
+
+def test_company_target_search_bounds_active_results_and_matches_legacy_reference(company_list_db):
+    company_id = _company()
+    accounts = []
+    with company_list_db.begin() as conn:
+        for index in range(5):
+            address = f"syntetisk-{index}@example.test"
+            account = conn.execute(company_users_table.insert().values(
+                name=f"Testkonto {index}", company_id=company_id, email=address,
+                role="foretagskonto",
+            )).inserted_primary_key[0]
+            accounts.append(account)
+            conn.execute(supervisors_table.insert().values(
+                name=f"Testkonto {index}", email=hash_value(address) if index == 1 else address,
+                password="syntetiskt", blocked=index == 2,
+            ))
+    results, truncated = search_company_targets(
+        "Exempelbolaget", exclude_account_id=accounts[0], limit=2,
+    )
+    assert [row["id"] for row in results] == [accounts[1], accounts[3]]
+    assert truncated
+
+
+def test_company_pages_keep_status_and_legacy_matches_in_order(company_list_db):
+    company_id = _company(name="Bästbolaget")
+    other_id = _company(OTHER_ORGNR, "Allabolaget")
+    _account(company_id)
+    _account(other_id, SECOND_EMAIL)
+    with company_list_db.begin() as conn:
+        conn.execute(companies_table.insert(), [
+            {"name": f"A {index:03}", "orgnr": f"{8000 + index:010d}"}
+            for index in range(103)
+        ])
+    first, has_next = list_admin_companies("", "aktiv", "name", 1, page_size=1)
+    assert [row["id"] for row in first] == [other_id]
+    assert has_next
+    second, has_next = list_admin_companies("", "aktiv", "name", 2, page_size=1)
+    assert [row["id"] for row in second] == [company_id]
+    assert not has_next
+
+    with company_list_db.begin() as conn:
+        conn.execute(supervisors_table.insert().values(
+            name="Dold dubblerad referens", email=hash_value(FIRST_EMAIL), password="syntetiskt",
+        ))
+        conn.execute(supervisors_table.insert().values(
+            name="Test Aktiv", email="fristaaende-aktiv@example.test", password="syntetiskt",
+        ))
+        conn.execute(pending_supervisors_table.insert().values(
+            name="Test Väntande", email="fristaaende-vantande@example.test",
+        ))
+    first, has_next = list_legacy_company_accounts("", 1, 1)
+    second, last_has_next = list_legacy_company_accounts("", 2, 1)
+    assert [row["kind"] for row in first] == ["aktiv"]
+    assert [row["kind"] for row in second] == ["vantande"]
+    assert has_next and not last_has_next
 
 
 def _pending_requests(db):

@@ -4,19 +4,22 @@
 <link rel="stylesheet" href="{{ url_for('static', filename='css/admin_certificates.css') }}">
 {% endblock %}
 {% block content %}
-<h1>Repetitionspåminnelser</h1>
+<header class="admin-page-header"><h1>Repetitionspåminnelser</h1></header>
 
 <section class="panel" aria-labelledby="expiry-last-run">
   <h2 id="expiry-last-run">Senaste körning</h2>
   {% if last_run %}
-    <dl class="certificate-metadata">
-      <div><dt>Starttid (UTC)</dt><dd>{{ last_run.started_at.strftime('%Y-%m-%d %H:%M') }}</dd></div>
-      <div><dt>Typ</dt><dd>{{ 'Enskilt intyg #' ~ last_run.pdf_id if last_run.pdf_id else 'Schemalagd' }}</dd></div>
-      <div><dt>Status</dt><dd>{{ run_statuses.get(last_run.status, 'Okänd') }}</dd></div>
-      <div><dt>Accepterade av e-postservern</dt><dd>{{ last_run.accepted }}</dd></div>
-      <div><dt>Misslyckade utskick</dt><dd>{{ last_run.failed }}</dd></div>
-      <div><dt>Olösta mottagare</dt><dd>{{ last_run.unresolved }}</dd></div>
-    </dl>
+    <p><span class="admin-status">{{ run_statuses.get(last_run.status, 'Okänd') }}</span>
+      · {{ last_run.started_at.strftime('%Y-%m-%d %H:%M') }} (UTC)</p>
+    <details>
+      <summary>Uppgifter om körningen</summary>
+      <dl class="certificate-metadata">
+        <div><dt>Typ</dt><dd>{{ 'Enskilt intyg #' ~ last_run.pdf_id if last_run.pdf_id else 'Schemalagd' }}</dd></div>
+        <div><dt>Accepterade av e-postservern</dt><dd>{{ last_run.accepted }}</dd></div>
+        <div><dt>Misslyckade utskick</dt><dd>{{ last_run.failed }}</dd></div>
+        <div><dt>Olösta mottagare</dt><dd>{{ last_run.unresolved }}</dd></div>
+      </dl>
+    </details>
   {% else %}
     <p>Ingen körning har registrerats.</p>
   {% endif %}
@@ -26,58 +29,98 @@
   <h2 id="expiry-list">Giltighet och utskick</h2>
   {% if not enabled %}<p role="status">Utskick av repetitionspåminnelser är avstängda i miljön.</p>
   {% elif paused %}<p role="status">Repetitionspåminnelser är pausade.</p>{% endif %}
-  <form id="expiry-filters" class="certificate-filters" method="post" action="{{ url_for('admin.admin_reminders') }}">
+  <form id="expiry-filters" class="admin-filters" method="post" action="{{ url_for('admin.admin_reminders') }}">
     <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
-    <label>Filnamn eller mottagare <input type="search" name="sok" value="{{ filters.sok }}" maxlength="160"></label>
-    <label>Företag eller organisationsnummer <input type="search" name="foretag" value="{{ filters.foretag }}" maxlength="160"></label>
-    <label>Kategori
-      <select name="kategori">
-        <option value="">Alla kategorier</option>
-        {% for slug, label in categories %}<option value="{{ slug }}"{{ ' selected' if filters.kategori == slug }}>{{ label }}</option>{% endfor %}
-      </select>
-    </label>
-    <label>Giltighet
-      <select name="status">
+    <div class="admin-field">
+      <label for="expiry-search">Filnamn eller mottagare</label>
+      <input id="expiry-search" type="search" name="sok" value="{{ filters.sok }}" maxlength="160">
+    </div>
+    <div class="admin-field">
+      <label for="expiry-status">Giltighet</label>
+      <select id="expiry-status" name="status">
         <option value="kommande"{{ ' selected' if filters.status == 'kommande' }}>Kommande intyg</option>
         <option value="utgangna"{{ ' selected' if filters.status == 'utgangna' }}>Utgångna</option>
         <option value="utan-giltighet"{{ ' selected' if filters.status == 'utan-giltighet' }}>Saknar slutdatum</option>
         <option value="alla"{{ ' selected' if filters.status == 'alla' }}>Alla intyg</option>
       </select>
-    </label>
-    <label>Slutdatum från <input type="date" name="giltighet_fran" value="{{ filters.giltighet_fran }}"></label>
-    <label>Slutdatum till <input type="date" name="giltighet_till" value="{{ filters.giltighet_till }}"></label>
-    <div class="certificate-actions">
+    </div>
+    <details class="admin-filter-options"{% if filters.foretag or filters.kategori or filters.giltighet_fran or filters.giltighet_till %} open{% endif %}>
+      <summary>Företag, kategori och datum</summary>
+      <div class="admin-filters">
+        <div class="admin-field">
+          <label for="expiry-company">Företag eller organisationsnummer</label>
+          <input id="expiry-company" type="search" name="foretag" value="{{ filters.foretag }}" maxlength="160">
+        </div>
+        <div class="admin-field">
+          <label for="expiry-category">Kategori</label>
+          <select id="expiry-category" name="kategori">
+            <option value="">Alla kategorier</option>
+            {% for slug, label in categories %}<option value="{{ slug }}"{{ ' selected' if filters.kategori == slug }}>{{ label }}</option>{% endfor %}
+          </select>
+        </div>
+        <div class="admin-field">
+          <label for="expiry-start">Slutdatum från</label>
+          <input id="expiry-start" type="date" name="giltighet_fran" value="{{ filters.giltighet_fran }}">
+        </div>
+        <div class="admin-field">
+          <label for="expiry-end">Slutdatum till</label>
+          <input id="expiry-end" type="date" name="giltighet_till" value="{{ filters.giltighet_till }}">
+        </div>
+      </div>
+    </details>
+    <div class="button-row">
       <button class="btn" type="submit">Filtrera</button>
-      <a href="{{ url_for('admin.admin_reminders') }}">Rensa filter</a>
+      <a class="btn-link" href="{{ url_for('admin.admin_reminders') }}">Rensa filter</a>
     </div>
   </form>
 
   {% if rows %}
   {% set category_labels = dict(categories) %}
-  <div class="certificate-table-scroll" tabindex="0" role="region" aria-label="Intyg för påminnelser">
-    <table class="certificate-table">
-      <thead><tr><th scope="col">Intyg</th><th scope="col">Mottagare</th><th scope="col">Slutdatum</th><th scope="col">Senast accepterat (UTC)</th><th scope="col">Åtgärd</th></tr></thead>
-      <tbody>
+  <div class="admin-table-scroll" tabindex="0" role="region" aria-label="Intyg för påminnelser">
+    <table class="certificate-table admin-card-table" role="table">
+      <thead role="rowgroup">
+        <tr role="row">
+          <th scope="col" role="columnheader">Intyg</th>
+          <th scope="col" role="columnheader">Mottagare</th>
+          <th scope="col" role="columnheader">Slutdatum</th>
+          <th scope="col" role="columnheader">Senast accepterat (UTC)</th>
+          <th scope="col" role="columnheader">Åtgärd</th>
+        </tr>
+      </thead>
+      <tbody role="rowgroup">
         {% for row in rows %}
-        <tr>
-          <td><a href="{{ url_for('admin.admin_certificate_detail', pdf_id=row.id) }}">{{ row.filename }}</a>{% for category in row.categories.split(',') if category %}<small>{{ category_labels.get(category, category) }}</small>{% endfor %}</td>
-          <td>
+        <tr role="row">
+          <th scope="row" role="rowheader">
+            <a href="{{ url_for('admin.admin_certificate_detail', pdf_id=row.id, lista=list_ref or none) }}">{{ row.filename }}</a>
+            {% set row_categories = row.categories.split(',')|reject('equalto', '')|list %}
+            {% if row_categories %}
+            <details>
+              <summary>Kategorier ({{ row_categories|length }})</summary>
+              <ul>
+                {% for category in row_categories %}
+                <li>{{ category_labels.get(category, category) }}</li>
+                {% endfor %}
+              </ul>
+            </details>
+            {% endif %}
+          </th>
+          <td role="cell" data-label="Mottagare">
             {{ row.recipient or 'Mottagarkonto saknas' }}
             {% if row.company %}<small>{{ row.company }}</small>{% endif %}
             {% if row.account_blocked %}<small>Kontot är spärrat</small>
             {% elif row.recipient and not row.account_active %}<small>Väntar på aktivering</small>
             {% elif row.account_active and not row.valid_address %}<small>Mottagaren saknar en giltig e-postadress</small>{% endif %}
           </td>
-          <td>{{ row.expires_on.isoformat() if row.expires_on else 'Saknas' }}</td>
-          <td>{{ row.last_sent.strftime('%Y-%m-%d %H:%M') if row.last_sent else 'Ingen registrerad' }}</td>
-          <td>
+          <td role="cell" data-label="Slutdatum">{{ row.expires_on.isoformat() if row.expires_on else 'Saknas' }}</td>
+          <td role="cell" data-label="Senast accepterat (UTC)">{{ row.last_sent.strftime('%Y-%m-%d %H:%M') if row.last_sent else 'Ingen registrerad' }}</td>
+          <td role="cell" data-label="Åtgärd">
             {% if row.can_send %}
             <details>
               <summary>Skicka påminnelse</summary>
-              <form method="post" action="{{ url_for('admin.admin_send_reminder', pdf_id=row.id) }}">
+              <form class="admin-form" method="post" action="{{ url_for('admin.admin_send_reminder', pdf_id=row.id, lista=list_ref or none) }}">
                 <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
-                <label class="certificate-confirmation"><input type="checkbox" name="bekrafta" value="ja" required> Jag bekräftar utskicket för detta intyg.</label>
-                <button type="submit">Skicka</button>
+                <label class="admin-check"><input type="checkbox" name="bekrafta" value="ja" required> Jag bekräftar utskicket för detta intyg.</label>
+                <div class="button-row"><button type="submit" class="btn">Skicka påminnelse</button></div>
               </form>
             </details>
             {% else %}Utskick ej aktuellt{% endif %}
@@ -87,12 +130,12 @@
       </tbody>
     </table>
   </div>
-  {% else %}<p>Inga intyg matchar filtret.</p>{% endif %}
+  {% else %}<p role="status">Inga intyg matchar filtret.</p>{% endif %}
   {% if page > 1 or has_next %}
-  <nav class="certificate-actions" aria-label="Resultatsidor">
-    {% if page > 1 %}<button type="submit" form="expiry-filters" name="sida" value="{{ page - 1 }}">Föregående</button>{% endif %}
-    <span>Sida {{ page }}</span>
-    {% if has_next %}<button type="submit" form="expiry-filters" name="sida" value="{{ page + 1 }}">Nästa</button>{% endif %}
+  <nav class="admin-pagination" aria-label="Resultatsidor">
+    {% if page > 1 %}<a class="btn btn-outline" href="{{ url_for('admin.admin_reminders', lista=list_ref, sida=page - 1, _anchor='expiry-list') }}">Föregående</a>{% endif %}
+    <span aria-current="page">Sida {{ page }}</span>
+    {% if has_next %}<a class="btn btn-outline" href="{{ url_for('admin.admin_reminders', lista=list_ref, sida=page + 1, _anchor='expiry-list') }}">Nästa</a>{% endif %}
   </nav>
   {% endif %}
 </section>
@@ -100,11 +143,14 @@
 <section class="panel" aria-labelledby="reminder-settings">
   <h2 id="reminder-settings">Påminnelseinställningar</h2>
   {% if env_error %}<p role="alert" class="admin-feedback admin-feedback-error">{{ env_error }}</p>{% endif %}
-  <form method="post" action="{{ url_for('admin.admin_reminder_settings') }}">
+  <form class="admin-form" method="post" action="{{ url_for('admin.admin_reminder_settings', lista=list_ref or none) }}">
     <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
-    <label>Antal månader före slutdatum <input type="number" name="manader" min="1" max="{{ max_months }}" value="{{ months }}" required></label>
-    <label class="certificate-confirmation"><input type="checkbox" name="pausad" value="ja"{{ ' checked' if paused }}> Pausa repetitionspåminnelser</label>
-    <button class="btn" type="submit">Spara inställningar</button>
+    <div class="admin-field">
+      <label for="reminder-months">Antal månader före slutdatum</label>
+      <input id="reminder-months" type="number" name="manader" min="1" max="{{ max_months }}" value="{{ months }}" required>
+    </div>
+    <label class="admin-check"><input type="checkbox" name="pausad" value="ja"{{ ' checked' if paused }}> Pausa repetitionspåminnelser</label>
+    <div class="button-row"><button class="btn" type="submit">Spara inställningar</button></div>
   </form>
 </section>
 {% endblock %}

@@ -5,6 +5,7 @@ import re
 _RECOVERY_PATH = re.compile(
     r"(/login_admin/aterstallning/)(?!valj-losenord(?=$|[?\s/#\"']))[^?\s/#\"']+"
 )
+_LIST_REFERENCE = re.compile(r"([?&]lista=)[^&\s#\"']+")
 
 
 class _RedactRecoveryLinks(logging.Filter):
@@ -15,6 +16,7 @@ class _RedactRecoveryLinks(logging.Filter):
         except (TypeError, ValueError):
             return True
         redacted = _RECOVERY_PATH.sub(r"\1[skyddat]", message)
+        redacted = _LIST_REFERENCE.sub(r"\1[skyddat]", redacted)
         if redacted != message:
             record.msg = redacted
             record.args = ()

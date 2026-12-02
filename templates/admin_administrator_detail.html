@@ -1,22 +1,41 @@
 {% extends 'admin_base.html' %}
 {% block title %}{{ account.display_name }} · Administratör{% endblock %}
 {% block content %}
-<a href="{{ url_for('admin.admin_administrators') }}">Alla administratörer</a>
+<a class="admin-back" href="{{ url_for('admin.admin_administrators', lista=list_reference) }}">Tillbaka till administratörer</a>
 <header class="admin-page-header">
   <h1>{{ account.display_name }}</h1>
-  <span class="admin-status">{{ 'Aktivt' if account.active else 'Avaktiverat' }}</span>
+  <a class="btn btn-secondary" href="{{ url_for('admin.admin_create_administrator', lista=list_reference) }}">Skapa administratörskonto</a>
 </header>
-{% if own_account %}<p>Det här är ditt administratörskonto.</p>{% endif %}
 {% if error %}<p role="alert" class="admin-feedback admin-feedback-error">{{ error }}</p>{% endif %}
 <section class="panel" aria-labelledby="administrator-profile-heading">
   <h2 id="administrator-profile-heading">Kontouppgifter</h2>
+  <dl class="admin-facts">
+    <dt>Status</dt>
+    <dd><span class="admin-status">{{ 'Aktivt' if account.active else 'Avaktiverat' }}</span>{% if own_account %} Ditt administratörskonto{% endif %}</dd>
+    <dt>Skapat</dt>
+    <dd><time datetime="{{ account.created_at|datetimeformat('%Y-%m-%dT%H:%M:%S%z') }}">{{ account.created_at|datetimeformat('%Y-%m-%d %H:%M') }}</time></dd>
+    <dt>Senaste inloggning</dt>
+    <dd>
+      {% if account.last_login_at %}
+        <time datetime="{{ account.last_login_at|datetimeformat('%Y-%m-%dT%H:%M:%S%z') }}">{{ account.last_login_at|datetimeformat('%Y-%m-%d %H:%M') }}</time>
+      {% else %}
+        Ingen registrerad inloggning
+      {% endif %}
+    </dd>
+    {% if account.last_activity_at %}
+    <dt>Senaste registrerade aktivitet</dt>
+    <dd><time datetime="{{ account.last_activity_at|datetimeformat('%Y-%m-%dT%H:%M:%S%z') }}">{{ account.last_activity_at|datetimeformat('%Y-%m-%d %H:%M') }}</time></dd>
+    {% endif %}
+  </dl>
   <form method="post" class="admin-form">
     <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
     <input type="hidden" name="revision" value="{{ account.revision }}">
-    <label>Användarnamn <input name="anvandarnamn" type="text" value="{{ account.username }}" maxlength="128" required></label>
-    <label>Visningsnamn <input name="visningsnamn" type="text" value="{{ account.display_name }}" maxlength="160" required></label>
-    <label>E-post <input name="epost" type="email" value="{{ account.email or '' }}" maxlength="254"{% if account.email %} required{% endif %}></label>
-    <p>När e-postadressen ändras avslutas kontots pågående sessioner.</p>
+    <label>Användarnamn <input name="anvandarnamn" type="text" value="{{ submitted_profile.username if submitted_profile else account.username }}" maxlength="128" autocomplete="off" autocapitalize="none" spellcheck="false" required></label>
+    <label>Visningsnamn <input name="visningsnamn" type="text" value="{{ submitted_profile.display_name if submitted_profile else account.display_name }}" maxlength="160" required></label>
+    <div class="admin-field">
+      <label>E-post <input name="epost" type="email" value="{{ submitted_profile.email if submitted_profile else account.email or '' }}" maxlength="254" autocomplete="off" aria-describedby="administrator-email-hint"{% if account.email %} required{% endif %}></label>
+      <small class="hint" id="administrator-email-hint">Adressen används för lösenordsåterställning. När den ändras avslutas kontots pågående sessioner.</small>
+    </div>
     <button class="btn" type="submit" name="action" value="spara">Spara kontouppgifter</button>
   </form>
 </section>
@@ -25,7 +44,7 @@
 <section class="panel" aria-labelledby="administrator-reset-heading">
   <h2 id="administrator-reset-heading">Lösenordsåterställning</h2>
   {% if account.email %}
-  <form method="post" class="admin-form" action="{{ url_for('admin.admin_request_password_reset', account_id=account.id) }}">
+  <form method="post" class="admin-form" action="{{ url_for('admin.admin_request_password_reset', account_id=account.id, lista=list_reference) }}">
     <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
     <label class="admin-check"><input name="bekrafta" type="checkbox" value="ja" required> Skicka återställningslänk till {{ account.email }}.</label>
     <button class="btn" type="submit">Skicka återställningslänk</button>

@@ -4,6 +4,7 @@ from datetime import date, timedelta
 import logging
 
 from flask import abort, flash, redirect, render_template, request, url_for
+from werkzeug.datastructures import MultiDict
 
 from course_categories import list_course_categories
 from functions.admin_certificates import (
@@ -22,6 +23,7 @@ from scripts import send_expiry_reminders
 
 from .certificates import _date
 from .http import _require_admin, blueprint
+from .list_context import list_reference, remember_list, restore_list
 
 
 logger = logging.getLogger(__name__)
@@ -37,7 +39,11 @@ _RUN_STATUSES = {
 @blueprint.route("/admin/paminnelser", methods=["GET", "POST"])
 def admin_reminders():
     _require_admin()
-    source = request.form if request.method == "POST" else request.args
+    saved = restore_list("paminnelser") if request.method == "GET" else None
+    if saved is not None:
+        source = MultiDict(saved)
+    else:
+        source = request.form if request.method == "POST" else request.args
     filters = {
         name: source.get(name, "").strip()[:160]
         for name in (
@@ -49,12 +55,13 @@ def admin_reminders():
             "status",
         )
     }
-    if request.method == "GET":
+    if request.method == "GET" and saved is None:
         filters.update(sok="", foretag="")
     if filters["status"] not in {"alla", "utgangna", "utan-giltighet"}:
         filters["status"] = "kommande"
     filters["sortering"] = "giltighet"
-    source_page = source.get("sida", 1, type=int)
+    requested_page = request.args.get("sida", type=int) if saved else None
+    source_page = requested_page or source.get("sida", 1, type=int)
     page = max(1, min(100_000, source_page))
     today = date.today()
     override = get_reminder_override()
@@ -116,12 +123,17 @@ def admin_reminders():
                 "can_send": can_send,
             }
         )
+    state = {**filters, "sida": str(page)}
+    list_ref = (
+        list_reference("paminnelser") if saved == state else remember_list("paminnelser", state)
+    )
     return render_template(
         "admin_reminders.html",
         rows=prepared,
         filters=filters,
         page=page,
         has_next=has_next,
+        list_ref=list_ref,
         categories=list_course_categories(include_inactive=True),
         last_run=last_reminder_run(),
         run_statuses=_RUN_STATUSES,
@@ -146,7 +158,9 @@ def admin_reminder_settings():
         flash(str(exc), "error")
     else:
         flash("Inställningarna för repetitionspåminnelser har sparats.")
-    return redirect(url_for("admin.admin_reminders"), code=303)
+    return redirect(url_for(
+        "admin.admin_reminders", lista=list_reference("paminnelser") or None,
+    ), code=303)
 
 
 @blueprint.post("/admin/paminnelser/<int:pdf_id>/skicka")
@@ -183,7 +197,9 @@ def admin_send_reminder(pdf_id: int):
                 flash("Påminnelsen har godkänts av e-postservern.")
             else:
                 flash("Påminnelsen kunde inte skickas till alla mottagare.", "error")
-    return redirect(url_for("admin.admin_reminders"), code=303)
+    return redirect(url_for(
+        "admin.admin_reminders", lista=list_reference("paminnelser") or None,
+    ), code=303)
 
 
 # Copyright (c) Liam Suorsa and Mika Suorsa

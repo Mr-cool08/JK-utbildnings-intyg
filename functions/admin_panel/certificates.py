@@ -45,6 +45,7 @@ from functions.private_accounts import (
 from services.pdf_scanner import PdfScannerUnavailable
 
 from .http import ALLOWED_PDF_UPLOAD_ERRORS, _require_admin, _safe_user_error, blueprint
+from .list_context import list_reference, remember_list, restore_list
 
 
 logger = logging.getLogger(__name__)
@@ -152,8 +153,10 @@ def _date(value: str) -> date | None:
 def admin_certificates():
     _require_admin()
     form = request.form if request.method == "POST" else request.args
+    saved = restore_list("intyg") if request.method == "GET" else None
+    source = saved if saved is not None else form
     filters = {
-        field: form.get(field, "").strip()[:160]
+        field: source.get(field, "").strip()[:160]
         for field in (
             "sok",
             "kategori",
@@ -167,9 +170,12 @@ def admin_certificates():
             "kalla",
         )
     }
-    if request.method == "GET":
+    if request.method == "GET" and saved is None:
         filters.update(sok="", foretag="")
-    page = max(1, min(100_000, form.get("sida", 1, type=int)))
+    try:
+        page = max(1, min(100_000, int(source.get("sida", "1"))))
+    except ValueError:
+        page = 1
     category_options = {
         "categories": list_course_categories(include_inactive=True),
         "upload_categories": list_course_categories(),
@@ -196,33 +202,70 @@ def admin_certificates():
             expiring_days=EXPIRING_WITHIN_DAYS,
             **category_options,
         ), 400
+    list_ref = list_reference("intyg") if saved is not None else ""
+    if not list_ref and rows and (any(filters.values()) or page > 1):
+        list_ref = remember_list("intyg", {**filters, "sida": str(page)})
     return render_template(
         "admin_certificates.html",
         rows=rows,
         filters=filters,
         page=page,
         has_next=has_next,
+        list_ref=list_ref,
         expiring_days=EXPIRING_WITHIN_DAYS,
         **category_options,
     )
+
+
+def _certificate_list():
+    for scope, endpoint, label in (
+        ("intyg", "admin.admin_certificates", "Till intygslistan"),
+        ("integrationer", "admin.admin_integrations", "Till integrationer"),
+        ("paminnelser", "admin.admin_reminders", "Till påminnelser"),
+    ):
+        reference = list_reference(scope)
+        if reference:
+            return url_for(endpoint, lista=reference), label, reference
+    return url_for("admin.admin_certificates"), "Till intygslistan", ""
 
 
 def _detail(pdf_id: int, error: str = "", status: int = 200):
     certificate = get_admin_certificate(pdf_id)
     if certificate is None:
         abort(404)
+    list_url, list_label, list_ref = _certificate_list()
+    submitted_action = request.form.get("atgard") if error else None
+    selected_categories = certificate.categories.split(",") if certificate.categories else []
+    display_name = pdf.extract_editable_pdf_name(
+        certificate.filename, legacy=not certificate.original_filename
+    )
+    form_values = {
+        "name": display_name,
+        "expiry": certificate.expires_on.isoformat() if certificate.expires_on else "",
+        "categories": selected_categories,
+        "note": certificate.note,
+    }
+    if submitted_action == "metadata":
+        form_values = {
+            "name": request.form.get("namn", "")[:240],
+            "expiry": request.form.get("giltigt_till", "")[:10],
+            "categories": request.form.getlist("kategorier"),
+            "note": request.form.get("anteckning", "")[:300],
+        }
     return render_template(
         "admin_certificate_detail.html",
         certificate=certificate,
-        display_name=pdf.extract_editable_pdf_name(
-            certificate.filename, legacy=not certificate.original_filename
-        ),
-        selected_categories=certificate.categories.split(",") if certificate.categories else [],
+        form_values=form_values,
+        selected_categories=selected_categories,
         categories=list_course_categories(),
         historical_categories=dict(list_course_categories(include_inactive=True)),
         correction_reasons=RECIPIENT_CORRECTION_REASONS,
         account_details_available="admin.admin_account_detail" in current_app.view_functions,
         detail_error=error,
+        submitted_action=submitted_action,
+        list_url=list_url,
+        list_label=list_label,
+        list_ref=list_ref,
     ), status
 
 
@@ -289,7 +332,7 @@ def admin_change_certificate(pdf_id: int):
             if operation == "radera":
                 delete_admin_certificate(pdf_id, admin)
                 flash("Intyget har raderats.")
-                return redirect(url_for("admin.admin_certificates"), code=303)
+                return redirect(_certificate_list()[0], code=303)
             target = hash_value(
                 normalize_private_personnummer(form.get("personnummer", "").strip())
             )
@@ -315,7 +358,10 @@ def admin_change_certificate(pdf_id: int):
             400,
         )
     flash(message)
-    return redirect(url_for("admin.admin_certificate_detail", pdf_id=pdf_id), code=303)
+    _, _, list_ref = _certificate_list()
+    return redirect(url_for(
+        "admin.admin_certificate_detail", pdf_id=pdf_id, lista=list_ref or None,
+    ), code=303)
 
 
 @blueprint.post("/admin/api/radera-pdf")

@@ -3,12 +3,13 @@
 {% block content %}
 <header class="admin-page-header">
   <h1>Administratörer</h1>
-  <a class="btn" href="{{ url_for('admin.admin_create_administrator') }}">Skapa administratörskonto</a>
+  <a class="btn" href="{{ url_for('admin.admin_create_administrator', lista=list_reference) }}">Skapa administratörskonto</a>
 </header>
 <section class="panel" aria-labelledby="administrator-list-heading">
   <h2 id="administrator-list-heading">Administratörskonton</h2>
-  <form method="get" class="inline-form admin-filters" role="search">
-    <label>Namn eller e-post <input type="text" name="q" value="{{ search }}" maxlength="160"></label>
+  <form method="post" action="{{ url_for('admin.admin_administrators') }}" class="inline-form admin-filters" role="search" aria-labelledby="administrator-list-heading">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <label>Namn, användarnamn eller e-post <input type="search" name="q" value="{{ search }}" maxlength="160" autocomplete="off"></label>
     <label>Status
       <select name="status">
         <option value="">Alla</option>
@@ -20,21 +21,53 @@
       <select name="sort">
         <option value="username">Användarnamn</option>
         <option value="name"{% if sort == 'name' %} selected{% endif %}>Visningsnamn</option>
+        <option value="newest"{% if sort == 'newest' %} selected{% endif %}>Senast skapade</option>
+        <option value="last_login"{% if sort == 'last_login' %} selected{% endif %}>Senaste inloggning</option>
       </select>
     </label>
-    <button class="btn" type="submit">Filtrera</button>
+    <div class="button-row">
+      <button class="btn" type="submit">Filtrera</button>
+      {% if list_reference %}<a class="btn-link" href="{{ url_for('admin.admin_administrators') }}">Rensa filter</a>{% endif %}
+    </div>
   </form>
   {% if accounts %}
-  <div class="table-scroll" tabindex="0" role="region" aria-label="Administratörskonton">
-    <table class="data-table">
-      <thead><tr><th scope="col">Namn</th><th scope="col">Användarnamn</th><th scope="col">E-post</th><th scope="col">Status</th></tr></thead>
-      <tbody>
+  <div class="admin-table-scroll" tabindex="0" role="region" aria-labelledby="administrator-list-heading">
+    <table class="data-table admin-card-table" role="table">
+      <thead>
+        <tr>
+          <th scope="col">Namn</th>
+          <th scope="col">Användarnamn</th>
+          <th scope="col">E-post</th>
+          <th scope="col">Status</th>
+          <th scope="col">Skapat</th>
+          <th scope="col">Senaste inloggning</th>
+        </tr>
+      </thead>
+      <tbody role="rowgroup">
       {% for account in accounts %}
-      <tr>
-        <th scope="row"><a href="{{ url_for('admin.admin_administrator_detail', account_id=account.id) }}">{{ account.display_name }}</a></th>
-        <td>{{ account.username }}</td>
-        <td>{{ account.email or 'Saknas' }}</td>
-        <td><span class="admin-status">{{ 'Aktivt' if account.active else 'Avaktiverat' }}</span></td>
+      <tr role="row">
+        <th scope="row" role="rowheader">
+          <a href="{{ url_for('admin.admin_administrator_detail', account_id=account.id, lista=list_reference) }}">{{ account.display_name }}</a>
+          {% if account.id == admin_actor.id %}<small>(ditt konto)</small>{% endif %}
+        </th>
+        <td data-label="Användarnamn" role="cell">{{ account.username }}</td>
+        <td data-label="E-post" role="cell">
+          {%- if account.email -%}
+            {% set local_part, at_sign, domain = account.email.rpartition('@') %}
+            {{- local_part }}{{ at_sign }}<wbr>{{ domain -}}
+          {%- else -%}
+            Saknas
+          {%- endif -%}
+        </td>
+        <td data-label="Status" role="cell"><span class="admin-status">{{ 'Aktivt' if account.active else 'Avaktiverat' }}</span></td>
+        <td data-label="Skapat" role="cell"><time datetime="{{ account.created_at|datetimeformat('%Y-%m-%dT%H:%M:%S%z') }}">{{ account.created_at|datetimeformat('%Y-%m-%d %H:%M') }}</time></td>
+        <td data-label="Senaste inloggning" role="cell">
+          {% if account.last_login_at %}
+            <time datetime="{{ account.last_login_at|datetimeformat('%Y-%m-%dT%H:%M:%S%z') }}">{{ account.last_login_at|datetimeformat('%Y-%m-%d %H:%M') }}</time>
+          {% else %}
+            Ingen registrerad inloggning
+          {% endif %}
+        </td>
       </tr>
       {% endfor %}
       </tbody>
@@ -43,11 +76,11 @@
   {% else %}
   <p role="status">Inga administratörskonton matchar sökningen.</p>
   {% endif %}
-  {% if page > 1 or has_next %}
+  {% if previous_reference or next_reference %}
   <nav class="admin-pagination" aria-label="Sidor med administratörskonton">
-    {% if page > 1 %}<a href="{{ url_for('admin.admin_administrators', q=search, status=status, sort=sort, page=page-1) }}">Föregående</a>{% endif %}
+    {% if previous_reference %}<a href="{{ url_for('admin.admin_administrators', lista=previous_reference) }}">Föregående</a>{% endif %}
     <span aria-current="page">Sida {{ page }}</span>
-    {% if has_next %}<a href="{{ url_for('admin.admin_administrators', q=search, status=status, sort=sort, page=page+1) }}">Nästa</a>{% endif %}
+    {% if next_reference %}<a href="{{ url_for('admin.admin_administrators', lista=next_reference) }}">Nästa</a>{% endif %}
   </nav>
   {% endif %}
 </section>

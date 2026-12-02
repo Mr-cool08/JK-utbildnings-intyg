@@ -7,6 +7,7 @@
 3. Företag, kopplingar, fakturering, kategorier, e-post, påminnelser, integrationer, datakvalitet och inställningar.
 4. Avancerat, revisionshistorik, systemstatus, dokumentation och samlad verifiering.
 5. Individuella administratörskonton, migrering av befintlig inloggning, spårbar identitet i revisionen samt regressionskontroll av samtliga tidigare arbetsflöden.
+6. Sammanhållen adminlayout, prioriterad information i täta listor, återgång till filtrerade resultat, senaste administratörsinloggning samt webbläsargranskning på dator, surfplatta och mobil.
 
 ## Täckningsmatris
 
@@ -29,7 +30,17 @@
 | Avancerat | Generiska ändringar och hela tabeller. Sena svar kunde byta schema och rad. | Explicit dataprojektion, rad-ID, skyddad textsökning, sidor, sortering, radrevision och transaktionell logg. | Implementerad. Verifierad serverkontroll, parallella skrivningar med PostgreSQL och omkastade svar i webbläsaren. |
 | Revisionshistorik | Senaste poster på adminstartsidan. | Separat skrivskyddad vy med tid, administratör, typ, område och säkra postreferenser. | Implementerad. Verifierad filtrering, skyddade fält, revisionsrollback och normala administrativa åtgärder. |
 | Administratörskonton | Delade inloggningsuppgifter i miljövariabler. | Individuella konton med stabil identitet, samma administrativa åtkomst, lösenordsåterställning och skydd för sista aktiva kontot. | Implementerad. Verifierad första inloggning, två individuella sessioner, historik efter namnändring och inaktivering, parallell inaktivering i PostgreSQL och återställning över lokal STARTTLS. |
-| Guide | Äldre guide för tidigare rutter och verktyg. | Faktiska arbetssteg, driftsättningsinstruktion och migrationsöversikt. | Uppdaterad och verifierad via `/admin/guide`. |
+| Guide | Äldre guide för tidigare rutter och verktyg. | Arbetsstegen grupperas i expanderbara avsnitt på en egen guidesida och dokumenteras i versionshanterad Markdown. Jinja kodar filens text innan den visas. | Webbläsargranskning av `/admin/guide` ingår i layoutkontrollen. |
+
+## Tvärgående acceptanskontroller
+
+| Krav | Kontroll | Testunderlag |
+| --- | --- | --- |
+| Sammanhållen visuell design och responsivitet | Gemensamma adminstilar för navigering, fält, knappar, tabeller, status och återkoppling. Mobila rader har namngivna fält. Bredare tekniska tabeller kan skrollas i sin region. | `tests/browser/run_admin_layout_review.py` kör representativa arbets-, detalj- och kontovyer i Chrome med bredderna 1440, 820, 390 och 320 pixlar. Scenariot kontrollerar fältetiketter, fältstorlek, dokumentets horisontella skroll, dialog och adminmeny. |
+| Återgång till listans arbetsläge | Listor skickar söktext från skyddade formulär, detaljvyer visar en återlänk och åtgärdsomdirigeringar bevarar tillämpade filter. | Flask- och webbläsarscenarier för konton, administratörer, ansökningar, intyg, företag, fakturering och uppföljning. `tests/test_admin_list_context.py` kontrollerar kryptering, sessionstillhörighet, vygräns och giltighetstid. |
+| Stora listor | Administratörslistan och de löpande ärendelistorna använder begränsade databasfrågor. Mer detaljerade uppgifter nås från respektive objekt. | List- och sorteringstester med fler poster än en sida, samt mätning av administratörslistan med syntetiska 20 000 konton. CSV-export medvetet omfattar hela det valda fakturaunderlaget. |
+| Första konto och senaste användning | Den ursprungliga migrerade administratören skapar flera individuella konton. Kontolistan visar skapelsedatum och senast lyckad inloggning. Detaljen visar senaste registrerade aktivitet för kontots stabila revisionsidentitet. | `tests/browser/admin_administrator_scenarios.py` provar första inloggning, två nya konton och deras egna sessioner. SQLite- och PostgreSQL-tester granskar migration och transaktioner. |
+| Visuell avgränsning | Adminstilar laddas från adminens grundmall. | Layoutscenariot kontrollerar att startsida, publik inloggning och företagsansökan saknar adminens stilmall och arbetsyteklass. |
 
 ## Historik och driftgränser
 

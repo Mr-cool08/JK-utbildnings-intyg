@@ -3,6 +3,7 @@ from __future__ import annotations
 from .http import _api_error_response
 from .http import _require_admin
 from .http import blueprint
+from .list_context import list_reference, remember_list, restore_list
 from flask import abort, flash
 from course_categories import labels_for_slugs, list_course_categories
 from flask import jsonify
@@ -13,13 +14,13 @@ from flask import url_for
 from sqlalchemy import select
 from functions import internal_activation
 from functions.emails import service as email_service
-from functions.logging import mask_email
 from functions.logging import mask_hash
 from functions.security import ensure_csrf_token
 from functions.security import validate_csrf_token
 from sqlalchemy.exc import SQLAlchemyError
 import functions
 import logging
+from collections.abc import Mapping
 
 from functions.admin_private_accounts import (
     correct_private_identity,
@@ -36,6 +37,12 @@ from functions.database import get_engine, pending_users_table
 from functions.users import update_private_account_by_hash
 
 logger = logging.getLogger(__name__)
+_LIST_SCOPE = "standardkonton"
+_LIST_ORIGINS = (
+    (_LIST_SCOPE, "admin.admin_accounts", "Tillbaka till standardkonton"),
+    ("epost", "admin.admin_mail", "Tillbaka till e-post och aktivering"),
+    ("integrationer", "admin.admin_integrations", "Tillbaka till integrationer"),
+)
 
 
 @blueprint.route("/admin/konton", methods=["GET", "POST"])
@@ -46,12 +53,19 @@ def admin_accounts():  # pragma: no cover
             categories=list_course_categories(),
             csrf_token=ensure_csrf_token(),
         )
-    values = request.form if request.method == "POST" else request.args
+    posted = request.method == "POST"
+    restored = None if posted else restore_list(_LIST_SCOPE)
+    values: Mapping[str, str] = request.form if posted else request.args
+    if restored is not None:
+        values = restored
     status = values.get("status", "")
-    search = request.form.get("sok", "").strip()[:100]
+    search = values.get("sok", "").strip()[:100] if posted or restored is not None else ""
     order = values.get("sortering", "namn")
-    page = max(1, min(100000, values.get("sida", 1, type=int)))
+    raw_page = values.get("sida", "1")
+    page = max(1, min(100_000, int(raw_page))) if raw_page.isdecimal() and len(raw_page) <= 6 else 1
     accounts, has_next = list_standard_accounts(status, search, order, page)
+    filters = {"status": status, "sok": search, "sortering": order}
+    reference = remember_list(_LIST_SCOPE, dict(filters, sida=str(page)))
     return render_template(
         "admin_account_list.html",
         accounts=accounts,
@@ -59,14 +73,17 @@ def admin_accounts():  # pragma: no cover
         search=search,
         order=order,
         page=page,
-        has_next=has_next,
+        list_reference=reference,
+        previous_reference=remember_list(_LIST_SCOPE, dict(filters, sida=str(page - 1))) if page > 1 else "",
+        next_reference=remember_list(_LIST_SCOPE, dict(filters, sida=str(page + 1))) if has_next else "",
     )
 
 
 @blueprint.route("/admin/konton/skapa", methods=["GET", "POST"])
 def admin_create_account():
+    reference = list_reference(_LIST_SCOPE) or None
     if request.method != "POST":
-        return render_template("admin_account_create.html")
+        return render_template("admin_account_create.html", list_reference=reference)
     name = request.form.get("namn", "").strip()
     email = request.form.get("epost", "").strip()
     personnummer = request.form.get("personnummer", "").strip()
@@ -75,7 +92,8 @@ def admin_create_account():
         account_id = create_standard_account(personnummer, email, name, admin_name)
     except ValueError as exc:
         return render_template(
-            "admin_account_create.html", error=str(exc), name=name, email=email
+            "admin_account_create.html", error=str(exc), name=name, email=email,
+            list_reference=reference,
         ), (409 if isinstance(exc, PrivateAccountConflict) else 400)
     flash("Standardkontot skapades och väntar på aktivering.", "success")
     if request.form.get("skicka") == "ja":
@@ -83,7 +101,8 @@ def admin_create_account():
         if account:
             _send_private_activation(account, admin_name)
     return redirect(
-        url_for("admin.admin_account_detail", status="vantande", account_id=account_id), code=303
+        url_for("admin.admin_account_detail", status="vantande", account_id=account_id, lista=reference),
+        code=303,
     )
 
 
@@ -183,7 +202,7 @@ def admin_account_detail(status: str, account_id: int):
             if not deleted:
                 abort(404)
             flash("Kontot och dess tillhörande poster raderades.", "success")
-            return redirect(url_for("admin.admin_accounts"), code=303)
+            return redirect(_account_list_return()[0], code=303)
         else:
             return _render_account_detail(
                 status, account, "Välj och bekräfta en giltig åtgärd."
@@ -193,15 +212,33 @@ def admin_account_detail(status: str, account_id: int):
     except ValueError as exc:
         return _render_account_detail(status, account, str(exc)), 400
     return redirect(
-        url_for("admin.admin_account_detail", status=status, account_id=account_id), code=303
+        url_for(
+            "admin.admin_account_detail", status=status, account_id=account_id,
+            lista=_account_list_return()[2],
+        ),
+        code=303,
     )
+
+
+def _account_list_return() -> tuple[str, str, str | None]:
+    for scope, endpoint, label in _LIST_ORIGINS:
+        reference = list_reference(scope)
+        if reference:
+            return url_for(endpoint, lista=reference), label, reference
+    _, endpoint, label = _LIST_ORIGINS[0]
+    return url_for(endpoint), label, None
 
 
 def _render_account_detail(status: str, account: dict, error: str | None = None):
     public = {key: value for key, value in account.items() if key != "personnummer"}
     if public["legacy_email"]:
         public["email"] = ""
-    return render_template("admin_account_detail.html", account=public, status=status, error=error)
+    return_url, return_label, _ = _account_list_return()
+    return render_template(
+        "admin_account_detail.html", account=public, status=status, error=error,
+        return_url=return_url, return_label=return_label,
+        failed_action=request.form.get("atgard") if error else None,
+    )
 
 
 def _send_private_reset(account: dict, admin_name: str) -> None:

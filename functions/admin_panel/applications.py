@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from datetime import date, datetime, time, timezone
 from typing import Any, Callable
 
@@ -22,6 +23,7 @@ from functions.emails import service as email_service
 from functions.logging import _resolve_timezone
 
 from .http import _require_admin, blueprint
+from .list_context import list_reference, remember_list, restore_list
 
 logger = logging.getLogger(__name__)
 
@@ -191,10 +193,15 @@ def _date_label(value: datetime | None) -> str:
 
 
 def _application_list():
-    source = request.form if request.method == "POST" else request.args
+    saved = restore_list("ansokningar") if request.method == "GET" else None
+    source: Mapping[str, str]
+    if saved is not None:
+        source = saved
+    else:
+        source = request.form if request.method == "POST" else request.args
     filters = {name: source.get(name, "") for name in _LIST_FILTERS}
     # Fritext skickas från formuläret eftersom den kan innehålla kontaktuppgifter.
-    if request.method == "GET":
+    if request.method == "GET" and saved is None:
         filters["search"] = ""
     filters["sort"] = filters["sort"] or "newest"
     error, code = None, 200
@@ -217,9 +224,16 @@ def _application_list():
         error, code = str(exc), 400
     for row in rows:
         row["created_label"] = _date_label(row["created_at"])
+    list_ref = list_reference("ansokningar") if saved is not None else ""
+    has_filters = any(
+        filters[name] for name in _LIST_FILTERS if name not in {"sort", "page"}
+    )
+    if not list_ref and rows and (has_filters or filters["sort"] != "newest" or page > 1):
+        list_ref = remember_list("ansokningar", {**filters, "page": str(page)})
     return render_template(
         "admin_applications.html", applications=rows, filters=filters, page=page, has_next=has_next,
         error=error, status_labels=STATUS_LABELS, account_type_labels=ACCOUNT_TYPE_LABELS,
+        list_ref=list_ref,
     ), code
 
 
@@ -298,6 +312,7 @@ def admin_approve_application(application_id: int):
 def admin_application_detail(application_id: int):
     if not session.get("admin_logged_in"):
         return redirect(url_for("admin.login_admin"))
+    list_ref = list_reference("ansokningar") or None
     error, code = None, 200
     action = ""
     if request.method == "POST":
@@ -334,7 +349,9 @@ def admin_application_detail(application_id: int):
             flash(result["message"], "success")
             if result.get("email_warning"):
                 flash(result["email_warning"], "error")
-            return redirect(url_for("admin.admin_application_detail", application_id=application_id), code=303)
+            return redirect(url_for(
+                "admin.admin_application_detail", application_id=application_id, lista=list_ref,
+            ), code=303)
 
     row = functions.get_application_request(application_id)
     if row is None:
@@ -370,7 +387,7 @@ def admin_application_detail(application_id: int):
         status_labels=STATUS_LABELS, account_type_labels=ACCOUNT_TYPE_LABELS,
         can_resend=can_resend, form_values=form_values, submitted_action=action,
         submitted_reason=request.form.get("reason", "")[:1000],
-        email_delivery=email_delivery,
+        email_delivery=email_delivery, list_ref=list_ref,
     ), code
 
 

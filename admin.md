@@ -2,7 +2,9 @@
 
 ## Börja i Översikt
 
-Översikten visar registerstorlek, väntande ärenden, intygens giltighet och de senaste administrativa åtgärderna. Klicka på ett antal för att öppna arbetslistan. På mobil öppnar du navigeringen med **Meny**.
+Översikten visar registerstorlek, väntande ärenden, intygens giltighet och de senaste administrativa åtgärderna. Klicka på en rad för att öppna arbetslistan. På mobil öppnar du navigeringen med **Meny**. Vyn du arbetar i är markerad i menyn.
+
+Använd sökning och filter för att minska resultatlistan. Om listan har flera sidor använder du **Föregående** och **Nästa**. Öppna en rad för att hantera uppgifterna där. Återlänken från detaljen tar dig tillbaka till samma lista med tillämpad sökning och filter. Öppna expanderbara avsnitt när du behöver fler filter eller uppgifter.
 
 ## Granska en ansökan
 
@@ -12,7 +14,7 @@ Ett sparat beslut gäller även när ett mejl misslyckas. Använd omsändningen 
 
 ## Hantera ett standardkonto
 
-Öppna **Konton**, sök efter namn eller e-post och öppna kontot. På detaljsidan ändrar du uppgifter, ser intyg och kopplingar samt skickar aktiverings- eller återställningsmejl. Du kan också skapa ett konto från listan och aktivera det senare.
+Öppna **Standardkonton**, sök efter namn eller e-post och öppna kontot. På detaljsidan ändrar du uppgifter, ser intyg och kopplingar samt skickar aktiverings- eller återställningsmejl. Du kan också skapa ett konto från listan och aktivera det senare.
 
 - **Spärra kontot** avslutar befintliga sessioner och hindrar inloggning och aktivering. Efter **Återaktivera kontot** loggar användaren in på nytt.
 - **Rätta personnummer** gäller ett bekräftat aktivt konto för samma person. Pågående sessioner och återställningslänkar upphör. Om kontot har importerade intyg behöver rättelsen samordnas med den interna integrationen.
@@ -48,7 +50,9 @@ Ett PDF-byte bevarar intygets ID. För importerade intyg behöver du kontrollera
 
 ## Administratörer och lösenord
 
-I sidomenyn visas vem som är inloggad. Öppna **Administratörer** för att skapa ett eget konto åt varje person och hantera deras användarnamn, visningsnamn, e-post och kontostatus. Välj ett konto för att ändra uppgifterna, skicka lösenordsåterställning, inaktivera eller återaktivera.
+I sidomenyn visas vem som är inloggad. Öppna **Administratörer** och välj **Skapa administratörskonto**. Ange personens användarnamn, visningsnamn och återställningsadress. Kontot kan logga in med det angivna lösenordet direkt och har samma åtkomst som övriga aktiva administratörer. Från detaljsidan kan du välja **Skapa administratörskonto** igen för nästa person.
+
+Listan visar vilka konton som finns, deras status, när de skapades och deras senaste registrerade inloggning. Kontots detalj visar även tidpunkten för senaste registrerade aktivitet i revisionshistoriken. Välj ett konto för att ändra uppgifterna, skicka lösenordsåterställning, inaktivera eller återaktivera. **Tillbaka till administratörer** återställer listans sökning, filter och sida.
 
 En inaktiverad administratör loggas ut. Det sista aktiva kontot kan inte inaktiveras. Administratörens tidigare åtgärder finns kvar i revisionshistoriken även efter namnändring och inaktivering. Vid glömt lösenord finns återställning på administratörsinloggningen. Om det första kontot migrerades från miljövariabler fyller du i dess e-postadress i kontots detaljvy för att kunna återställa lösenordet.
 

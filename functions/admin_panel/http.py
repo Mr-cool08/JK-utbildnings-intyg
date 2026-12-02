@@ -44,11 +44,17 @@ _ADMIN_SESSION_KEYS = (
 
 _NAVIGATION = (
     (
-        "Arbetsytor",
+        "Adminpanelen",
         (
             ("admin.admin", "Översikt"),
+            ("admin.admin_administrators", "Administratörer"),
+        ),
+    ),
+    (
+        "Arbetsytor",
+        (
             ("admin.admin_applications", "Ansökningar"),
-            ("admin.admin_accounts", "Konton"),
+            ("admin.admin_accounts", "Standardkonton"),
             ("admin.admin_certificates", "Intyg"),
             ("admin.admin_company_accounts", "Företag"),
             ("admin.admin_link_requests", "Kopplingsförfrågningar"),
@@ -65,13 +71,25 @@ _NAVIGATION = (
             ("admin.admin_data_quality", "Datakvalitet"),
             ("admin.admin_system_status", "Systemstatus"),
             ("admin.admin_settings", "Inställningar"),
-            ("admin.admin_administrators", "Administratörer"),
             ("admin.admin_advanced", "Avancerat"),
             ("admin.admin_audit", "Revisionshistorik"),
             ("admin.admin_guide", "Guide"),
         ),
     ),
 )
+
+_NAVIGATION_PARENTS = {
+    "admin.admin_create_administrator": "admin.admin_administrators",
+    "admin.admin_administrator_detail": "admin.admin_administrators",
+    "admin.admin_create_account": "admin.admin_accounts",
+    "admin.admin_account_detail": "admin.admin_accounts",
+    "admin.admin_application_detail": "admin.admin_applications",
+    "admin.admin_certificate_detail": "admin.admin_certificates",
+    "admin.admin_change_certificate": "admin.admin_certificates",
+    "admin.admin_company_detail": "admin.admin_company_accounts",
+    "admin.admin_create_company": "admin.admin_company_accounts",
+    "admin.admin_legacy_company_accounts": "admin.admin_company_accounts",
+}
 
 
 @blueprint.context_processor
@@ -81,6 +99,7 @@ def _admin_template_context() -> dict[str, Any]:
         "admin_actor": g.get("admin_actor"),
         "admin_public_endpoint": request.endpoint in _PUBLIC_ADMIN_ENDPOINTS,
         "admin_has_route": lambda endpoint: endpoint in current_app.view_functions,
+        "admin_navigation_parent": _NAVIGATION_PARENTS.get(request.endpoint or ""),
         "admin_navigation": [
             (
                 group,

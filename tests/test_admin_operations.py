@@ -1,3 +1,7 @@
+from datetime import datetime, timedelta, timezone
+from html import unescape
+import re
+
 from conftest import bind_test_admin_session
 from sqlalchemy import select
 
@@ -5,8 +9,13 @@ from app import app
 from course_categories import COURSE_CATEGORIES, labels_for_slugs, normalize_category_slugs
 from functions.admin import log_admin_action
 from functions.admin_mail import send_tracked_admin_mail
-from functions.database import admin_mail_attempts_table, course_categories_table
+from functions.database import (
+    admin_mail_attempts_table,
+    certificate_import_errors_table,
+    course_categories_table,
+)
 from functions.emails.service import EmailDeliveryError
+from functions.internal_activation import internal_activations_table
 
 
 def _client():
@@ -98,6 +107,55 @@ def test_public_support_and_filtered_audit_use_saved_settings(empty_db):
     assert b"installning=support-email" not in audit.data
     for path in ("/admin", "/admin/datakvalitet", "/admin/systemstatus"):
         assert client.get(path).status_code == 200, path
+
+
+def test_admin_mail_paginates_attempts_and_jobs_independently(empty_db):
+    now = datetime.now(timezone.utc)
+    with empty_db.begin() as conn:
+        conn.execute(admin_mail_attempts_table.insert(), [
+            {"kind": "aktivering-standard", "target": f"syntetiskt-utskick-{index:02d}",
+             "state": "misslyckat"}
+            for index in range(31)
+        ])
+        conn.execute(internal_activations_table.insert(), [
+            {"id": f"syntetiskt-jobb-{index:02d}", "state": "misslyckat", "attempts": 1,
+             "expires_at": now, "last_attempt_at": now, "next_attempt_at": now}
+            for index in range(31)
+        ])
+    client = _client()
+    initial = client.post("/admin/epost", data={
+        "status": "misslyckat",
+        "sok": "syntetiskt-",
+        "sortering": "aldst",
+        "csrf_token": "test-csrf",
+    })
+    page = initial.get_data(as_text=True)
+    assert initial.status_code == 200
+    assert "syntetiskt-utskick-00" in page and "syntetiskt-jobb-00" in page
+    assert "syntetiskt-utskick-30" not in page and "syntetiskt-jobb-30" not in page
+    link = re.search(r'href="([^"]+&amp;sida=2#mail-attempts)"', page)
+    assert link and "syntetiskt-" not in link[1]
+    next_attempts = client.get(unescape(link[1])).get_data(as_text=True)
+    assert "syntetiskt-utskick-30" in next_attempts and "syntetiskt-utskick-00" not in next_attempts
+    assert "syntetiskt-jobb-00" in next_attempts and "syntetiskt-jobb-30" not in next_attempts
+
+
+def test_admin_integration_error_history_is_paginated(empty_db):
+    now = datetime.now(timezone.utc)
+    with empty_db.begin() as conn:
+        conn.execute(certificate_import_errors_table.insert(), [
+            {"hour": now - timedelta(hours=index), "operation": "import", "code": "ogiltigt_falt",
+             "status": 400, "count": 1, "last_request_id": f"syntetiskt-fel-{index:02d}"}
+            for index in range(26)
+        ])
+    client = _client()
+    first = client.get("/admin/integrationer").get_data(as_text=True)
+    assert "syntetiskt-fel-00" in first and "syntetiskt-fel-25" not in first
+    link = re.search(r'href="([^"]+&amp;fel_sida=2#import-errors-heading)"', first)
+    assert link
+    second = client.get(unescape(link[1])).get_data(as_text=True)
+    assert "syntetiskt-fel-25" in second and "syntetiskt-fel-00" not in second
+    assert "<details open>" in second
 
 
 # Copyright (c) Liam Suorsa and Mika Suorsa

@@ -13,7 +13,7 @@ from sqlalchemy import Connection, func, or_, select
 
 from functions.admin import AdminActor as AdminActor
 from functions.admin import log_admin_action
-from functions.database import admin_accounts_table, get_engine
+from functions.database import admin_accounts_table, admin_audit_log_table, get_engine
 from functions.hashing import hash_password, normalize_email
 from functions.pdf_storage import pdf_write_transaction
 from functions.private_account_lock import _lock_values
@@ -45,6 +45,8 @@ class AdminAccount:
     active: bool
     created_at: datetime
     updated_at: datetime
+    last_login_at: datetime | None
+    last_activity_at: datetime | None = None
 
     @property
     def revision(self) -> str:
@@ -59,6 +61,7 @@ _LIST_COLUMNS = (
     admin_accounts_table.c.active,
     admin_accounts_table.c.created_at,
     admin_accounts_table.c.updated_at,
+    admin_accounts_table.c.last_login_at,
 )
 
 
@@ -120,26 +123,46 @@ def _read_account(conn: Connection, account_id: int) -> AdminAccount | None:
 
 
 def get_administrator(account_id: int) -> AdminAccount | None:
+    audit = admin_audit_log_table.c
+    activity = select(func.max(audit.created_at)).where(
+        audit.admin_account_id == account_id,
+    ).scalar_subquery()
     with get_engine().connect() as conn:
-        return _read_account(conn, account_id)
+        row = conn.execute(
+            select(*_LIST_COLUMNS, activity.label("last_activity_at")).where(
+                admin_accounts_table.c.id == account_id,
+            )
+        ).mappings().one_or_none()
+    return AdminAccount(**row) if row is not None else None
 
 
 def list_administrators(
     search: str, status: str, page: int, *, page_size: int = 25, sort: str = "username",
 ) -> tuple[list[AdminAccount], bool]:
+    engine = get_engine()
     table = admin_accounts_table
+    display_name = func.lower(table.c.display_name)
+    name_query = search.lower()
+    if engine.dialect.name == "sqlite":
+        display_name = func.unicode_casefold(table.c.display_name)
+        name_query = search.casefold()
     query = select(*_LIST_COLUMNS)
     if search:
         query = query.where(or_(
             table.c.username_key.contains(normalize_admin_username(search), autoescape=True),
-            func.lower(table.c.display_name).contains(search.lower(), autoescape=True),
+            display_name.contains(name_query, autoescape=True),
             table.c.email.contains(search.lower(), autoescape=True),
         ))
     if status in {"aktiv", "inaktiv"}:
         query = query.where(table.c.active.is_(status == "aktiv"))
-    order = func.lower(table.c.display_name) if sort == "name" else table.c.username_key
-    query = query.order_by(order, table.c.id).limit(page_size + 1).offset((page - 1) * page_size)
-    with get_engine().connect() as conn:
+    order = {
+        "name": display_name,
+        "newest": table.c.created_at.desc(),
+        "last_login": table.c.last_login_at.desc().nulls_last(),
+    }.get(sort, table.c.username_key)
+    tie_breaker = table.c.id.desc() if sort in {"newest", "last_login"} else table.c.id.asc()
+    query = query.order_by(order, tie_breaker).limit(page_size + 1).offset((page - 1) * page_size)
+    with engine.connect() as conn:
         rows = conn.execute(query).mappings().all()
     return [AdminAccount(**row) for row in rows[:page_size]], len(rows) > page_size
 

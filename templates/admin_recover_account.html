@@ -3,13 +3,17 @@
 {% block content %}
 <h1>Återställ administratörslösenord</h1>
 <p>Ange administratörskontots användarnamn och registrerade e-postadress.</p>
-<form action="{{ url_for('admin.admin_recover_account') }}" method="post" class="form-card">
+<form action="{{ url_for('admin.admin_recover_account') }}" method="post" class="form-card admin-form">
     <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
     {% if error %}<p class="admin-feedback admin-feedback-error" role="alert">{{ error }}</p>{% endif %}
-    <label for="recovery-username">Användarnamn</label>
-    <input id="recovery-username" name="username" type="text" autocomplete="username" maxlength="128" required>
-    <label for="recovery-email">Registrerad e-postadress</label>
-    <input id="recovery-email" name="email" type="email" autocomplete="email" maxlength="254" required>
+    <div class="admin-field">
+        <label for="recovery-username">Användarnamn</label>
+        <input id="recovery-username" name="username" type="text" autocomplete="username" maxlength="128" required>
+    </div>
+    <div class="admin-field">
+        <label for="recovery-email">Registrerad e-postadress</label>
+        <input id="recovery-email" name="email" type="email" autocomplete="email" maxlength="254" required>
+    </div>
     <button class="btn" type="submit">Begär återställningslänk</button>
 </form>
 <p><a href="{{ url_for('admin.login_admin') }}">Till administratörsinloggningen</a></p>

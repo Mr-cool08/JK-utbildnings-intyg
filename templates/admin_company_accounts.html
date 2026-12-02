@@ -3,38 +3,50 @@
 {% block content %}
 <header class="admin-page-header">
     <h1>Företag</h1>
-    <p>Hantera organisationer, företagskonton och kopplade användare.</p>
     <a class="btn-link" href="{{ url_for('admin.admin_legacy_company_accounts') }}">Företagskonton utan organisationskoppling</a>
 </header>
 
-<section class="panel admin-company-fields" aria-labelledby="company-list-heading">
+<section class="panel" aria-labelledby="company-list-heading">
     <h2 id="company-list-heading">Registrerade företag</h2>
-    <form method="get" class="inline-form">
-        <label for="company-query">Företagsnamn eller organisationsnummer</label>
-        <input id="company-query" name="q" type="search" value="{{ search }}" maxlength="200">
-        <label for="company-status">Kontostatus</label>
-        <select id="company-status" name="status">
-            <option value="">Alla</option>
-            {% for value, label in account_statuses.items() %}
-            <option value="{{ value }}"{% if value == status %} selected{% endif %}>{{ label }}</option>
-            {% endfor %}
-        </select>
-        <label for="company-sort">Sortera på</label>
-        <select id="company-sort" name="sort">
-            <option value="name">Företagsnamn</option>
-            <option value="orgnr"{% if sort == 'orgnr' %} selected{% endif %}>Organisationsnummer</option>
-        </select>
+    <form method="get" class="admin-filters">
+        <div class="admin-field">
+            <label for="company-query">Företagsnamn eller organisationsnummer</label>
+            <input id="company-query" name="q" type="search" value="{{ search }}" maxlength="200">
+        </div>
+        <div class="admin-field">
+            <label for="company-status">Kontostatus</label>
+            <select id="company-status" name="status">
+                <option value="">Alla</option>
+                {% for value, label in account_statuses.items() %}
+                <option value="{{ value }}"{% if value == status %} selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="admin-field">
+            <label for="company-sort">Sortera efter</label>
+            <select id="company-sort" name="sort">
+                <option value="name">Företagsnamn</option>
+                <option value="orgnr"{% if sort == 'orgnr' %} selected{% endif %}>Organisationsnummer</option>
+            </select>
+        </div>
         <button class="btn" type="submit">Filtrera</button>
     </form>
     {% if companies %}
-    <div class="table-scroll" tabindex="0" role="region" aria-label="Registrerade företag">
-        <table class="data-table">
-            <thead><tr><th scope="col">Företag</th><th scope="col">Organisationsnummer</th><th scope="col">Företagskonton</th></tr></thead>
-            <tbody>
+    <div class="admin-table-scroll" tabindex="0" role="region" aria-label="Registrerade företag">
+        <table class="data-table admin-card-table" role="table">
+            <thead role="rowgroup">
+                <tr role="row">
+                    <th role="columnheader" scope="col">Företag</th>
+                    <th role="columnheader" scope="col">Organisationsnummer</th>
+                    <th role="columnheader" scope="col">Företagskonton</th>
+                </tr>
+            </thead>
+            <tbody role="rowgroup">
                 {% for company in companies %}
-                <tr>
-                    <th scope="row"><a href="{{ url_for('admin.admin_company_detail', company_id=company.id) }}">{{ company.name }}</a></th>
-                    <td>{{ company.orgnr }}</td><td>{{ company.account_count }}</td>
+                <tr role="row">
+                    <th role="rowheader" scope="row"><a href="{{ url_for('admin.admin_company_detail', company_id=company.id, lista=list_ref or none) }}">{{ company.name }}</a></th>
+                    <td role="cell" data-label="Organisationsnummer">{{ company.orgnr }}</td>
+                    <td role="cell" data-label="Företagskonton">{{ company.account_count }}</td>
                 </tr>
                 {% endfor %}
             </tbody>
@@ -52,20 +64,30 @@
     {% endif %}
 </section>
 
-<section class="panel admin-company-fields" aria-labelledby="company-create-heading">
+<section class="panel" aria-labelledby="company-create-heading">
     <h2 id="company-create-heading">Registrera företag</h2>
-    <form class="stacked-form" action="{{ url_for('admin.admin_create_company') }}" method="post">
+    <form class="admin-form" action="{{ url_for('admin.admin_create_company', lista=list_ref or none) }}" method="post">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <label for="company-name">Företagsnamn</label>
-        <input id="company-name" name="name" maxlength="200" required>
-        <label for="company-orgnr">Organisationsnummer</label>
-        <input id="company-orgnr" name="orgnr" maxlength="13" inputmode="numeric" required>
-        <label for="invoice-address">Fakturaadress</label>
-        <textarea id="invoice-address" name="invoice_address" rows="2" maxlength="1000"></textarea>
-        <label for="invoice-contact">Fakturakontakt</label>
-        <input id="invoice-contact" name="invoice_contact" maxlength="250">
-        <label for="invoice-reference">Fakturamärkning</label>
-        <input id="invoice-reference" name="invoice_reference" maxlength="250">
+        <div class="admin-field">
+            <label for="company-name">Företagsnamn</label>
+            <input id="company-name" name="name" maxlength="200" required>
+        </div>
+        <div class="admin-field">
+            <label for="company-orgnr">Organisationsnummer</label>
+            <input id="company-orgnr" name="orgnr" maxlength="13" inputmode="numeric" required>
+        </div>
+        <div class="admin-field">
+            <label for="invoice-address">Fakturaadress</label>
+            <textarea id="invoice-address" name="invoice_address" rows="2" maxlength="1000"></textarea>
+        </div>
+        <div class="admin-field">
+            <label for="invoice-contact">Fakturakontakt</label>
+            <input id="invoice-contact" name="invoice_contact" maxlength="250">
+        </div>
+        <div class="admin-field">
+            <label for="invoice-reference">Fakturamärkning</label>
+            <input id="invoice-reference" name="invoice_reference" maxlength="250">
+        </div>
         <button type="submit" class="btn">Registrera företag</button>
     </form>
 </section>

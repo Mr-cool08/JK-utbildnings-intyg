@@ -362,6 +362,7 @@ admin_accounts_table = Table(
     Column("session_version", String(32), nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("last_login_at", DateTime(timezone=True)),
 )
 
 
@@ -1755,6 +1756,22 @@ def _migration_0034_admin_password_recovery(conn: Connection) -> None:
     admin_password_resets_table.create(bind=conn, checkfirst=True)
 
 
+def _migration_0035_admin_last_login(conn: Connection) -> None:
+    timestamp = _compile_sql_type(conn, DateTime(timezone=True))
+    _add_column_if_missing(conn, admin_accounts_table.name, "last_login_at", timestamp)
+
+    # Bara revisionsposter med en verifierad kontoidentitet kan knytas till ett konto.
+    account = admin_accounts_table
+    audit = admin_audit_log_table
+    last_login = select(func.max(audit.c.created_at)).where(
+        audit.c.admin_account_id == account.c.id,
+        audit.c.action == "loggade in som administratör",
+    ).scalar_subquery()
+    conn.execute(account.update().where(account.c.last_login_at.is_(None)).values(
+        last_login_at=last_login,
+    ))
+
+
 MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0001_companies", _migration_0001_companies),
     ("0002_remove_phone_columns", _migration_0002_remove_phone_columns),
@@ -1826,6 +1843,7 @@ MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0032_business_settings", _migration_0032_business_settings),
     ("0033_individual_admin_accounts", _migration_0033_individual_admin_accounts),
     ("0034_admin_password_recovery", _migration_0034_admin_password_recovery),
+    ("0035_admin_last_login", _migration_0035_admin_last_login),
 ]
 
 
@@ -1970,8 +1988,15 @@ def _build_engine() -> Engine:
         create_engine_fn = sqlalchemy_create_engine
 
     engine = create_engine_fn(url, **engine_kwargs)
+    if url.get_backend_name() == "sqlite" and isinstance(engine, Engine):
+        event.listen(engine, "connect", _configure_sqlite_search)
     _attach_query_logger(engine)
     return engine
+
+
+def _configure_sqlite_search(connection, _connection_record) -> None:
+    # SQLite lower() hanterar enbart ASCII; registrera ett separat uttryck för namnsökning.
+    connection.create_function("unicode_casefold", 1, str.casefold, deterministic=True)
 
 
 def _attach_query_logger(engine: Engine) -> None:

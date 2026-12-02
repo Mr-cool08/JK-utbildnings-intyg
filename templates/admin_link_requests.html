@@ -5,50 +5,76 @@
     <h1>Kopplingsförfrågningar</h1>
     <p>Visa förfrågningar från företagskonton och standardkonton samt tidigare beslut.</p>
 </header>
-<section class="panel admin-company-fields">
-    <form method="get" class="inline-form">
-        <label for="request-status">Status</label>
-        <select id="request-status" name="status">
-            <option value="">Alla statusar</option>
-            {% for value, label in statuses.items() %}<option value="{{ value }}"{% if value == status %} selected{% endif %}>{{ label }}</option>{% endfor %}
-        </select>
-        <label for="request-user">Användarnamn</label>
-        <input id="request-user" name="anvandare" value="{{ username }}" maxlength="200" type="search">
-        <label for="request-orgnr">Organisationsnummer</label>
-        <input id="request-orgnr" name="orgnr" value="{{ orgnr }}" maxlength="24">
-        <label for="request-sort">Sortering</label>
-        <select id="request-sort" name="sort">
-            <option value="latest">Senaste först</option>
-            <option value="oldest"{% if sort == 'oldest' %} selected{% endif %}>Äldsta först</option>
-        </select>
-        <button class="btn" type="submit">Filtrera</button>
+<section class="panel" aria-labelledby="request-filters-title">
+    <h2 id="request-filters-title">Filtrera förfrågningar</h2>
+    <form method="post" class="admin-filters">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="admin-field">
+            <label for="request-status">Status</label>
+            <select id="request-status" name="status">
+                <option value="">Alla statusar</option>
+                {% for value, label in statuses.items() %}<option value="{{ value }}"{% if value == status %} selected{% endif %}>{{ label }}</option>{% endfor %}
+            </select>
+        </div>
+        <div class="admin-field">
+            <label for="request-user">Användarnamn</label>
+            <input id="request-user" name="anvandare" value="{{ username }}" maxlength="200" type="search">
+        </div>
+        <div class="admin-field">
+            <label for="request-orgnr">Organisationsnummer</label>
+            <input id="request-orgnr" name="orgnr" value="{{ orgnr }}" maxlength="24" type="search">
+        </div>
+        <div class="admin-field">
+            <label for="request-sort">Sortera efter</label>
+            <select id="request-sort" name="sort">
+                <option value="latest">Senaste först</option>
+                <option value="oldest"{% if sort == 'oldest' %} selected{% endif %}>Äldsta först</option>
+            </select>
+        </div>
+        <div class="button-row">
+            <button class="btn" type="submit">Filtrera</button>
+            <a class="btn-link" href="{{ url_for('admin.admin_link_requests') }}">Rensa filter</a>
+        </div>
     </form>
+</section>
+<section class="panel" aria-labelledby="request-results-title">
+    <h2 id="request-results-title">Förfrågningar</h2>
     {% if records %}
-    <div class="table-scroll" tabindex="0" role="region" aria-label="Kopplingsförfrågningar">
+    <div class="admin-table-scroll" tabindex="0" role="region" aria-label="Kopplingsförfrågningar">
     <table class="data-table admin-request-table" role="table">
-        <thead><tr><th scope="col">Standardkonto</th><th scope="col">Organisation</th><th scope="col">Initierad av</th><th scope="col">Status</th><th scope="col">Hantering</th></tr></thead>
-        <tbody>
+        <thead role="rowgroup">
+            <tr role="row">
+                <th scope="col" role="columnheader">Standardkonto</th>
+                <th scope="col" role="columnheader">Organisation</th>
+                <th scope="col" role="columnheader">Initierad av</th>
+                <th scope="col" role="columnheader">Status</th>
+                <th scope="col" role="columnheader">Hantering</th>
+            </tr>
+        </thead>
+        <tbody role="rowgroup">
             {% for record in records %}
-            <tr>
-                <th scope="row">{{ record.username }}</th>
-                <td data-label="Organisation">
-                    {% if record.company_id %}<a href="{{ url_for('admin.admin_company_detail', company_id=record.company_id) }}">{{ record.company_name }}</a>{% else %}{{ record.orgnr or 'Organisation saknas' }}{% endif %}
+            <tr role="row">
+                <th scope="row" role="rowheader">{{ record.username }}</th>
+                <td role="cell" data-label="Organisation">
+                    {% if record.company_id %}<a href="{{ url_for('admin.admin_company_detail', company_id=record.company_id, lista=list_ref or none) }}">{{ record.company_name }}</a>{% else %}{{ record.orgnr or 'Organisation saknas' }}{% endif %}
                 </td>
-                <td data-label="Initierad av">{{ record.initiator }}<br>{{ record.created_at|datetimeformat('%Y-%m-%d %H:%M') }}</td>
-                <td data-label="Status"><span class="admin-status">{{ statuses.get(record.status, 'Status saknas') }}</span></td>
-                <td data-label="Hantering">
+                <td role="cell" data-label="Initierad av">{{ record.initiator }}<br>{{ record.created_at|datetimeformat('%Y-%m-%d %H:%M') }}</td>
+                <td role="cell" data-label="Status"><span class="admin-status">{{ statuses.get(record.status, 'Status saknas') }}</span></td>
+                <td role="cell" data-label="Hantering">
                 {% if record.status == 'pending' %}
                     <details>
                         <summary>Avbryt förfrågan</summary>
-                        <form class="stacked-form" method="post" action="{{ url_for('admin.admin_cancel_link_request', kind=record.kind, request_id=record.id) }}">
+                        <form class="admin-form" method="post" action="{{ url_for('admin.admin_cancel_link_request', kind=record.kind, request_id=record.id, lista=list_ref or none) }}">
                             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                            <label for="reason-{{ record.kind }}-{{ record.id }}">Motivering</label>
-                            <select id="reason-{{ record.kind }}-{{ record.id }}" name="reason" required>
-                                <option value="">Välj motivering</option>
-                                {% for value, label in reasons.items() %}<option value="{{ value }}">{{ label }}</option>{% endfor %}
-                            </select>
-                            <label><input type="checkbox" name="confirm" value="yes" required> Jag bekräftar att förfrågan ska avbrytas.</label>
-                            <button class="btn btn-danger" type="submit">Avbryt</button>
+                            <div class="admin-field">
+                                <label for="reason-{{ record.kind }}-{{ record.id }}">Motivering</label>
+                                <select id="reason-{{ record.kind }}-{{ record.id }}" name="reason" required>
+                                    <option value="">Välj motivering</option>
+                                    {% for value, label in reasons.items() %}<option value="{{ value }}">{{ label }}</option>{% endfor %}
+                                </select>
+                            </div>
+                            <label class="admin-check"><input type="checkbox" name="confirm" value="yes" required> Jag bekräftar att förfrågan ska avbrytas.</label>
+                            <div class="button-row"><button class="btn btn-danger" type="submit">Bekräfta avbrott</button></div>
                         </form>
                     </details>
                 {% else %}
@@ -65,9 +91,9 @@
     {% endif %}
     {% if page > 1 or has_next %}
     <nav class="admin-pagination" aria-label="Förfrågningssidor">
-        {% if page > 1 %}<a href="{{ url_for('admin.admin_link_requests', status=status, anvandare=username, orgnr=orgnr, sort=sort, page=page-1) }}">Föregående</a>{% endif %}
+        {% if page > 1 %}<a class="btn btn-outline" href="{{ url_for('admin.admin_link_requests', lista=list_ref, page=page-1, _anchor='request-results-title') }}">Föregående</a>{% endif %}
         <span aria-current="page">Sida {{ page }}</span>
-        {% if has_next %}<a href="{{ url_for('admin.admin_link_requests', status=status, anvandare=username, orgnr=orgnr, sort=sort, page=page+1) }}">Nästa</a>{% endif %}
+        {% if has_next %}<a class="btn btn-outline" href="{{ url_for('admin.admin_link_requests', lista=list_ref, page=page+1, _anchor='request-results-title') }}">Nästa</a>{% endif %}
     </nav>
     {% endif %}
 </section>

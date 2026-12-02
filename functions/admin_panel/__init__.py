@@ -11,4 +11,6 @@ from . import settings  # noqa: F401
 from . import audit  # noqa: F401
 from . import administrators, recovery  # noqa: F401
 
+__all__ = ["blueprint"]
+
 # Copyright (c) Liam Suorsa and Mika Suorsa

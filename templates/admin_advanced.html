@@ -2,8 +2,12 @@
 {% extends 'admin_base.html' %}
 {% block title %}Avancerat · Administration{% endblock %}
 {% block content %}
-<h1>Avancerat</h1>
-<p>Granska tabellposter och korrigera de fält som är tillgängliga för redigering. Ändringar sparas i revisionshistoriken.</p>
+<header class="admin-page-header">
+    <div>
+        <h1>Avancerat</h1>
+        <p>Ändringar i tabellposter sparas i revisionshistoriken.</p>
+    </div>
+</header>
 
 <section class="panel">
     <h2>Sök tabellposter</h2>
@@ -18,7 +22,7 @@
         </div>
         <div class="admin-field">
             <label for="searchInput">Rad-ID eller text</label>
-            <input id="searchInput" name="search" type="text" maxlength="200" autocomplete="off">
+            <input id="searchInput" name="search" type="search" maxlength="200" autocomplete="off">
         </div>
         <div class="admin-field">
             <label for="sortSelect">Sortera efter</label>

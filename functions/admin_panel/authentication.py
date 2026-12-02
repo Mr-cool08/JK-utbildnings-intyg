@@ -6,7 +6,11 @@ import time
 from flask import redirect, render_template, request, session, url_for
 
 from functions.admin import log_admin_action
-from functions.admin_authentication import AdminBootstrapUnavailable, authenticate_admin_account
+from functions.admin_authentication import (
+    AdminBootstrapUnavailable,
+    authenticate_admin_account,
+    record_admin_login,
+)
 from functions.requests import clear_public_submission, register_public_submission
 from functions.security import ensure_csrf_token
 
@@ -37,18 +41,14 @@ def login_admin():
         return render_template(
             "admin_login.html", error="Administratörsinloggningen är inte tillgänglig."
         ), 503
+    if actor is not None:
+        actor = record_admin_login(actor)
     if actor is None:
         logger.warning("Ogiltigt administratörsinloggningsförsök")
         return render_template(
             "admin_login.html", error="Användarnamnet eller lösenordet är fel."
         ), 401
 
-    log_admin_action(
-        actor.display_name,
-        "loggade in som administratör",
-        f"administratorskonto={actor.id}",
-        actor=actor,
-    )
     session.clear()
     session.permanent = True
     session["admin_logged_in"] = True

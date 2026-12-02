@@ -26,6 +26,8 @@ Adminpanelen kräver en administratörssession för alla arbetsvyer och en sessi
 
 Administratörssessionen behöver matcha ett aktivt individuellt konto och kontots aktuella sessionsversion. Första godkända inloggningen med äldre miljöuppgifter migrerar kontot en gång. Revisionsidentiteten kommer från den verifierade sessionen och sparas tillsammans med kontots stabila ID. Återställningstoken lagras som envägshashar. Inaktivering, kontots e-postbyte och ändrat lösenord ogiltigförklarar tidigare sessioner och återställningslänkar.
 
+Återgång från en detalj till en filtrerad lista använder en krypterad referens bunden till listan och den aktuella administratörssessionen. Referensen ger endast tillbaka sök- och filterval efter serverns vanliga åtkomstkontroll. Fritext skickas från formulär och finns i krypterad form i återgångslänken. Applikationens åtkomstloggar maskerar `lista` och återställningslänkens token. Undanta dessa även i den administrativa ingressens loggning. En ny session börjar med listans standardval.
+
 - [Kritiska händelser och aviseringar](CRITICAL_EVENTS_NOTIFICATIONS.md)
 - [Publik drift med Cloudflare](PUBLIC_DEPLOYMENT_CLOUDFLARE.md)
 - [Loggningsstilguide](loggningsstilguide.md)

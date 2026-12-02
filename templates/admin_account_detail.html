@@ -1,7 +1,7 @@
 {% extends 'admin_base.html' %}
 {% block title %}{{ account.username }} · Standardkonto{% endblock %}
 {% block content %}
-<a href="{{ url_for('admin.admin_accounts') }}">Standardkonton</a>
+<a class="admin-back" href="{{ return_url }}">{{ return_label }}</a>
 <header class="admin-page-header">
   <h1>{{ account.username }}</h1>
   <span class="admin-status">{{ 'Spärrat' if account.blocked else ('Aktivt' if status == 'aktiv' else 'Väntar på aktivering') }}</span>
@@ -30,29 +30,38 @@
 <section class="panel" aria-labelledby="account-certificates">
   <h2 id="account-certificates">Intyg</h2>
   {% if account.pdfs %}
-  <ul>{% for intyg in account.pdfs %}<li>{{ intyg.filename }}</li>{% endfor %}</ul>
   <a href="{{ url_for('admin.admin_certificates', konto=account.id, kontostatus=status) }}">Öppna kontots intyg</a>
+  <details>
+    <summary>Senaste intyg</summary>
+    <ul>{% for intyg in account.pdfs %}<li><a href="{{ url_for('admin.admin_certificate_detail', pdf_id=intyg.id) }}">{{ intyg.filename }}</a></li>{% endfor %}</ul>
+  </details>
   {% else %}<p>Kontot har inga intyg.</p>{% endif %}
 </section>
 <section class="panel" aria-labelledby="account-links">
   <h2 id="account-links">Kopplingar</h2>
-  <dl>
+  <dl class="admin-facts">
     <dt>Organisationsnummer</dt><dd>{{ account.orgnr_normalized or 'Saknas' }}</dd>
     {% for label, amount in account.relationships.items() %}<dt>{{ label }}</dt><dd>{{ amount }}</dd>{% endfor %}
   </dl>
   {% if account.connected %}
-  <h3>Företag med åtkomst</h3>
-  <ul>{% for name in account.connected %}<li>{{ name }}</li>{% endfor %}</ul>
+  <details>
+    <summary>Företag med åtkomst</summary>
+    <ul>{% for name in account.connected %}<li>{{ name }}</li>{% endfor %}</ul>
+  </details>
   {% endif %}
   {% if account.requested %}
-  <h3>Väntande företagsförfrågningar</h3>
-  <ul>{% for name in account.requested %}<li>{{ name }}</li>{% endfor %}</ul>
+  <details>
+    <summary>Väntande företagsförfrågningar</summary>
+    <ul>{% for name in account.requested %}<li>{{ name }}</li>{% endfor %}</ul>
+  </details>
   {% endif %}
   {% if account.org_requests %}
-  <h3>Senaste organisationsförfrågningar</h3>
-  <ul>{% for row in account.org_requests %}
-    <li>{{ row.orgnr_normalized }} · {{ {'pending': 'Väntar', 'approved': 'Godkänd', 'rejected': 'Avslagen', 'cancelled': 'Avbruten'}.get(row.status, 'Status saknas') }}</li>
-  {% endfor %}</ul>
+  <details>
+    <summary>Senaste organisationsförfrågningar</summary>
+    <ul>{% for row in account.org_requests %}
+      <li>{{ row.orgnr_normalized }} · {{ {'pending': 'Väntar', 'approved': 'Godkänd', 'rejected': 'Avslagen', 'cancelled': 'Avbruten'}.get(row.status, 'Status saknas') }}</li>
+    {% endfor %}</ul>
+  </details>
   {% endif %}
   <a href="{{ url_for('admin.admin_audit', konto=status ~ ':' ~ account.id) }}">Öppna kontots revisionshistorik</a>
 </section>
@@ -69,7 +78,7 @@
     {% endif %}
   </form>
   {% if status == 'aktiv' %}
-  <details>
+  <details{% if failed_action == 'ratta-identitet' %} open{% endif %}>
     <summary>Rätta personnummer</summary>
     <p>Rättelsen gäller samma person. Intyg och kopplingar följer kontot. Pågående sessioner och återställningslänkar upphör att gälla.</p>
     <form method="post" class="admin-form" autocomplete="off">
@@ -84,7 +93,7 @@
     </form>
   </details>
   {% endif %}
-  <details>
+  <details{% if failed_action == 'radera' %} open{% endif %}>
     <summary>Radera konto</summary>
     <p>Kontots intyg, kopplingar och ansökningar raderas. Import-ID:n sparas för spårbarhet. Åtgärden går inte att ångra.</p>
     <form method="post" class="admin-form">

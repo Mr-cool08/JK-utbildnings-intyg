@@ -15,6 +15,7 @@
 <section class="panel" aria-labelledby="other-settings">
   <h2 id="other-settings">Verksamhetsinställningar</h2>
   <ul>
+    {% if admin_has_route('admin.admin_administrators') %}<li><a href="{{ url_for('admin.admin_administrators') }}">Hantera administratörskonton</a></li>{% endif %}
     <li><a href="{{ url_for('admin.admin_categories') }}">Intygskategorier</a></li>
     {% if admin_has_route('admin.admin_reminders') %}<li><a href="{{ url_for('admin.admin_reminders') }}">Giltighetspåminnelser</a></li>{% endif %}
   </ul>

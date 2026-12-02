@@ -1,4 +1,5 @@
 from conftest import bind_test_admin_session
+import re
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
@@ -70,6 +71,35 @@ def test_review_application_in_list_detail_and_form(admin_client):
     assert "Uppgifter bekräftade" in body and "testgranskare" in body
     assert "Skicka aktiveringsmejl igen" in body
     assert "Ersätt eller komplettera personnummer" not in body
+
+
+def test_application_detail_keeps_posted_search_after_edit(admin_client):
+    application_id = _standard_application()
+    _standard_application("annan@example.invalid", "9101011234", "Annan sökande")
+    listing = admin_client.post(
+        "/admin/ansokningar/sok",
+        data={"csrf_token": "test-token", "search": "sokande@example.invalid"},
+    ).get_data(as_text=True)
+    target = re.search(
+        rf'href="(/admin/ansokningar/{application_id}\?lista=([^"]+))"', listing
+    )
+    assert target is not None
+    assert "sokande" not in target[1]
+    revision = applications.application_revision(
+        applications.get_application_request(application_id)
+    )
+    edited = admin_client.post(
+        target[1],
+        data={"csrf_token": "test-token", "revision": revision, "action": "edit", "name": "Ändrat namn"},
+        follow_redirects=True,
+    )
+    assert edited.status_code == 200
+    return_url = f"/admin/ansokningar?lista={target[2]}"
+    assert f'href="{return_url}"' in edited.get_data(as_text=True)
+    returned = admin_client.get(return_url).get_data(as_text=True)
+    assert 'value="sokande@example.invalid"' in returned
+    assert "Ändrat namn" in returned
+    assert "Annan sökande" not in returned
 
 
 def test_main_decision_keeps_saved_status_when_mail_fails_and_resend_reuses_account(

@@ -32,7 +32,11 @@
   }
 
   async function fetchJson(url, options = {}) {
-    const response = await fetch(url, options);
+    const endpoint = new URL(url, window.location.origin);
+    if (endpoint.origin !== window.location.origin || !endpoint.pathname.startsWith('/admin/advanced/api/')) {
+      throw new Error('Ogiltig adress för förfrågan.');
+    }
+    const response = await fetch(endpoint, options);
     if (!response.headers.get('content-type')?.includes('application/json')) {
       throw new Error('Servern svarade oväntat. Logga in igen och försök på nytt.');
     }
@@ -97,7 +101,6 @@
       input.required = column.name === 'name' || column.name === 'username';
     }
     if (column.max_length && !column.choices) input.maxLength = column.max_length;
-    input.id = `advanced-${column.name}`;
     input.name = column.name;
     return input;
   }
@@ -112,12 +115,10 @@
       if (column.editable) {
         const label = document.createElement('label');
         const input = fieldControl(column, value);
-        label.htmlFor = input.id;
+        label.className = 'admin-field';
         label.textContent = column.choices ? 'Kategorier (flera kan väljas)' : column.label;
-        const field = document.createElement('div');
-        field.className = 'admin-field';
-        field.append(label, input);
-        editorFields.append(field);
+        label.append(input);
+        editorFields.append(label);
       } else {
         const term = document.createElement('dt');
         term.textContent = column.label;

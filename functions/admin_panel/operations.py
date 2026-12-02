@@ -5,6 +5,7 @@ import shutil
 from flask import abort, flash, redirect, render_template, request, url_for
 from sqlalchemy import exists, func, or_, select, union_all
 from sqlalchemy.exc import SQLAlchemyError
+from werkzeug.datastructures import MultiDict
 
 from functions.admin_mail import MAIL_ERRORS, MAIL_STATES
 from functions.database import (
@@ -24,6 +25,7 @@ from functions.expiry_reminder_management import last_reminder_run
 from functions.internal_activation import internal_activations_table, requeue_internal_activation
 
 from .http import _require_admin, blueprint
+from .list_context import list_reference, remember_list, restore_list
 
 
 MAIL_KINDS = {
@@ -46,13 +48,24 @@ def admin_mail():
     attempts = admin_mail_attempts_table.c
     jobs = internal_activations_table.c
     pending = pending_users_table.c
-    filters = request.form if request.method == "POST" else request.args
+    restored = restore_list("epost") if request.method == "GET" else None
+    if restored is not None:
+        filters = MultiDict(restored)
+    else:
+        filters = request.form if request.method == "POST" else request.args
     status = filters.get("status", "")
-    search = request.form.get("sok", "").strip()[:100]
-    order = filters.get("sortering", "nyast")
+    if status not in MAIL_STATES:
+        status = ""
+    search = ""
+    if restored is not None or request.method == "POST":
+        search = filters.get("sok", "").strip()[:100]
+    order = "aldst" if filters.get("sortering") == "aldst" else "nyast"
     only_newest = order != "aldst"
     earliest = filters.get("fran", "")
-    page = max(1, min(100000, filters.get("sida", 1, type=int)))
+    raw_page = request.args.get("sida", type=int) if restored else None
+    raw_job_page = request.args.get("jobb_sida", type=int) if restored else None
+    page = max(1, min(100_000, raw_page or filters.get("sida", 1, type=int)))
+    job_page = max(1, min(100_000, raw_job_page or filters.get("jobb_sida", 1, type=int)))
     attempts_query = select(admin_mail_attempts_table).order_by(
         attempts.id.desc() if only_newest else attempts.id.asc()
     )
@@ -89,22 +102,33 @@ def admin_mail():
         else:
             attempts_query = attempts_query.where(attempts.created_at >= since)
             jobs_query = jobs_query.where(jobs.last_attempt_at >= since)
-    offset = (page - 1) * _PAGE_SIZE
     outgoing, internal = [], []
     if error is None:
         with get_engine().connect() as conn:
             outgoing = (
-                conn.execute(attempts_query.limit(_PAGE_SIZE + 1).offset(offset)).mappings().all()
+                conn.execute(
+                    attempts_query.limit(_PAGE_SIZE + 1).offset((page - 1) * _PAGE_SIZE)
+                ).mappings().all()
             )
             internal = (
-                conn.execute(jobs_query.limit(_PAGE_SIZE + 1).offset(offset)).mappings().all()
+                conn.execute(
+                    jobs_query.limit(_PAGE_SIZE + 1).offset((job_page - 1) * _PAGE_SIZE)
+                ).mappings().all()
             )
+    state = {
+        "status": status, "sok": search, "sortering": order, "fran": earliest[:10],
+        "sida": str(page), "jobb_sida": str(job_page),
+    }
+    list_ref = list_reference("epost") if restored == state else remember_list("epost", state)
     return render_template(
         "admin_mail.html",
         attempts=outgoing[:_PAGE_SIZE],
         internal=internal[:_PAGE_SIZE],
         page=page,
-        has_next=len(outgoing) > _PAGE_SIZE or len(internal) > _PAGE_SIZE,
+        has_next=len(outgoing) > _PAGE_SIZE,
+        job_page=job_page,
+        jobs_have_next=len(internal) > _PAGE_SIZE,
+        list_ref=list_ref,
         status=status,
         states=MAIL_STATES,
         kinds=MAIL_KINDS,
@@ -131,7 +155,10 @@ def admin_mail_requeue(account_id: int):
         flash(str(exc), "error")
     else:
         flash("Ett nytt aktiveringsmejl har köats.", "success")
-    return redirect(url_for("admin.admin_mail"), code=303)
+    list_ref = list_reference("epost")
+    return redirect(url_for(
+        "admin.admin_mail", lista=list_ref or None, _anchor="mail-jobs" if list_ref else None,
+    ), code=303)
 
 
 @blueprint.get("/admin/datakvalitet")
@@ -196,7 +223,17 @@ def admin_data_quality():
         for slug in set(raw.split(",")) - {""}:
             if slug not in labels:
                 unknown[slug] += amount
-    return render_template("admin_data_quality.html", issues=issues, unknown=unknown.most_common())
+    page = max(1, min(100_000, request.args.get("sida", 1, type=int)))
+    start = (page - 1) * _PAGE_SIZE
+    unknown_rows = sorted(unknown.items(), key=lambda entry: (-entry[1], entry[0]))
+    return render_template(
+        "admin_data_quality.html",
+        issues=issues,
+        unknown=unknown_rows[start : start + _PAGE_SIZE],
+        unknown_count=len(unknown_rows),
+        page=page,
+        has_next=len(unknown_rows) > start + _PAGE_SIZE,
+    )
 
 
 @blueprint.get("/admin/systemstatus")

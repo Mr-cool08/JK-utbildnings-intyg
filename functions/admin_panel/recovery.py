@@ -18,7 +18,9 @@ from functions.requests import register_public_submission
 from functions.logging.admin_recovery import install_admin_recovery_access_filter
 from functions.security import CSRF_SESSION_KEY, ensure_csrf_token
 
+from .administrators import ADMINISTRATOR_LIST_SCOPE
 from .http import blueprint, require_admin_actor
+from .list_context import list_reference
 
 
 logger = logging.getLogger(__name__)
@@ -94,7 +96,10 @@ def admin_reset_password() -> ResponseReturnValue:
 @blueprint.post("/admin/administratorer/<int:account_id>/aterstallning")
 def admin_request_password_reset(account_id: int) -> ResponseReturnValue:
     issuer = require_admin_actor()
-    destination = url_for("admin.admin_administrator_detail", account_id=account_id)
+    reference = list_reference(ADMINISTRATOR_LIST_SCOPE) or None
+    destination = url_for(
+        "admin.admin_administrator_detail", account_id=account_id, lista=reference,
+    )
     if request.form.get("bekrafta") != "ja":
         flash("Bekräfta att en återställningslänk ska skickas.", "error")
         return redirect(destination, code=303)

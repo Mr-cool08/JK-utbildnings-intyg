@@ -1,10 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
+import pytest
 from sqlalchemy import delete, func, select, update
 
 from app import app
-from functions.admin_authentication import authenticate_admin_account
+from functions.admin_authentication import authenticate_admin_account, record_admin_login
 from functions.database import admin_accounts_table, admin_audit_log_table
 from functions.hashing import verify_password
 
@@ -42,6 +43,7 @@ def test_existing_credentials_migrate_once_and_identify_its_actor(empty_db, monk
             assert record.id == account_id and record.password_hash != "test_password_123"
             assert verify_password(record.password_hash, "test_password_123")
             assert record.email is None
+            assert record.last_login_at is not None
             events = conn.execute(select(admin_audit_log_table)).all()
             assert {event.admin_account_id for event in events} == {account_id}
             assert {event.admin_account_username for event in events} == {"test_admin"}
@@ -51,6 +53,54 @@ def test_existing_credentials_migrate_once_and_identify_its_actor(empty_db, monk
     assert _login(app.test_client()).status_code == 302
     with empty_db.connect() as conn:
         assert conn.scalar(select(func.count()).select_from(admin_accounts_table)) == 1
+
+
+@pytest.mark.parametrize("database_fixture", ["empty_db", "postgres_admin_db"])
+def test_login_timestamp_tracks_only_accepted_logins(request, database_fixture):
+    db = request.getfixturevalue(database_fixture)
+    client = app.test_client()
+    assert _login(client).status_code == 302
+    with db.connect() as conn:
+        original = conn.execute(select(admin_accounts_table)).one()
+
+    assert client.get("/admin").status_code == 200
+    assert _login(app.test_client(), password="syntetiskt-fel").status_code == 401
+    with db.connect() as conn:
+        record = conn.execute(select(admin_accounts_table)).one()
+        assert record.last_login_at == original.last_login_at
+
+    assert _login(app.test_client()).status_code == 302
+    with db.connect() as conn:
+        record = conn.execute(select(admin_accounts_table)).one()
+        assert record.last_login_at > original.last_login_at
+        assert record.updated_at == original.updated_at
+
+
+def test_last_login_rolls_back_if_audit_cannot_be_written(empty_db, monkeypatch):
+    actor = authenticate_admin_account("test_admin", "test_password_123")
+    assert actor is not None
+
+    def fail_audit(*args, **kwargs):
+        raise RuntimeError("Simulerat fel i revisionshistoriken")
+
+    monkeypatch.setattr("functions.admin_authentication.log_admin_action", fail_audit)
+    with pytest.raises(RuntimeError, match="Simulerat fel"):
+        record_admin_login(actor)
+    with empty_db.connect() as conn:
+        assert conn.scalar(select(admin_accounts_table.c.last_login_at)) is None
+        assert conn.scalar(select(func.count()).select_from(admin_audit_log_table)) == 1
+
+
+def test_deactivated_account_cannot_record_a_previously_verified_login(empty_db):
+    actor = authenticate_admin_account("test_admin", "test_password_123")
+    assert actor is not None
+    with empty_db.begin() as conn:
+        conn.execute(update(admin_accounts_table).values(active=False))
+
+    assert record_admin_login(actor) is None
+    with empty_db.connect() as conn:
+        assert conn.scalar(select(admin_accounts_table.c.last_login_at)) is None
+        assert conn.scalar(select(func.count()).select_from(admin_audit_log_table)) == 1
 
 
 def test_migration_marker_prevents_legacy_credentials_from_bootstrapping_again(empty_db):

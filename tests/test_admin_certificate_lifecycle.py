@@ -2,6 +2,7 @@ from conftest import bind_test_admin_session
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from io import BytesIO
+import re
 from threading import Barrier
 from uuid import uuid4
 
@@ -54,8 +55,7 @@ def _link(pdf_id):
 
 
 def test_certificate_list_filters_and_paginates_on_server(empty_db):
-    for i in range(27):
-        _pdf_id(f"Gemensam kurs {i:02}.pdf")
+    certificate_ids = [_pdf_id(f"Gemensam kurs {i:02}.pdf") for i in range(27)]
     other = _pdf_id("Annan kurs.pdf")
 
     with _client() as client:
@@ -63,6 +63,15 @@ def test_certificate_list_filters_and_paginates_on_server(empty_db):
         second = client.post(
             "/admin/intyg", data={"sok": "Gemensam kurs", "sortering": "namn", "sida": "2"}
         )
+        certificate_url = _link(certificate_ids[-1])
+        target = re.search(
+            rf'href="({certificate_url}\?lista=([^"]+))"', second.get_data(as_text=True)
+        )
+        assert target is not None
+        detail = client.get(target[1])
+        assert detail.status_code == 200
+        assert f'href="/admin/intyg?lista={target[2]}"' in detail.get_data(as_text=True)
+        returned = client.get(f"/admin/intyg?lista={target[2]}")
         invalid = client.post("/admin/intyg", data={"uppladdat_fran": "2025-02-31"})
         direct = client.get("/admin/intyg?status=utgangna")
 
@@ -73,6 +82,11 @@ def test_certificate_list_filters_and_paginates_on_server(empty_db):
     assert b"Gemensam kurs 25.pdf" in second.data
     assert b"Gemensam kurs 26.pdf" in second.data
     assert b"Gemensam kurs 00.pdf" not in second.data
+    assert returned.status_code == 200
+    assert b'value="Gemensam kurs"' in returned.data
+    assert b"Gemensam kurs 26.pdf" in returned.data
+    assert b"Gemensam kurs 00.pdf" not in returned.data
+    assert b'selected>Filnamn' in returned.data
     assert b"Gemensam kurs 00.pdf" not in direct.data
 
 
@@ -101,8 +115,8 @@ def test_certificate_list_filters_by_links_with_legacy_hashed_email(empty_db):
     with _client() as client:
         response = client.post("/admin/intyg", data={"foretag": "556000-0028"})
     assert response.status_code == 200
-    assert f'href="{_link(matching)}"'.encode() in response.data
-    assert f'href="{_link(other)}"'.encode() not in response.data
+    assert f'href="{_link(matching)}?lista='.encode() in response.data
+    assert _link(other).encode() not in response.data
 
 
 def test_certificate_metadata_preview_download_and_confirmed_delete(empty_db):
@@ -135,6 +149,16 @@ def test_certificate_metadata_preview_download_and_confirmed_delete(empty_db):
         detail = client.get(link)
         assert detail.status_code == 200
         assert b"Nytt_namn.pdf" in detail.data
+
+        rejected = client.post(link, data={
+            "atgard": "metadata", "namn": "Utkast efter validering",
+            "anteckning": "Utkastets anteckning", "giltigt_till": "2031-02-31",
+            "kategorier": CATEGORY,
+        })
+        assert rejected.status_code == 400
+        assert b'<details class="panel" open>' in rejected.data
+        assert b'value="Utkast efter validering"' in rejected.data
+        assert "Utkastets anteckning" in rejected.get_data(as_text=True)
 
         with empty_db.connect() as conn:
             stored = conn.execute(select(user_pdfs_table)).one()

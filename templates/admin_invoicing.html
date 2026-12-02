@@ -7,50 +7,67 @@
     <p>Granska företagens fakturauppgifter och antal unika anslutna användare.</p>
 </header>
 
-<section class="panel admin-company-fields">
-    <h2>Faktureringsunderlag</h2>
-    <form method="get" class="inline-form">
-        <label for="invoice-search">Företag eller organisationsnummer</label>
-        <input id="invoice-search" type="search" name="q" value="{{ search }}" maxlength="200">
-        <label for="invoice-filter">Fakturauppgifter</label>
-        <select id="invoice-filter" name="underlag">
-            <option value="">Alla företag</option>
-            <option value="saknas"{% if only_missing %} selected{% endif %}>Uppgifter saknas</option>
-        </select>
-        <label for="invoice-sort">Sortera på</label>
-        <select id="invoice-sort" name="sort">
-            <option value="name">Företagsnamn</option>
-            <option value="orgnr"{% if sort == 'orgnr' %} selected{% endif %}>Organisationsnummer</option>
-        </select>
-        <button type="submit" class="btn">Filtrera</button>
-        <button type="submit" name="export" value="csv" class="btn">Exportera CSV</button>
+<section class="panel" aria-labelledby="invoice-title">
+    <h2 id="invoice-title">Faktureringsunderlag</h2>
+    <form method="post" class="admin-filters">
+        <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+        <div class="admin-field">
+            <label for="invoice-search">Företag eller organisationsnummer</label>
+            <input id="invoice-search" type="search" name="q" value="{{ search }}" maxlength="200">
+        </div>
+        <div class="admin-field">
+            <label for="invoice-filter">Fakturauppgifter</label>
+            <select id="invoice-filter" name="underlag">
+                <option value="">Alla företag</option>
+                <option value="saknas"{% if only_missing %} selected{% endif %}>Uppgifter saknas</option>
+            </select>
+        </div>
+        <div class="admin-field">
+            <label for="invoice-sort">Sortera efter</label>
+            <select id="invoice-sort" name="sort">
+                <option value="name">Företagsnamn</option>
+                <option value="orgnr"{% if sort == 'orgnr' %} selected{% endif %}>Organisationsnummer</option>
+            </select>
+        </div>
+        <div class="button-row">
+            <button type="submit" class="btn">Filtrera</button>
+            <button type="submit" name="export" value="csv" class="btn btn-outline">Exportera CSV</button>
+            <a class="btn-link" href="{{ url_for('admin.admin_invoicing') }}">Rensa filter</a>
+        </div>
     </form>
     {% if companies %}
-    <div class="table-scroll" tabindex="0" role="region" aria-label="Faktureringsunderlag">
-        <table class="data-table">
-            <thead>
-                <tr>
-                    <th>Företag</th>
-                    <th>Organisationsnummer</th>
-                    <th>Fakturaadress</th>
-                    <th>Kontaktperson</th>
-                    <th>Märkning</th>
-                    <th>Företagskonton</th>
-                    <th>Unika anslutna användare</th>
-                    <th>Kontostatus</th>
+    <div class="admin-table-scroll" tabindex="0" role="region" aria-label="Företagens fakturauppgifter">
+        <table class="admin-card-table" role="table">
+            <thead role="rowgroup">
+                <tr role="row">
+                    <th scope="col" role="columnheader">Företag</th>
+                    <th scope="col" role="columnheader">Organisationsnummer</th>
+                    <th scope="col" role="columnheader">Fakturauppgifter</th>
+                    <th scope="col" role="columnheader">Företagskonton</th>
+                    <th scope="col" role="columnheader">Unika anslutna användare</th>
+                    <th scope="col" role="columnheader">Kontostatus</th>
                 </tr>
             </thead>
-            <tbody>
+            <tbody role="rowgroup">
                 {% for company in companies %}
-                <tr>
-                    <th scope="row"><a href="{{ url_for('admin.admin_company_detail', company_id=company.id) }}">{{ company.name }}</a></th>
-                    <td>{{ company.orgnr }}</td>
-                    <td>{% if company.invoice_address %}<pre class="invoice-text">{{ company.invoice_address }}</pre>{% else %}Saknas{% endif %}</td>
-                    <td>{{ company.invoice_contact or 'Saknas' }}</td>
-                    <td>{{ company.invoice_reference or 'Saknas' }}</td>
-                    <td>{{ company.foretagskonto_count }}</td>
-                    <td>{{ company.user_count }}</td>
-                    <td>
+                <tr role="row">
+                    <th scope="row" role="rowheader"><a href="{{ url_for('admin.admin_company_detail', company_id=company.id, lista=list_ref or none) }}">{{ company.name }}</a></th>
+                    <td role="cell" data-label="Organisationsnummer">{{ company.orgnr }}</td>
+                    <td role="cell" data-label="Fakturauppgifter">
+                        <span class="admin-status">{{ 'Adress och kontakt finns' if company.invoice_address and company.invoice_contact else 'Uppgifter saknas' }}</span>
+                        <details>
+                            <summary>Visa fakturauppgifter</summary>
+                            <dl>
+                                <dt>Fakturaadress</dt>
+                                <dd>{% if company.invoice_address %}<p class="invoice-text">{{ company.invoice_address }}</p>{% else %}Saknas{% endif %}</dd>
+                                <dt>Kontaktperson</dt><dd>{{ company.invoice_contact or 'Saknas' }}</dd>
+                                <dt>Märkning</dt><dd>{{ company.invoice_reference or 'Saknas' }}</dd>
+                            </dl>
+                        </details>
+                    </td>
+                    <td role="cell" data-label="Företagskonton">{{ company.foretagskonto_count }}</td>
+                    <td role="cell" data-label="Unika anslutna användare">{{ company.user_count }}</td>
+                    <td role="cell" data-label="Kontostatus">
                         {% for value, label in account_statuses.items() %}
                         {% if company.status_counts[value] %}<div>{{ label }} ({{ company.status_counts[value] }})</div>{% endif %}
                         {% endfor %}
@@ -66,9 +83,9 @@
     {% endif %}
     {% if page > 1 or has_next %}
     <nav class="admin-pagination" aria-label="Faktureringssidor">
-        {% if page > 1 %}<a href="{{ url_for('admin.admin_invoicing', q=search, underlag='saknas' if only_missing else '', sort=sort, page=page-1) }}">Föregående</a>{% endif %}
+        {% if page > 1 %}<a class="btn btn-outline" href="{{ url_for('admin.admin_invoicing', lista=list_ref, page=page-1, _anchor='invoice-title') }}">Föregående</a>{% endif %}
         <span aria-current="page">Sida {{ page }}</span>
-        {% if has_next %}<a href="{{ url_for('admin.admin_invoicing', q=search, underlag='saknas' if only_missing else '', sort=sort, page=page+1) }}">Nästa</a>{% endif %}
+        {% if has_next %}<a class="btn btn-outline" href="{{ url_for('admin.admin_invoicing', lista=list_ref, page=page+1, _anchor='invoice-title') }}">Nästa</a>{% endif %}
     </nav>
     {% endif %}
 </section>

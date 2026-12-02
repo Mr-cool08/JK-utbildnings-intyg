@@ -3,10 +3,10 @@
 {% block content %}
 <header class="admin-page-header">
   <h1>Standardkonton</h1>
-  <a class="btn" href="{{ url_for('admin.admin_create_account') }}">Skapa standardkonto</a>
+  <a class="btn" href="{{ url_for('admin.admin_create_account', lista=list_reference or none) }}">Skapa standardkonto</a>
 </header>
-<section class="panel" aria-label="Standardkonton">
-  <form method="post" class="admin-filters">
+<section class="panel" aria-label="Sök och filtrera standardkonton">
+  <form method="post" action="{{ url_for('admin.admin_accounts') }}" class="admin-filters">
     <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
     <label>Namn eller e-post <input name="sok" type="search" value="{{ search }}" maxlength="100"></label>
     <label>Status
@@ -23,16 +23,21 @@
       </select>
     </label>
     <button class="btn" type="submit" name="sida" value="1">Sök</button>
+    {% if search or status or order == 'namn-fallande' %}<a href="{{ url_for('admin.admin_accounts') }}">Rensa filter</a>{% endif %}
+  </form>
+</section>
+<section class="panel" aria-labelledby="account-list-heading">
+    <h2 id="account-list-heading">Kontolista</h2>
     {% if accounts %}
     <div class="admin-table-scroll" tabindex="0" role="region" aria-label="Kontolista">
-      <table>
-        <thead><tr><th scope="col">Namn</th><th scope="col">E-post</th><th scope="col">Status</th></tr></thead>
-        <tbody>
+      <table class="admin-card-table" role="table">
+        <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Namn</th><th scope="col" role="columnheader">E-post</th><th scope="col" role="columnheader">Status</th></tr></thead>
+        <tbody role="rowgroup">
           {% for account in accounts %}
-          <tr>
-            <th scope="row"><a href="{{ url_for('admin.admin_account_detail', status=account.status, account_id=account.id) }}">{{ account.username }}</a></th>
-            <td>{{ account.email or 'Äldre e-postreferens' }}</td>
-            <td><span class="admin-status">{{ 'Spärrat' if account.blocked else ('Aktivt' if account.status == 'aktiv' else 'Väntar på aktivering') }}</span></td>
+          <tr role="row">
+            <th scope="row" role="rowheader"><a href="{{ url_for('admin.admin_account_detail', status=account.status, account_id=account.id, lista=list_reference or none) }}">{{ account.username }}</a></th>
+            <td role="cell" data-label="E-post">{{ account.email or 'Äldre e-postreferens' }}</td>
+            <td role="cell" data-label="Status"><span class="admin-status">{{ 'Spärrat' if account.blocked else ('Aktivt' if account.status == 'aktiv' else 'Väntar på aktivering') }}</span></td>
           </tr>
           {% endfor %}
         </tbody>
@@ -41,14 +46,13 @@
     {% else %}
     <p class="admin-results">Inga standardkonton matchar sökningen.</p>
     {% endif %}
-    {% if page > 1 or has_next %}
-    <div class="admin-pagination" aria-label="Sidindelning">
-      {% if page > 1 %}<button class="btn btn-outline" name="sida" value="{{ page - 1 }}">Föregående</button>{% endif %}
+    {% if previous_reference or next_reference %}
+    <nav class="admin-pagination" aria-label="Sidor i kontolistan">
+      {% if previous_reference %}<a class="btn btn-outline" href="{{ url_for('admin.admin_accounts', lista=previous_reference) }}">Föregående</a>{% endif %}
       <span>Sida {{ page }}</span>
-      {% if has_next %}<button class="btn btn-outline" name="sida" value="{{ page + 1 }}">Nästa</button>{% endif %}
-    </div>
+      {% if next_reference %}<a class="btn btn-outline" href="{{ url_for('admin.admin_accounts', lista=next_reference) }}">Nästa</a>{% endif %}
+    </nav>
     {% endif %}
-  </form>
 </section>
 <a href="{{ url_for('admin.admin_accounts', verktyg='legacy') }}">Kontoverktyg och äldre e-postreferenser</a>
 {% endblock %}

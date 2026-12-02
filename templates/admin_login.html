@@ -2,14 +2,18 @@
 {% extends 'admin_base.html' %}
 {% block title %}Administratörsinloggning{% endblock %}
 {% block content %}
-    <h1>Administratörsinloggning</h1>
-    <form action="{{ url_for('admin.login_admin') }}" method="post" class="form-card">
+    <h1>Logga in som administratör</h1>
+    <form action="{{ url_for('admin.login_admin') }}" method="post" class="form-card admin-form">
         <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
         {% if error %}<p class="admin-feedback admin-feedback-error" role="alert">{{ error }}</p>{% endif %}
-        <label for="username">Användarnamn</label>
-        <input type="text" id="username" name="username" autocomplete="username" required>
-        <label for="password">Lösenord</label>
-        <input type="password" id="password" name="password" autocomplete="current-password" required>
+        <div class="admin-field">
+            <label for="username">Användarnamn</label>
+            <input type="text" id="username" name="username" autocomplete="username" required>
+        </div>
+        <div class="admin-field">
+            <label for="password">Lösenord</label>
+            <input type="password" id="password" name="password" autocomplete="current-password" required>
+        </div>
         <button type="submit" class="btn">Logga in</button>
     </form>
     {% if admin_has_route('admin.admin_recover_account') %}

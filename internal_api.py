@@ -317,7 +317,8 @@ def _replace_certificate(import_id: UUID):
             raise APIError(
                 404, "intyg_hittades_inte", "Det importerade intyget finns inte kvar."
             ) from exc
-        assert version is not None
+        if version is None:
+            raise RuntimeError("Den importerade PDF-filen saknar versionsnummer.")
         _record_operation(conn, key, fingerprint, import_id_str, version)
         result = _result(conn, row, version)
     current_app.logger.info(

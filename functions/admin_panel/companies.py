@@ -5,6 +5,7 @@ import io
 
 from .http import _require_admin
 from .http import blueprint
+from .list_context import list_reference, remember_list, restore_list
 from flask import Response
 from flask import abort
 from flask import flash
@@ -13,6 +14,7 @@ from flask import redirect
 from flask import render_template
 from flask import request
 from flask import session
+from werkzeug.datastructures import MultiDict
 from flask import url_for
 from functions.admin_mail import send_tracked_admin_mail
 from functions.company_administration import (
@@ -27,13 +29,13 @@ from functions.company_administration import (
     get_company_account_email,
     get_company_account_report,
     list_admin_companies,
-    list_company_targets,
     list_legacy_company_accounts,
     move_company_membership,
     register_admin_company_account,
     remove_company_account_connection,
     save_admin_company,
     search_company_connection_users,
+    search_company_targets,
     set_company_account_blocked,
 )
 from functions.database import get_engine
@@ -100,27 +102,41 @@ def admin_company_accounts():  # pragma: no cover
     if not session.get("admin_logged_in"):
         logger.warning("Obehörigt admin company accounts-GET-anrop")
         return redirect("/login_admin")
-    search = request.args.get("q", "").strip()[:200]
-    status = request.args.get("status", "")
-    sort = request.args.get("sort", "name")
-    page = max(1, min(100000, request.args.get("page", 1, type=int)))
-    companies, count = list_admin_companies(search, status, sort, page, page_size=PAGE_SIZE)
+    saved = restore_list("foretag")
+    source = saved if saved is not None else request.args
+    search = source.get("q", "").strip()[:200]
+    status = source.get("status", "")[:30]
+    sort = source.get("sort", "name")[:30]
+    try:
+        page = max(1, min(100000, int(source.get("page", "1"))))
+    except ValueError:
+        page = 1
+    companies, has_next = list_admin_companies(search, status, sort, page, page_size=PAGE_SIZE)
+    list_ref = list_reference("foretag") if saved is not None else ""
+    if not list_ref and (search or status or sort != "name" or page > 1):
+        list_ref = remember_list("foretag", {
+            "q": search, "status": status, "sort": sort, "page": str(page),
+        })
     return render_template(
         "admin_company_accounts.html", csrf_token=ensure_csrf_token(), companies=companies,
-        search=search, status=status, sort=sort, page=page, has_next=page * PAGE_SIZE < count,
-        account_statuses=COMPANY_ACCOUNT_STATUS,
+        search=search, status=status, sort=sort, page=page, has_next=has_next,
+        account_statuses=COMPANY_ACCOUNT_STATUS, list_ref=list_ref,
     )
 
 
 @blueprint.post("/admin/foretagskonto")
 def admin_create_company():
+    admin_name = _require_admin()
+    list_ref = list_reference("foretag") or None
     try:
-        company_id = _company_form(None, _require_admin())
+        company_id = _company_form(None, admin_name)
     except ValueError as exc:
         flash(str(exc), "error")
-        return redirect(url_for("admin.admin_company_accounts"), code=303)
+        return redirect(url_for("admin.admin_company_accounts", lista=list_ref), code=303)
     flash("Företaget skapades.", "success")
-    return redirect(url_for("admin.admin_company_detail", company_id=company_id), code=303)
+    return redirect(url_for(
+        "admin.admin_company_detail", company_id=company_id, lista=list_ref,
+    ), code=303)
 
 
 @blueprint.get("/admin/foretag/<int:company_id>")
@@ -129,39 +145,88 @@ def admin_company_detail(company_id: int):
     return _render_company_detail(company_id)
 
 
-def _render_company_detail(company_id: int, search: str = ""):
+def _company_list():
+    for scope, endpoint, label in (
+        ("foretag", "admin.admin_company_accounts", "Till företagslistan"),
+        (
+            "fristaaende-foretagskonton", "admin.admin_legacy_company_accounts",
+            "Till fristående företagskonton",
+        ),
+        ("fakturering", "admin.admin_invoicing", "Till fakturering"),
+        (
+            "kopplingsforfragningar", "admin.admin_link_requests",
+            "Till kopplingsförfrågningar",
+        ),
+    ):
+        reference = list_reference(scope)
+        if reference:
+            return url_for(endpoint, lista=reference), label, reference
+    return url_for("admin.admin_company_accounts"), "Till företagslistan", ""
+
+
+def _render_company_detail(
+    company_id: int, search: str = "", *, target_connection: int | None = None,
+    target_search: str = "",
+):
     company = get_admin_company(company_id)
     if company is None:
         abort(404)
+    targets, more_targets = [], False
+    if target_connection is not None:
+        relation = next((row for row in company["connections"] if row["id"] == target_connection), None)
+        if relation is None:
+            abort(404)
+        targets, more_targets = search_company_targets(
+            target_search, exclude_account_id=relation["account_id"],
+        )
+    list_url, list_label, list_ref = _company_list()
     return render_template(
         "admin_company_detail.html", company=company, account_statuses=COMPANY_ACCOUNT_STATUS,
         reasons=LINK_REASONS, csrf_token=ensure_csrf_token(),
-        target_accounts=list_company_targets() if company["connections"] else [],
+        target_connection=target_connection, target_search=target_search,
+        target_accounts=targets, more_targets=more_targets,
         user_search=search, matching_users=search_company_connection_users(search),
+        list_url=list_url, list_label=list_label, list_ref=list_ref,
     )
 
 
 @blueprint.post("/admin/foretag/<int:company_id>/standardkonton")
 def admin_find_company_connection_user(company_id: int):
     _require_admin()
+    target_connection = request.form.get("target_connection", type=int)
+    if target_connection is not None:
+        return _render_company_detail(
+            company_id, target_connection=target_connection,
+            target_search=request.form.get("target_q", "").strip()[:200],
+        )
     return _render_company_detail(company_id, request.form.get("q", "").strip()[:200])
 
 
 @blueprint.get("/admin/foretagskonto/fristaende")
 def admin_legacy_company_accounts():
     _require_admin()
-    search = request.args.get("q", "").strip()[:200]
-    page = max(1, min(100000, request.args.get("page", 1, type=int)))
+    saved = restore_list("fristaaende-foretagskonton")
+    source = saved if saved is not None else request.args
+    search = source.get("q", "").strip()[:200]
+    try:
+        page = max(1, min(100000, int(source.get("page", "1"))))
+    except ValueError:
+        page = 1
     accounts, has_next = list_legacy_company_accounts(search, page, PAGE_SIZE)
+    list_ref = list_reference("fristaaende-foretagskonton") if saved is not None else ""
+    if not list_ref and (search or page > 1):
+        list_ref = remember_list("fristaaende-foretagskonton", {"q": search, "page": str(page)})
     return render_template(
         "admin_legacy_company_accounts.html", accounts=accounts, page=page, search=search,
         has_next=has_next, csrf_token=ensure_csrf_token(), account_statuses=COMPANY_ACCOUNT_STATUS,
+        list_ref=list_ref,
     )
 
 
 @blueprint.post("/admin/foretagskonto/fristaende/<kind>/<int:credential_id>")
 def admin_attach_legacy_company_account(kind: str, credential_id: int):
     admin_name = _require_admin()
+    list_ref = list_reference("fristaaende-foretagskonton") or None
     try:
         if request.form.get("confirm") != "yes":
             raise ValueError("Bekräfta att kontot tillhör det angivna företaget.")
@@ -170,14 +235,17 @@ def admin_attach_legacy_company_account(kind: str, credential_id: int):
         )
     except ValueError as exc:
         flash(str(exc), "error")
-        return redirect(url_for("admin.admin_legacy_company_accounts"), code=303)
+        return redirect(url_for("admin.admin_legacy_company_accounts", lista=list_ref), code=303)
     flash("Kontot kopplades till företaget. Det befintliga lösenordet och aktiveringslänken är kvar.", "success")
-    return redirect(url_for("admin.admin_company_detail", company_id=company_id), code=303)
+    return redirect(url_for(
+        "admin.admin_company_detail", company_id=company_id, lista=list_ref,
+    ), code=303)
 
 
 @blueprint.post("/admin/foretag/<int:company_id>")
 def admin_update_company(company_id: int):
     admin_name = _require_admin()
+    list_url, _, list_ref = _company_list()
     action = request.form.get("action")
     try:
         if action == "spara":
@@ -186,7 +254,7 @@ def admin_update_company(company_id: int):
         elif action == "radera" and request.form.get("confirm") == "yes":
             delete_admin_company(company_id, admin=admin_name)
             flash("Företaget raderades.", "success")
-            return redirect(url_for("admin.admin_company_accounts"), code=303)
+            return redirect(list_url, code=303)
         elif action == "nytt-konto":
             email = functions.normalize_email(request.form.get("email", ""))
             registration = register_admin_company_account(
@@ -214,12 +282,15 @@ def admin_update_company(company_id: int):
     except SQLAlchemyError:
         logger.error("Databasfel i företagsadministrationen")
         flash("Det gick inte att spara företagsuppgifterna.", "error")
-    return redirect(url_for("admin.admin_company_detail", company_id=company_id), code=303)
+    return redirect(url_for(
+        "admin.admin_company_detail", company_id=company_id, lista=list_ref or None,
+    ), code=303)
 
 
 @blueprint.post("/admin/foretag/<int:company_id>/konto/<int:account_id>")
 def admin_update_company_account(company_id: int, account_id: int):
     admin_name = _require_admin()
+    _, _, list_ref = _company_list()
     action = request.form.get("action")
     confirmed = request.form.get("confirm") == "yes"
     try:
@@ -241,7 +312,9 @@ def admin_update_company_account(company_id: int, account_id: int):
                 company_id, account_id, request.form.get("target_orgnr", ""), admin=admin_name,
             )
             flash("Företagskontot kopplades till det nya företaget.", "success")
-            return redirect(url_for("admin.admin_company_detail", company_id=target_id), code=303)
+            return redirect(url_for(
+                "admin.admin_company_detail", company_id=target_id, lista=list_ref or None,
+            ), code=303)
         elif action in {"ta-bort-koppling", "flytta-koppling"} and confirmed:
             connection_id = request.form.get("connection_id", type=int)
             if not connection_id:
@@ -273,18 +346,26 @@ def admin_update_company_account(company_id: int, account_id: int):
     except SQLAlchemyError:
         logger.error("Databasfel vid ändring av företagskonto")
         flash("Det gick inte att spara ändringen.", "error")
-    return redirect(url_for("admin.admin_company_detail", company_id=company_id), code=303)
+    return redirect(url_for(
+        "admin.admin_company_detail", company_id=company_id, lista=list_ref or None,
+    ), code=303)
 
 
-@blueprint.route("/admin/fakturering", methods=["GET"])
+@blueprint.route("/admin/fakturering", methods=["GET", "POST"])
 def admin_invoicing():  # pragma: no cover
     if not session.get("admin_logged_in"):
         return redirect("/login_admin")
-    search = request.args.get("q", "").strip()[:200]
-    only_missing = request.args.get("underlag") == "saknas"
-    sort = request.args.get("sort", "name")
-    page = max(1, min(100000, request.args.get("page", 1, type=int)))
-    export = request.args.get("export") == "csv"
+    saved = restore_list("fakturering") if request.method == "GET" else None
+    if saved is not None:
+        filters = MultiDict(saved)
+    else:
+        filters = request.form if request.method == "POST" else request.args
+    search = filters.get("q", "").strip()[:200]
+    only_missing = filters.get("underlag") == "saknas"
+    sort = "orgnr" if filters.get("sort") == "orgnr" else "name"
+    raw_page = request.args.get("page", type=int) if saved else None
+    page = max(1, min(100000, raw_page or filters.get("page", 1, type=int)))
+    export = filters.get("export") == "csv"
     companies = functions.list_companies_for_invoicing(
         search=search, missing_only=only_missing, sort=sort,
         limit=None if export else PAGE_SIZE + 1, offset=0 if export else (page - 1) * PAGE_SIZE,
@@ -303,9 +384,17 @@ def admin_invoicing():  # pragma: no cover
             company["blocked_count"] += int(account["status"] == "sparrat")
     if export:
         return _invoicing_csv(companies)
+    state = {
+        "q": search, "underlag": "saknas" if only_missing else "",
+        "sort": sort, "page": str(page),
+    }
+    list_ref = (
+        list_reference("fakturering") if saved == state else remember_list("fakturering", state)
+    )
     return render_template(
         "admin_invoicing.html", companies=companies, account_statuses=_INVOICING_ACTIVATION_STATUSES,
         search=search, only_missing=only_missing, sort=sort, page=page, has_next=has_next,
+        list_ref=list_ref,
     )
 
 
@@ -342,19 +431,36 @@ def _invoicing_csv(companies: list[dict]) -> Response:
     )
 
 
-@blueprint.get("/admin/kopplingsforfragningar")
+@blueprint.route("/admin/kopplingsforfragningar", methods=["GET", "POST"])
 def admin_link_requests():
     _require_admin()
-    status = request.args.get("status", "pending")
-    username = request.args.get("anvandare", "").strip()[:200]
-    orgnr = request.args.get("orgnr", "").strip()[:24]
-    sort = request.args.get("sort", "latest")
-    page = max(1, min(100000, request.args.get("page", 1, type=int)))
+    saved = restore_list("kopplingsforfragningar") if request.method == "GET" else None
+    if saved is not None:
+        filters = MultiDict(saved)
+    else:
+        filters = request.form if request.method == "POST" else request.args
+    status = filters.get("status", "pending")
+    if status not in LINK_REQUEST_STATUS:
+        status = ""
+    username = filters.get("anvandare", "").strip()[:200]
+    orgnr = filters.get("orgnr", "").strip()[:24]
+    sort = "oldest" if filters.get("sort") == "oldest" else "latest"
+    raw_page = request.args.get("page", type=int) if saved else None
+    page = max(1, min(100000, raw_page or filters.get("page", 1, type=int)))
     records, has_next = list_admin_link_requests(status, username, orgnr, sort, page, page_size=PAGE_SIZE)
+    state = {
+        "status": status, "anvandare": username, "orgnr": orgnr,
+        "sort": sort, "page": str(page),
+    }
+    list_ref = (
+        list_reference("kopplingsforfragningar") if saved == state
+        else remember_list("kopplingsforfragningar", state)
+    )
     return render_template(
         "admin_link_requests.html", records=records, status=status, statuses=LINK_REQUEST_STATUS,
         username=username, orgnr=orgnr, sort=sort, page=page, has_next=has_next,
         csrf_token=ensure_csrf_token(), reasons=LINK_REASONS,
+        list_ref=list_ref,
     )
 
 
@@ -368,7 +474,11 @@ def admin_cancel_link_request(kind: str, request_id: int):
         flash("Kopplingsförfrågan avbröts.", "success")
     except ValueError as exc:
         flash(str(exc), "error")
-    return redirect(url_for("admin.admin_link_requests"), code=303)
+    list_ref = list_reference("kopplingsforfragningar")
+    return redirect(url_for(
+        "admin.admin_link_requests", lista=list_ref or None,
+        _anchor="request-results-title" if list_ref else None,
+    ), code=303)
 
 
 @blueprint.post("/admin/api/foretagskonto/skapa")

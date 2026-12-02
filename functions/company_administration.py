@@ -3,7 +3,7 @@ from __future__ import annotations
 import secrets
 from typing import Any
 
-from sqlalchemy import Connection, Delete, Update, func, or_, select
+from sqlalchemy import Connection, Delete, Update, func, literal, or_, select, union_all
 
 from functions.admin import log_admin_action
 from functions.companies import (
@@ -95,7 +95,7 @@ def get_company_account_report(conn: Connection, company_ids: list[int]) -> list
 
 def list_admin_companies(
     search: str, status: str, sort: str, page: int, *, page_size: int = 25
-) -> tuple[list[dict[str, Any]], int]:
+) -> tuple[list[dict[str, Any]], bool]:
     constraints = []
     if search:
         constraints.append(or_(
@@ -103,24 +103,32 @@ def list_admin_companies(
             companies_table.c.orgnr.contains(search.replace("-", ""), autoescape=True),
         ))
     order = companies_table.c.orgnr if sort == "orgnr" else func.lower(companies_table.c.name)
+    statement = select(companies_table).where(*constraints).order_by(order, companies_table.c.id)
+    offset = (page - 1) * page_size
     with get_engine().connect() as conn:
         if status in COMPANY_ACCOUNT_STATUS:
-            company_ids = list(conn.scalars(select(companies_table.c.id).where(*constraints)))
-            matching_ids = {
-                account["company_id"] for account in get_company_account_report(conn, company_ids)
-                if account["status"] == status
-            }
-            constraints.append(companies_table.c.id.in_(matching_ids))
-        count = conn.scalar(select(func.count()).select_from(companies_table).where(*constraints)) or 0
-        rows = conn.execute(
-            select(companies_table).where(*constraints).order_by(order, companies_table.c.id)
-            .limit(page_size).offset((page - 1) * page_size)
-        ).mappings().all()
+            # Äldre konton kan behöva matchas både via adress och historisk hash.
+            rows = []
+            skipped = 0
+            with conn.execute(statement.execution_options(yield_per=100)) as candidates:
+                for batch in candidates.mappings().partitions():
+                    accounts = get_company_account_report(conn, [int(row["id"]) for row in batch])
+                    matches = {account["company_id"] for account in accounts if account["status"] == status}
+                    batch_matches = [row for row in batch if row["id"] in matches]
+                    remaining = max(0, offset - skipped)
+                    rows.extend(batch_matches[remaining:remaining + page_size + 1 - len(rows)])
+                    if len(rows) > page_size:
+                        break
+                    skipped += len(batch_matches)
+        else:
+            rows = list(conn.execute(statement.limit(page_size + 1).offset(offset)).mappings())
+        has_next = len(rows) > page_size
+        rows = rows[:page_size]
         reports = get_company_account_report(conn, [int(row["id"]) for row in rows])
     counts = {row["id"]: 0 for row in rows}
     for account in reports:
         counts[account["company_id"]] += 1
-    return [dict(row, account_count=counts[row["id"]]) for row in rows], int(count)
+    return [dict(row, account_count=counts[row["id"]]) for row in rows], has_next
 
 
 def get_admin_company(company_id: int) -> dict[str, Any] | None:
@@ -499,36 +507,78 @@ def search_company_connection_users(search: str) -> list[dict[str, Any]]:
         ).order_by(users_table.c.username, users_table.c.id).limit(25)).mappings()]
 
 
-def list_company_targets() -> list[dict[str, Any]]:
+def search_company_targets(
+    search: str, *, exclude_account_id: int, limit: int = 25,
+) -> tuple[list[dict[str, Any]], bool]:
+    if len(search) < 2:
+        return [], False
+    member = company_users_table.c
+    company = companies_table.c
+    search = search.lower()
+    matches = [
+        func.lower(member.name).contains(search, autoescape=True),
+        func.lower(company.name).contains(search, autoescape=True),
+    ]
+    if search.replace("-", "").isdigit():
+        matches.append(company.orgnr.contains(search.replace("-", ""), autoescape=True))
+    candidates = (
+        select(company_users_table, company.name.label("company_name"))
+        .join(companies_table, member.company_id == company.id)
+        .where(member.role == "foretagskonto", member.id != exclude_account_id, or_(*matches))
+        .order_by(func.lower(company.name), func.lower(member.name), member.id)
+    )
+    targets = []
     with get_engine().connect() as conn:
-        companies = {row.id: row.name for row in conn.execute(select(companies_table.c.id, companies_table.c.name))}
-        accounts = get_company_account_report(conn, list(companies))
-    return [dict(account, company_name=companies[account["company_id"]]) for account in accounts if account["status"] == "aktiv"]
+        with conn.execute(candidates.execution_options(yield_per=100)) as rows:
+            for batch in rows.partitions():
+                company_names = {row.id: row.company_name for row in batch}
+                for account in _account_report(conn, list(batch)):
+                    if account["status"] == "aktiv":
+                        targets.append(dict(account, company_name=company_names[account["id"]]))
+                        if len(targets) > limit:
+                            return targets[:limit], True
+    return targets, False
 
 
 def list_legacy_company_accounts(search: str, page: int, page_size: int) -> tuple[list[dict[str, Any]], bool]:
+    credentials = union_all(*(
+        select(
+            literal(kind).label("kind"), table.c.id, table.c.name, table.c.email,
+            func.lower(table.c.name).label("sort_name"),
+        ).where(
+            func.lower(table.c.name).contains(search.lower(), autoescape=True)
+            | func.lower(table.c.email).contains(search.lower(), autoescape=True)
+        )
+        for kind, table in (("aktiv", supervisors_table), ("vantande", pending_supervisors_table))
+    )).subquery()
+    ordered = select(credentials).order_by(credentials.c.sort_name, credentials.c.kind, credentials.c.id)
+    memberships = (
+        select(company_users_table.c.email)
+        .join(companies_table, company_users_table.c.company_id == companies_table.c.id)
+        .where(company_users_table.c.role == "foretagskonto")
+        .execution_options(yield_per=100)
+    )
+    offset = (page - 1) * page_size
     unlinked = []
     with get_engine().connect() as conn:
-        linked_references = {
-            reference for row in conn.execute(select(company_users_table.c.email).join(
-                companies_table, company_users_table.c.company_id == companies_table.c.id,
-            ).where(company_users_table.c.role == "foretagskonto"))
-            for reference in company_email_references(row.email)
-        }
-        for kind, table in (("aktiv", supervisors_table), ("vantande", pending_supervisors_table)):
-            rows = conn.execute(select(table.c.id, table.c.name, table.c.email).where(
-                func.lower(table.c.name).contains(search.lower(), autoescape=True)
-                | func.lower(table.c.email).contains(search.lower(), autoescape=True)
-            ))
-            for row in rows:
+        with conn.execute(memberships) as linked:
+            linked_references = {
+                reference for row in linked for reference in company_email_references(row.email)
+            }
+        with conn.execute(ordered.execution_options(yield_per=100)) as candidates:
+            skipped = 0
+            for row in candidates:
                 if linked_references.isdisjoint(company_email_references(row.email)):
+                    if skipped < offset:
+                        skipped += 1
+                        continue
                     unlinked.append({
-                        "kind": kind, "id": row.id, "name": row.name,
+                        "kind": row.kind, "id": row.id, "name": row.name,
                         "email": row.email if "@" in row.email else "",
                     })
-    unlinked.sort(key=lambda account: (account["name"].lower(), account["kind"], account["id"]))
-    end = page * page_size
-    return unlinked[end - page_size : end], len(unlinked) > end
+                    if len(unlinked) > page_size:
+                        return unlinked[:-1], True
+    return unlinked, False
 
 
 def attach_legacy_company_account(kind: str, credential_id: int, orgnr: str, *, admin: str) -> int:

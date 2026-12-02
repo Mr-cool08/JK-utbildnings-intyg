@@ -1,9 +1,13 @@
 {% extends 'admin_base.html' %}
 {% block title %}Ansökan {{ application.id }}{% endblock %}
 {% block content %}
-<a class="btn-link" href="{{ url_for('admin.admin_applications') }}">Till ansökningar</a>
-<h1>{{ application.name }}</h1>
-<p>Ansökan {{ application.id }} · {{ account_type_labels.get(application.account_type, 'Okänd kontotyp') }}</p>
+<header class="admin-page-header">
+    <div>
+        <h1>{{ application.name }}</h1>
+        <p>Ansökan {{ application.id }} · {{ account_type_labels.get(application.account_type, 'Okänd kontotyp') }}</p>
+    </div>
+    <a class="btn-link" href="{{ url_for('admin.admin_applications', lista=list_ref) }}">Till ansökningar</a>
+</header>
 {% if error %}<p class="admin-feedback admin-feedback-error" role="alert">{{ error }}</p>{% endif %}
 
 <section class="panel" aria-labelledby="application-details-title">
@@ -33,28 +37,46 @@
     <form method="post" class="admin-form" autocomplete="off">
         <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
         <input type="hidden" name="revision" value="{{ application.revision }}">
-        <label for="applicantName">Namn</label>
-        <input id="applicantName" name="name" value="{{ form_values.get('name', application.name) }}" required maxlength="255">
-        <label for="applicantEmail">E-post</label>
-        <input id="applicantEmail" name="email" type="email" value="{{ form_values.get('email', application.email) }}" required maxlength="254">
+        <div class="admin-field">
+            <label for="applicantName">Namn</label>
+            <input id="applicantName" name="name" value="{{ form_values.get('name', application.name) }}" required maxlength="255">
+        </div>
+        <div class="admin-field">
+            <label for="applicantEmail">E-post</label>
+            <input id="applicantEmail" name="email" type="email" value="{{ form_values.get('email', application.email) }}" required maxlength="254">
+        </div>
         {% if application.account_type == 'standard' %}
-        <label for="applicantIdentity">Ersätt eller komplettera personnummer</label>
-        <input id="applicantIdentity" name="personnummer" inputmode="numeric" maxlength="16" autocomplete="off" aria-describedby="applicantIdentityHelp">
-        <small id="applicantIdentityHelp">Lämna tomt för att behålla nuvarande uppgift.</small>
+        <div class="admin-field">
+            <label for="applicantIdentity">Ersätt eller komplettera personnummer</label>
+            <input id="applicantIdentity" name="personnummer" inputmode="numeric" maxlength="16" autocomplete="off" aria-describedby="applicantIdentityHelp">
+            <small id="applicantIdentityHelp">Lämna tomt för att behålla nuvarande uppgift.</small>
+        </div>
         {% else %}
-        <label for="applicantOrg">Organisationsnummer</label>
-        <input id="applicantOrg" name="orgnr_normalized" value="{{ form_values.get('orgnr_normalized', application.orgnr_normalized) }}" inputmode="numeric" required maxlength="16">
-        <label for="applicantCompany">Företagsnamn</label>
-        <input id="applicantCompany" name="company_name" value="{{ form_values.get('company_name', application.company_name) }}" required maxlength="255">
-        <label for="applicantInvoiceAddress">Fakturaadress</label>
-        <textarea id="applicantInvoiceAddress" name="invoice_address" rows="3" required maxlength="1000">{{ form_values.get('invoice_address', application.invoice_address or '') }}</textarea>
-        <label for="applicantInvoiceContact">Fakturakontakt</label>
-        <input id="applicantInvoiceContact" name="invoice_contact" value="{{ form_values.get('invoice_contact', application.invoice_contact or '') }}" required maxlength="255">
-        <label for="applicantInvoiceReference">Fakturamärkning</label>
-        <input id="applicantInvoiceReference" name="invoice_reference" value="{{ form_values.get('invoice_reference', application.invoice_reference or '') }}" required maxlength="255">
+        <div class="admin-field">
+            <label for="applicantOrg">Organisationsnummer</label>
+            <input id="applicantOrg" name="orgnr_normalized" value="{{ form_values.get('orgnr_normalized', application.orgnr_normalized) }}" inputmode="numeric" required maxlength="16">
+        </div>
+        <div class="admin-field">
+            <label for="applicantCompany">Företagsnamn</label>
+            <input id="applicantCompany" name="company_name" value="{{ form_values.get('company_name', application.company_name) }}" required maxlength="255">
+        </div>
+        <div class="admin-field">
+            <label for="applicantInvoiceAddress">Fakturaadress</label>
+            <textarea id="applicantInvoiceAddress" name="invoice_address" rows="3" required maxlength="1000">{{ form_values.get('invoice_address', application.invoice_address or '') }}</textarea>
+        </div>
+        <div class="admin-field">
+            <label for="applicantInvoiceContact">Fakturakontakt</label>
+            <input id="applicantInvoiceContact" name="invoice_contact" value="{{ form_values.get('invoice_contact', application.invoice_contact or '') }}" required maxlength="255">
+        </div>
+        <div class="admin-field">
+            <label for="applicantInvoiceReference">Fakturamärkning</label>
+            <input id="applicantInvoiceReference" name="invoice_reference" value="{{ form_values.get('invoice_reference', application.invoice_reference or '') }}" required maxlength="255">
+        </div>
         {% endif %}
-        <label for="applicantComment">Kommentar</label>
-        <textarea id="applicantComment" name="comment" rows="3" maxlength="2000">{{ form_values.get('comment', application.comment or '') }}</textarea>
+        <div class="admin-field">
+            <label for="applicantComment">Kommentar</label>
+            <textarea id="applicantComment" name="comment" rows="3" maxlength="2000">{{ form_values.get('comment', application.comment or '') }}</textarea>
+        </div>
         <button class="btn" type="submit" name="action" value="edit">Spara uppgifter</button>
     </form>
 </details>
@@ -65,10 +87,15 @@
     <form method="post" class="admin-form">
         <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
         <input type="hidden" name="revision" value="{{ application.revision }}">
-        <label for="decisionReason">Motivering</label>
-        <textarea id="decisionReason" name="reason" rows="3" maxlength="1000" aria-describedby="decisionHelp">{{ submitted_reason }}</textarea>
-        <small id="decisionHelp">Vid avslag skickas motiveringen till den sökande.</small>
-        <label class="admin-check"><input type="checkbox" name="confirm" value="yes" required> Jag har granskat uppgifterna och bekräftar beslutet.</label>
+        <div class="admin-field">
+            <label for="decisionReason">Motivering</label>
+            <textarea id="decisionReason" name="reason" rows="3" maxlength="1000" aria-describedby="decisionHelp">{{ submitted_reason }}</textarea>
+            <small id="decisionHelp">Vid avslag skickas motiveringen till den sökande.</small>
+        </div>
+        <label class="admin-check">
+            <input type="checkbox" name="confirm" value="yes" required>
+            <span>Jag har granskat uppgifterna och bekräftar beslutet.</span>
+        </label>
         <div class="button-row">
             <button type="submit" class="btn" name="action" value="approved">Godkänn ansökan</button>
             <button type="submit" class="btn btn-danger" name="action" value="rejected">Avslå ansökan</button>
@@ -95,7 +122,7 @@
         </div>
     </dl>
     {% if can_resend %}
-    <form method="post">
+    <form method="post" class="admin-form">
         <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
         <button class="btn btn-secondary" type="submit" name="action" value="resend">Skicka aktiveringsmejl igen</button>
     </form>

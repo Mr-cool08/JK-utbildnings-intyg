@@ -28,10 +28,10 @@
         <summary>Meny</summary>
         <nav aria-label="Administration" class="admin-menu-links">
           {% for group, links in admin_navigation %}
-          <div class="admin-menu-group" aria-label="{{ group }}">
+          <div class="admin-menu-group" role="group" aria-label="{{ group }}">
             <p>{{ group }}</p>
             {% for endpoint, label in links %}
-            <a href="{{ url_for(endpoint) }}"{% if request.endpoint == endpoint %} aria-current="page"{% endif %}>{{ label }}</a>
+            <a href="{{ url_for(endpoint) }}"{% if request.endpoint == endpoint %} aria-current="page"{% elif admin_navigation_parent == endpoint %} aria-current="location"{% endif %}>{{ label }}</a>
             {% endfor %}
           </div>
           {% endfor %}
