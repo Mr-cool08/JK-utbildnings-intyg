@@ -42,7 +42,7 @@ def _convert_image_to_pdf(file_storage: FileStorage) -> bytes:
     file_storage.stream.seek(0)
     raw_bytes = file_storage.stream.read()
     try:
-        with Image.open(io.BytesIO(raw_bytes)) as image:
+        with Image.open(io.BytesIO(raw_bytes), formats=["PNG", "JPEG"]) as image:
             if image.mode in ("RGBA", "LA"):
                 image = image.convert("RGB")
             output = io.BytesIO()

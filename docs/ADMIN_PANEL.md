@@ -51,6 +51,8 @@ Om en återgång kräver en äldre version med delad inloggning håller driftans
 
 Starta ny kod först mot en kopia av relevant historiskt schema med anonymiserade uppgifter. Kör testsviten och kontrollera att migreringarna går att köra igen. Säkerhetskopiera produktionsdatabasen enligt ordinarie rutin före driftsättning och verifiera att säkerhetskopian är läsbar. Sätt aldrig `DEV_MODE=true` i produktionsmiljön. Administrativ inloggning i produktionsläge kräver webbplatsens HTTPS-ingång för säkra cookies.
 
+Använd produktionsimagen med Python 3.15 och Pillow 13 för PDF-konvertering av uppladdade bilder. För installationer utanför Docker kräver den här säkerhetsuppdateringen Python 3.11 eller nyare. Python 3.10 har kvar sin äldre Pillow-version för kompatibilitetstestning. Bildkonverteringen tillåter enbart PNG- och JPEG-avkodare.
+
 Efter driftsättning ska driftansvarig kontrollera hälsosidan, admininloggningen, Översikt, en ofarlig läsning från varje arbetsvy och fortsatt tillgänglighet för det interna API:et. Stäm av bakgrundsjobben i Systemstatus. Låt det befintliga schemat och miljöreglagen styra påminnelsejobbet. Vid en återgång kan de additiva kolumnerna och tabellerna finnas kvar. Bedöm registrerade förändringar och bevara historiken före en eventuell databasåterställning.
 
 ## Verifiering

@@ -75,15 +75,16 @@ def test_save_pdf_for_user_stores_optional_expiry_date(empty_db):
     assert row.expires_on == expires_on
 
 
-def test_save_png_converts_to_pdf(empty_db):
-    image = Image.new("RGB", (10, 10), (255, 0, 0))
-    png_buffer = io.BytesIO()
-    image.save(png_buffer, format="PNG")
-    png_bytes = png_buffer.getvalue()
+@pytest.mark.parametrize("image_format, suffix", [("PNG", "png"), ("JPEG", "jpg")])
+def test_supported_images_convert_to_pdf(empty_db, image_format, suffix):
+    image_buffer = io.BytesIO()
+    with Image.new("RGB", (10, 10), (255, 0, 0)) as image:
+        image.save(image_buffer, format=image_format)
+    image_bytes = image_buffer.getvalue()
     file_storage = FileStorage(
-        stream=io.BytesIO(png_bytes),
-        filename="Färdigt bevis.png",
-        content_type="image/png",
+        stream=io.BytesIO(image_bytes),
+        filename=f"Färdigt bevis.{suffix}",
+        content_type=f"image/{image_format.lower()}",
     )
 
     category = COURSE_CATEGORIES[0][0]
@@ -96,7 +97,19 @@ def test_save_png_converts_to_pdf(empty_db):
     filename, decrypted = functions.get_pdf_content(personnummer_hash, result["id"])
     assert filename == result["filename"]
     assert decrypted.startswith(b"%PDF-")
-    assert decrypted != png_bytes
+    assert decrypted != image_bytes
+
+
+def test_pdf_conversion_rejects_an_unsupported_image_decoder(empty_db):
+    image_buffer = io.BytesIO()
+    with Image.new("RGB", (10, 10)) as image:
+        image.save(image_buffer, format="GIF")
+    image_buffer.seek(0)
+    renamed_file = FileStorage(
+        stream=image_buffer, filename="exempel.png", content_type="image/png",
+    )
+    with pytest.raises(ValueError, match="Bilden kunde inte konverteras till PDF"):
+        app.pdf.save_pdf_for_user("19900101-1234", renamed_file, [COURSE_CATEGORIES[0][0]])
 
 
 def test_save_pdf_rejects_blocked_scan(monkeypatch, empty_db):
