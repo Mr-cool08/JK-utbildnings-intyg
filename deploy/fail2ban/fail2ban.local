@@ -1,8 +1,0 @@
-# Fail2ban-konfiguration för loggning
-[Definition]
-loglevel = INFO
-logtarget = STDOUT
-
-dbpurgeage = 1d
-
-# Copyright (c) Liam Suorsa and Mika Suorsa

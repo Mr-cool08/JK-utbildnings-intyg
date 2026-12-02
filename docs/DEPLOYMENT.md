@@ -32,7 +32,6 @@ Compose-fil. Se [start, uppdatering och verifiering av det interna API:t](INTERN
 - `dev_http` - valfri HTTP-proxy på separat dev-server
 - `postgres` - databasen
 - `postgres_backup` - återkommande databasbackup
-- `fail2ban` - skyddar i första hand SSH på origin-servern
 - `vscode` - valfri utvecklartjänst när `DEV_MODE=true`
 - `expiry_reminder` - schemalagt jobb för utgångspåminnelser
 
@@ -71,11 +70,7 @@ Exempel på cron den första dagen varje månad klockan 07:00:
 
 Exponera inte PostgreSQL eller appens HTTP-port direkt på värden. För databasadministration: `docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'`.
 
-## Fail2ban
-
-`fail2ban` läser värdens SSH-logg `/var/log/auth.log` och blockerar efter fem matchande fel inom tio minuter i en timme. Före start måste den lokala filen `deploy/fail2ban/ssh-access.local` skapas med administrationsadress och SSH-port. Följ [driftsättningsguiden för Fail2ban](../deploy/fail2ban/README.md) för förkontroll, säker aktivering och verifiering.
-
-Publik webbtrafik bör i stället filtreras av Cloudflare och serverns brandvägg, så att fail2ban inte behöver vara primärt webbskydd för HTTP/HTTPS.
+SSH-skydd hanteras på servernivå.
 
 ## Cloudflare Tunnel: routing och SSL sköts centralt
 
