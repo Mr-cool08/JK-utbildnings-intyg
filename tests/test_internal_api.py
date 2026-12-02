@@ -1,18 +1,21 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from io import BytesIO
-from threading import Barrier
+from threading import Barrier, Event
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import pytest
+from flask import request
 from sqlalchemy import event, select
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.pool import StaticPool
 from werkzeug.datastructures import MultiDict
 
 import app as public_app
 import functions
-from functions import internal_activation
+import internal_api
+from functions import internal_activation, pdf_storage
 from functions.emails import service as email_service
 from internal_api import create_app
 from services import pdf_scanner
@@ -324,7 +327,7 @@ def test_unavailable_database_is_retryable(api, monkeypatch):
     def missing_database():
         raise OperationalError("SELECT", {}, RuntimeError("Anslutningen bröts"))
 
-    monkeypatch.setattr("internal_api.get_engine", missing_database)
+    monkeypatch.setattr(pdf_storage, "get_engine", missing_database)
     response = _post(api.test_client())
     _assert_error(response, 503, "databas_otillganglig", retry=True)
     assert response.headers["Retry-After"] == "30"
@@ -390,6 +393,28 @@ def test_unknown_import_and_deleted_certificate(api):
     _assert_error(deleted, 404, "intyg_hittades_inte")
 
 
+def test_replays_after_account_deletion_return_not_found_without_recreating_data(api):
+    client = api.test_client()
+    import_key, correction_key = uuid4(), uuid4()
+    original = _post(client, import_key)
+    assert original.status_code == 201
+    import_id = original.get_json()["import_id"]
+    assert _correct(client, import_id, correction_key).status_code == 200
+    removed, _ = functions.admin_delete_user_account(PERSONNUMMER)
+    assert removed
+
+    current = client.get(f"{PATH}/{import_id}", headers=_headers())
+    _assert_error(current, 404, "intyg_hittades_inte")
+    _assert_error(_post(client, import_key), 404, "intyg_hittades_inte")
+    _assert_error(_correct(client, import_id, correction_key), 404, "intyg_hittades_inte")
+    _assert_error(_post(client, import_key, intyg=_pdf(CORRECTED)), 409, "ateranvand_nyckel")
+    _assert_error(
+        _correct(client, import_id, correction_key, pdf=ORIGINAL), 409, "ateranvand_nyckel"
+    )
+    assert not functions.check_pending_user(PERSONNUMMER)
+    assert functions.count_user_pdfs(_person_hash()) == 0
+
+
 def test_deleted_import_cannot_replace_a_new_pdf_with_recycled_id(api, empty_db):
     client = api.test_client()
     imported = _post(client).get_json()
@@ -424,6 +449,61 @@ def test_simultaneous_imports_with_same_key_create_one_pdf(api):
     assert sorted(response.status_code for response in responses) == [200, 201]
     assert responses[0].get_json() == responses[1].get_json()
     assert functions.count_user_pdfs(_person_hash()) == 1
+
+
+def test_staticpool_health_read_waits_until_import_commits(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
+    functions.reset_engine()
+    try:
+        functions.create_database()
+        assert isinstance(functions.get_engine().pool, StaticPool)
+        api = create_app(api_key=API_KEY)
+        writer_ready = Event()
+        release_writer = Event()
+        reader_waiting = Event()
+        shared_lock = pdf_storage._shared_sqlite_pdf_lock
+        original_result = internal_api._result
+
+        class HealthReadLock:
+            def __enter__(self):
+                if request.path == "/health":
+                    reader_waiting.set()
+                return shared_lock.__enter__()
+
+            def __exit__(self, *exc):
+                return shared_lock.__exit__(*exc)
+
+        def pause_before_commit(*args, **kwargs):
+            result = original_result(*args, **kwargs)
+            if request.method == "POST":
+                writer_ready.set()
+                assert release_writer.wait(timeout=10)
+            return result
+
+        monkeypatch.setattr(pdf_storage, "_shared_sqlite_pdf_lock", HealthReadLock())
+        monkeypatch.setattr(internal_api, "_result", pause_before_commit)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            import_future = executor.submit(lambda: _post(api.test_client()))
+            try:
+                assert writer_ready.wait(timeout=5)
+                health_future = executor.submit(lambda: api.test_client().get("/health"))
+                assert reader_waiting.wait(timeout=5)
+                assert not health_future.done()
+            finally:
+                release_writer.set()
+            imported = import_future.result(timeout=5)
+            assert health_future.result(timeout=5).status_code == 200
+
+        assert imported.status_code == 201
+        result = imported.get_json()
+        current = api.test_client().get(f"{PATH}/{result['import_id']}", headers=_headers())
+        assert current.status_code == 200
+        assert current.get_json() == result
+        assert functions.check_pending_user(PERSONNUMMER)
+        assert functions.count_user_pdfs(_person_hash()) == 1
+    finally:
+        functions.reset_engine()
 
 
 def test_simultaneous_imports_with_conflicting_identities_create_one_account(api, empty_db):

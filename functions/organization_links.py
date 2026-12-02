@@ -65,7 +65,7 @@ def register_standard_account(
     result: dict[str, Any] = {}
 
     with get_engine().begin() as conn:
-        lock_private_account_writes(conn)
+        lock_private_account_writes(conn, personnummer_hash, emails=(normalized_email,))
         existing_user_by_personnummer = conn.execute(
             select(users_table.c.id).where(users_table.c.personnummer == personnummer_hash)
         ).first()

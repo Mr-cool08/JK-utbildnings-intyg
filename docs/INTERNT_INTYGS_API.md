@@ -164,6 +164,7 @@ Vid `versionskonflikt` hämtar programmet status på nytt så att den aktuella v
 
 - Skapa ett stabilt UUIDv5 med ett fast klientnamespace och ett namn baserat på intygets ID i klientprogrammet och typen av operation. För `PUT` ingår även `forvantad_version`. Använd exempelvis de serialiserade JSON-arrayerna `[externt_id, "POST"]` och `[externt_id, "PUT", forvantad_version]` som namn.
 - Vid timeout eller tillfälligt fel skickar klienten exakt samma formulär och PDF med samma nyckel. Om servern redan sparade anropet får klienten tillbaka dess resultat, med den version anropet sparade och aktuell e-poststatus. `GET` visar senaste versionen även om ett annat anrop har uppdaterat intyget sedan dess.
+- Efter att intyget har raderats ger både `GET` och ett identiskt återförsök `404` med `intyg_hittades_inte`. Nyckeln förblir knuten till samma import, så ett återförsök återskapar inte intyget.
 - Vid `versionskonflikt` hämtar klienten aktuell version och kontrollerar ändringen innan den skickar en ny begäran med ny version och ny nyckel. Ett PDF-byte påverkar bara intyget för det konto som importen redan är kopplad till.
 
 ## Fel och felsökning
@@ -230,7 +231,7 @@ Exempel på ett `200`-svar från `GET` för ett sparat intyg där utskicket har 
 }
 ```
 
-När problemet har åtgärdats kan admin välja **Skicka skapa-konto-länk** för det väntande kontot. Åtgärden köar ett mejl till kontots sparade e-postadress och gör tidigare länk ogiltig. Den nya länken gäller i 48 timmar och kan användas en gång. [Adminpanelen](ADMIN_PANEL.md#konton)
+När problemet har åtgärdats kan admin välja **Skicka skapa-konto-länk** för det väntande kontot. Åtgärden köar ett mejl till kontots sparade e-postadress och gör tidigare länk ogiltig. Den nya länken gäller i 48 timmar från köningen och kan användas en gång. Mejlet visar när länken går ut. [Adminpanelen](ADMIN_PANEL.md#konton)
 
 ## Drift
 

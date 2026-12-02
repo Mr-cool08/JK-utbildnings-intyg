@@ -25,7 +25,6 @@ from course_categories import normalize_category_slugs
 from functions.database import (
     certificate_import_operations_table as operations,
     certificate_imports_table as imports,
-    get_engine,
     pending_users_table,
     user_pdfs_table,
     users_table,
@@ -38,10 +37,11 @@ from functions.pdf_storage import (
     DuplicatePdfFilenameError,
     PdfBlob,
     lock_pdf_writes,
+    pdf_read_connection,
     pdf_write_transaction,
     store_new_pdf_blobs,
 )
-from functions.private_account_lock import lock_private_account_writes
+from functions.private_account_lock import lock_import_operation, lock_private_account_writes
 from services.pdf_scanner import PdfScannerUnavailable
 
 
@@ -190,7 +190,9 @@ def _replay(conn: Connection, key: str, fingerprint: str) -> dict | None:
             "Nyckeln har redan använts för ett annat anrop.",
             field="Idempotency-Key",
         )
-    return _result(conn, _get_import(conn, prior.import_id), prior.version)
+    row = _get_import(conn, prior.import_id)
+    _get_pdf_owner(conn, row)
+    return _result(conn, row, prior.version)
 
 
 def _record_operation(
@@ -254,17 +256,18 @@ def _import_certificate():
         raise _invalid_field("giltigt_till", "Ange datum som ÅÅÅÅ-MM-DD.") from exc
 
     fingerprint = _fingerprint(file, "import", identity, email, name, categories[0], note, expiry)
-    with get_engine().connect() as conn:
+    with pdf_read_connection() as conn:
         prior = _replay(conn, key, fingerprint)
     if prior is not None:
         return jsonify(prior), 200
     content = _scan(file)
 
     with pdf_write_transaction() as conn:
-        lock_private_account_writes(conn)
+        lock_import_operation(conn, key)
         prior = _replay(conn, key, fingerprint)
         if prior is not None:
             return jsonify(prior), 200
+        lock_private_account_writes(conn, identity, emails=(email,))
         import_id = str(uuid4())
         activation_id = _ensure_account(conn, identity, email, name)
         pdf_id = store_new_pdf_blobs(
@@ -291,20 +294,21 @@ def _replace_certificate(import_id: UUID):
     expected_version = int(raw_version)
     fingerprint = _fingerprint(file, "rattelse", import_id_str, raw_version)
 
-    with get_engine().connect() as conn:
+    with pdf_read_connection() as conn:
         prior = _replay(conn, key, fingerprint)
         if prior is not None:
             return jsonify(prior), 200
-        _get_pdf_owner(conn, _get_import(conn, import_id_str))
+        owner = _get_pdf_owner(conn, _get_import(conn, import_id_str))
     content = _scan(file)
 
     with pdf_write_transaction() as conn:
-        lock_private_account_writes(conn)
+        lock_import_operation(conn, key)
         prior = _replay(conn, key, fingerprint)
         if prior is not None:
             return jsonify(prior), 200
+        lock_private_account_writes(conn, owner)
         row = _get_import(conn, import_id_str)
-        owner = _get_pdf_owner(conn, row)
+        _get_pdf_owner(conn, row)
         if row.version != expected_version:
             raise APIError(
                 409,
@@ -317,6 +321,7 @@ def _replace_certificate(import_id: UUID):
             update(user_pdfs_table).where(
                 user_pdfs_table.c.id == row.pdf_id,
                 user_pdfs_table.c.internal_import_id == import_id_str,
+                user_pdfs_table.c.personnummer == owner,
             ).values(content=content)
         )
         if replaced.rowcount != 1:
@@ -438,13 +443,13 @@ def create_app(*, api_key: str | None = None) -> Flask:
     def health():
         if not configured_key:
             return jsonify(status="ej_redo"), 503
-        with get_engine().connect() as conn:
+        with pdf_read_connection() as conn:
             conn.execute(select(imports.c.id).limit(0))
         return jsonify(status="ok")
 
     @api.get(f"{API_PATH}/intyg/<uuid:import_id>")
     def get_certificate(import_id: UUID):
-        with get_engine().connect() as conn:
+        with pdf_read_connection() as conn:
             row = _get_import(conn, str(import_id))
             _get_pdf_owner(conn, row)
             return jsonify(_result(conn, row))

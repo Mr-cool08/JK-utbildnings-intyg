@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from secrets import token_hex, token_urlsafe
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from sqlalchemy import select, update
@@ -35,8 +35,8 @@ def queued_account(empty_db, monkeypatch, tmp_path):
 def _record_mail(monkeypatch):
     messages = []
 
-    def fake_send(recipient, link, *, valid_hours):
-        assert valid_hours == 48
+    def fake_send(recipient, link, *, expires_at):
+        assert expires_at.tzinfo is not None
         messages.append((recipient, link))
 
     monkeypatch.setattr(email_service, "send_creation_email", fake_send)
@@ -165,6 +165,47 @@ def test_expired_invitation_cannot_activate_new_account(queued_account, monkeypa
         response = client.get(_activation_path(messages[0][1]))
         assert response.status_code == 404
         assert "gått ut" in response.get_data(as_text=True)
+
+
+def test_delayed_activation_email_shows_stored_deadline(queued_account, monkeypatch):
+    engine, job_id = queued_account
+    storage = internal_activation.internal_activations_table
+    expires_at = (datetime.now(timezone.utc) + timedelta(minutes=15)).replace(
+        second=0, microsecond=0
+    )
+    with engine.begin() as conn:
+        conn.execute(update(storage).where(storage.c.id == job_id).values(expires_at=expires_at))
+    messages = []
+    monkeypatch.setattr(email_service, "send_email", lambda *args: messages.append(args))
+
+    assert internal_activation.dispatch_next_activation(KEY)
+
+    assert len(messages) == 1
+    recipient, _subject, body = messages[0]
+    assert recipient == EMAIL
+    assert f"Länken gäller till {expires_at:%Y-%m-%d kl. %H.%M} UTC." in body
+    assert "48 timmar" not in body
+
+
+def test_activation_revalidates_invitation_after_locking_account(queued_account, monkeypatch):
+    engine, job_id = queued_account
+    messages = _record_mail(monkeypatch)
+    assert internal_activation.dispatch_next_activation(KEY)
+    token = parse_qs(urlsplit(messages[0][1]).query)["token"][0]
+    with engine.connect() as conn:
+        storage = internal_activation.internal_activations_table
+        pending_id = conn.scalar(select(storage.c.pending_user_id).where(storage.c.id == job_id))
+
+    def rotate_invitation_before_lock(conn, *personnummer_hashes, emails=()):
+        assert personnummer_hashes == (functions.hash_value(PERSONNUMMER),)
+        assert not emails
+        internal_activation.queue_activation(conn, pending_id)
+
+    monkeypatch.setattr(
+        internal_activation, "lock_private_account_writes", rotate_invitation_before_lock
+    )
+    assert not internal_activation.activate_with_token(token, PASSWORD)
+    assert functions.check_pending_user(PERSONNUMMER)
 
 
 def test_changed_email_invalidates_invitation(queued_account, monkeypatch):

@@ -406,13 +406,14 @@ def _build_app_url(path: str) -> str:
     return urljoin(normalized_base_url, path.lstrip("/"))
 
 
-def send_creation_email(to_email: str, link: str, *, valid_hours: int | None = None) -> None:
+def send_creation_email(to_email: str, link: str, *, expires_at: datetime | None = None) -> None:
     """Send an account creation email containing ``link``."""
 
     safe_link = escape(link, quote=True)
-    validity = (
-        f"<p>Länken är giltig i {valid_hours} timmar.</p>" if valid_hours is not None else ""
-    )
+    validity = ""
+    if expires_at is not None:
+        deadline = expires_at.astimezone(timezone.utc)
+        validity = f"<p>Länken gäller till {deadline:%Y-%m-%d kl. %H.%M} UTC.</p>"
     content = (
         "<p>Hej,</p>"
         "<p>Vi har tagit emot en begäran om att skapa ett konto. "

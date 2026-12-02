@@ -143,6 +143,7 @@ def _retire_pending_activation(
     criteria = activation.pending_user_id == pending_user_id
     if invitation_id is not None:
         criteria &= activation.invitation_id == invitation_id
+        criteria &= activation.expires_at > datetime.now(timezone.utc)
     result = conn.execute(
         update(internal_activations_table)
         .where(criteria)
@@ -166,7 +167,7 @@ def discard_internal_activation(conn: Connection, personnummer_hash: str) -> Non
 
 def requeue_internal_activation(personnummer_hash: str, admin_name: str) -> bool:
     with get_engine().begin() as conn:
-        lock_private_account_writes(conn)
+        lock_private_account_writes(conn, personnummer_hash)
         pending_user_id = _pending_activation_id(conn, personnummer_hash)
         if pending_user_id is None:
             return False
@@ -213,10 +214,14 @@ def activate_with_token(token: str, password: str) -> bool:
     password_hash = hash_password(password)
     try:
         with get_engine().begin() as conn:
-            lock_private_account_writes(conn)
+            candidate = _active_invitation(conn, token)
+            if candidate is None:
+                return False
+            lock_private_account_writes(conn, candidate.personnummer)
             row = _active_invitation(conn, token)
             if row is None:
                 return False
+            lock_private_account_writes(conn, emails=(row.email,))
             state = "accepterat_av_smtp" if row.state == "accepterat_av_smtp" else "ej_aktuellt"
             if not _retire_pending_activation(
                 conn, row.id, state, invitation_id=row.invitation_id
@@ -289,7 +294,7 @@ def _deliver_activation(row: Row, key: bytes) -> None:
         destination.scheme != "https" or not destination.hostname or destination.username is not None
     ):
         raise ActivationConfigurationError("Webbplatsens publika adress måste använda HTTPS.")
-    email_service.send_creation_email(row.email, link, valid_hours=VALID_HOURS)
+    email_service.send_creation_email(row.email, link, expires_at=expires_at)
 
 
 def dispatch_next_activation(key: bytes) -> bool:

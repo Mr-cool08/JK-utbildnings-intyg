@@ -37,6 +37,15 @@ class PdfBlob:
 
 
 @contextmanager
+def pdf_read_connection() -> Iterator[Connection]:
+    engine = get_engine()
+    lock = _shared_sqlite_pdf_lock if isinstance(engine.pool, StaticPool) else nullcontext()
+    # En SQLite-minnesdatabas delar anslutning med skrivtransaktionerna.
+    with lock, engine.connect() as conn:
+        yield conn
+
+
+@contextmanager
 def pdf_write_transaction(personnummer_hash: str | None = None) -> Iterator[Connection]:
     engine = get_engine()
     lock = _shared_sqlite_pdf_lock if isinstance(engine.pool, StaticPool) else nullcontext()
@@ -81,9 +90,7 @@ def _check_filenames_available(
 def check_pdf_filenames_available(
     personnummer_hash: str, filenames: Sequence[str]
 ) -> None:
-    engine = get_engine()
-    lock = _shared_sqlite_pdf_lock if isinstance(engine.pool, StaticPool) else nullcontext()
-    with lock, engine.connect() as conn:
+    with pdf_read_connection() as conn:
         _check_filenames_available(conn, personnummer_hash, filenames)
 
 

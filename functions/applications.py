@@ -351,7 +351,9 @@ def approve_application_request(application_id: int, reviewer: str) -> Dict[str,
         if application.status != "pending":
             raise ValueError("Ansökan är redan hanterad.")
         if application.account_type == "standard":
-            lock_private_account_writes(conn)
+            lock_private_account_writes(
+                conn, (application.personnummer_hash or "").strip(), emails=(application.email,)
+            )
 
         stored_orgnr = (application.orgnr_normalized or "").strip()
         company_id: Optional[int]
