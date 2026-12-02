@@ -34,6 +34,7 @@ from functions.hashing import (
 )
 from functions.logging import configure_module_logger, mask_hash
 from functions.organization_links import update_organization_request_contact_details
+from functions.private_account_lock import lock_private_account_writes
 from functions.requests import as_bool
 
 
@@ -129,6 +130,7 @@ def admin_create_user(email: str, username: str, personnummer: str) -> bool:
     email_values = email_lookup_values(normalized_email)
     try:
         with get_engine().begin() as conn:
+            lock_private_account_writes(conn)
             existing_user = conn.execute(
                 select(users_table.c.id).where(users_table.c.email.in_(email_values))
             ).first()
@@ -177,8 +179,13 @@ def admin_create_user(email: str, username: str, personnummer: str) -> bool:
 
 def user_create_user(password: str, personnummer_hash: str) -> bool:
     # Move a pending user identified by ``personnummer_hash`` into users.
+    from functions.internal_activation import has_internal_activation
+
     try:
         with get_engine().begin() as conn:
+            lock_private_account_writes(conn)
+            if has_internal_activation(conn, personnummer_hash):
+                return False
             existing = conn.execute(
                 select(users_table.c.id).where(users_table.c.personnummer == personnummer_hash)
             ).first()
@@ -268,8 +275,11 @@ def admin_delete_user_account_by_hash(
 def _admin_delete_user_account_by_hash(
     personnummer_hash: str,
 ) -> tuple[bool, dict[str, int], Optional[str]]:
+    from functions.internal_activation import discard_internal_activation
+
     username = None
     with get_engine().begin() as conn:
+        lock_private_account_writes(conn)
         user_row = conn.execute(
             select(users_table.c.id, users_table.c.username).where(
                 users_table.c.personnummer == personnummer_hash
@@ -353,6 +363,7 @@ def _admin_delete_user_account_by_hash(
             ).rowcount
             or 0
         )
+        discard_internal_activation(conn, personnummer_hash)
         summary["pending_users"] = (
             conn.execute(
                 delete(pending_users_table).where(
@@ -610,6 +621,7 @@ def _complete_standard_legacy_email(
         return False, None, "invalid_personnummer"
     email_values = email_lookup_values(normalized_email)
     with get_engine().begin() as conn:
+        lock_private_account_writes(conn)
         user_conditions = [users_table.c.email == email_hash]
         pending_conditions = [pending_users_table.c.email == email_hash]
         if personnummer_hash:
@@ -892,6 +904,7 @@ def admin_update_user_account(
     normalized_email = normalize_email(email)
     email_values = email_lookup_values(normalized_email)
     with get_engine().begin() as conn:
+        lock_private_account_writes(conn)
         user_row = conn.execute(
             select(users_table.c.id).where(users_table.c.personnummer == pnr_hash)
         ).first()

@@ -193,6 +193,42 @@ def test_compose_has_expiry_reminder_service_that_only_runs_script():
     assert "      - dev_net" not in expiry_service
 
 
+def test_internal_api_compose_is_an_opt_in_with_isolated_networks():
+    base = _read(ROOT / "docker-compose.yml")
+    integration = _read(ROOT / "docker-compose.integration.yml")
+    api = _extract_service_block(integration, "intyg-api")
+    email_worker = _extract_service_block(integration, "intyg-aktiveringsmejl")
+    public_app = _extract_service_block(integration, "app")
+
+    assert "intyg-api:" not in base
+    assert "jk_intyg_integration_net" not in base
+    assert "intyg_activation_key" not in base
+    assert "name: jk_intyg_integration_net" in integration
+    assert "integration_net:\n    external: true" in integration
+    assert "    networks:\n      - integration_net\n      - db_net\n" in api
+    assert "    networks:\n      - db_net\n      - worker_net\n" in email_worker
+    assert "    networks:" not in public_app
+    for service in (api, email_worker):
+        assert "    ports:" not in service
+        assert "condition: service_healthy" in service
+
+
+def test_internal_api_compose_limits_secret_access_to_required_services():
+    integration = _read(ROOT / "docker-compose.integration.yml")
+    api = _extract_service_block(integration, "intyg-api")
+    email_worker = _extract_service_block(integration, "intyg-aktiveringsmejl")
+    public_app = _extract_service_block(integration, "app")
+
+    assert "INTERNAL_API_KEY_FILE: /run/secrets/intyg_api_key" in api
+    assert "      - intyg_api_key" in api
+    assert "intyg_activation_key" not in api
+    for service in (public_app, email_worker):
+        assert "      - intyg_activation_key" in service
+        assert "intyg_api_key" not in service
+    assert "file: /etc/utbildningsintyg/intyg_api_key" in integration
+    assert "file: /etc/utbildningsintyg/intyg_activation_key" in integration
+
+
 def test_compose_services_have_no_docker_resource_limits():
     compose = _read(ROOT / "docker-compose.yml")
     services = [
@@ -298,6 +334,17 @@ def test_entrypoint_runs_gunicorn_only():
         """
     )
     assert nginx_start_pattern.search(entrypoint) is None
+
+
+def test_entrypoint_access_log_excludes_activation_token_from_requests():
+    entrypoint = _read(ROOT / "entrypoint.sh")
+    format_match = re.search(r"--access-logformat '([^']+)'", entrypoint)
+
+    assert format_match is not None
+    access_format = format_match[1]
+    assert "%(U)s" in access_format
+    for atom in ("%(r)s", "%(q)s", "%(f)s", "%({referer}i)s"):
+        assert atom not in access_format
 
 
 def test_entrypoint_requires_explicit_true_for_dev_mode():

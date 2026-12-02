@@ -183,13 +183,13 @@ def mask_sql_parameters(parameters: Any) -> Any:
         return {key: MASK_PLACEHOLDER for key in parameters}
     if isinstance(parameters, Sequence) and not isinstance(
         parameters,
-        (str, bytes, bytearray),
+        (str, bytes, bytearray, memoryview),
     ):
         masked_items: list[Any] = []
         for item in parameters:
             if isinstance(item, Mapping) or (
                 isinstance(item, Sequence)
-                and not isinstance(item, (str, bytes, bytearray))
+                and not isinstance(item, (str, bytes, bytearray, memoryview))
             ):
                 masked_items.append(mask_sql_parameters(item))
             else:

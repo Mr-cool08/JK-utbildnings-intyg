@@ -27,6 +27,7 @@ from functions.hashing import (
     validate_orgnr,
 )
 from functions.logging import configure_module_logger, mask_hash
+from functions.private_account_lock import lock_private_account_writes
 from functions.requests import as_bool
 
 
@@ -349,6 +350,8 @@ def approve_application_request(application_id: int, reviewer: str) -> Dict[str,
             raise ValueError("Ansökan hittades inte.")
         if application.status != "pending":
             raise ValueError("Ansökan är redan hanterad.")
+        if application.account_type == "standard":
+            lock_private_account_writes(conn)
 
         stored_orgnr = (application.orgnr_normalized or "").strip()
         company_id: Optional[int]

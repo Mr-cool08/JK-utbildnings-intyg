@@ -37,18 +37,23 @@ class PdfBlob:
 
 
 @contextmanager
-def _pdf_write_transaction(personnummer_hash: str) -> Iterator[Connection]:
+def pdf_write_transaction(personnummer_hash: str | None = None) -> Iterator[Connection]:
     engine = get_engine()
     lock = _shared_sqlite_pdf_lock if isinstance(engine.pool, StaticPool) else nullcontext()
     with lock, engine.begin() as conn:
         # Lås namnkontrollen och skrivningen så att samtidiga uppladdningar serialiseras.
         if conn.dialect.name == "sqlite":
             conn.exec_driver_sql("BEGIN IMMEDIATE")
-        elif conn.dialect.name == "postgresql":
-            conn.execute(
-                select(func.pg_advisory_xact_lock(func.hashtext(f"user_pdfs:{personnummer_hash}")))
-            )
+        if personnummer_hash is not None:
+            lock_pdf_writes(conn, personnummer_hash)
         yield conn
+
+
+def lock_pdf_writes(conn: Connection, personnummer_hash: str) -> None:
+    if conn.dialect.name == "postgresql":
+        conn.execute(
+            select(func.pg_advisory_xact_lock(func.hashtext(f"user_pdfs:{personnummer_hash}")))
+        )
 
 
 def _check_filenames_available(
@@ -158,7 +163,7 @@ def update_user_pdf_metadata(
 ) -> bool:
     # Uppdatera redigerbar metadata för en PDF utan att röra innehållet.
     personnummer_hash = _hash_personnummer(personnummer)
-    with _pdf_write_transaction(personnummer_hash) as conn:
+    with pdf_write_transaction(personnummer_hash) as conn:
         criteria = (
             user_pdfs_table.c.personnummer == personnummer_hash,
             user_pdfs_table.c.id == pdf_id,
@@ -200,6 +205,7 @@ def _insert_pdf_blob(
     blob: PdfBlob,
     *,
     original_filename: bool,
+    internal_import_id: str | None = None,
 ) -> int:
     result = conn.execute(
         insert(user_pdfs_table).values(
@@ -211,17 +217,31 @@ def _insert_pdf_blob(
             uploaded_at=func.now(),
             note=blob.note,
             expires_on=blob.expires_on,
+            internal_import_id=internal_import_id,
         )
     )
     return int(result.inserted_primary_key[0])
 
 
-def store_new_pdf_blobs(personnummer_hash: str, blobs: Sequence[PdfBlob]) -> list[int]:
+def store_new_pdf_blobs(
+    personnummer_hash: str,
+    blobs: Sequence[PdfBlob],
+    *,
+    conn: Connection | None = None,
+    internal_import_id: str | None = None,
+) -> list[int]:
     # Spara hela uppladdningen tillsammans efter en ny namnkontroll under låset.
-    with _pdf_write_transaction(personnummer_hash) as conn:
-        _check_filenames_available(conn, personnummer_hash, [blob.filename for blob in blobs])
+    with (pdf_write_transaction() if conn is None else nullcontext(conn)) as transaction:
+        lock_pdf_writes(transaction, personnummer_hash)
+        _check_filenames_available(transaction, personnummer_hash, [blob.filename for blob in blobs])
         return [
-            _insert_pdf_blob(conn, personnummer_hash, blob, original_filename=True)
+            _insert_pdf_blob(
+                transaction,
+                personnummer_hash,
+                blob,
+                original_filename=True,
+                internal_import_id=internal_import_id,
+            )
             for blob in blobs
         ]
 

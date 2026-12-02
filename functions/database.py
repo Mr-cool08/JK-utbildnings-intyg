@@ -97,12 +97,32 @@ user_pdfs_table = Table(
     Column("expires_on", Date, nullable=True),
     Column("last_expiry_reminder_month", String, nullable=True),
     Column("last_expiry_reminder_sent_at", DateTime(timezone=True), nullable=True),
+    Column("internal_import_id", String(36), nullable=True),
     Column(
         "uploaded_at",
         DateTime(timezone=True),
         server_default=func.now(),
         nullable=False,
     ),
+)
+
+certificate_imports_table = Table(
+    "internal_certificate_imports",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("pdf_id", Integer, nullable=False),
+    Column("activation_id", String(36), nullable=True),
+    Column("version", Integer, nullable=False),
+)
+
+certificate_import_operations_table = Table(
+    "internal_certificate_import_operations",
+    metadata,
+    Column("idempotency_key", String(36), primary_key=True),
+    Column("fingerprint", String(64), nullable=False),
+    Column("import_id", String(36), nullable=False),
+    Column("version", Integer, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
 )
 
 pending_supervisors_table = Table(
@@ -1528,6 +1548,15 @@ def _migration_0024_mark_original_pdf_filenames(conn: Connection) -> None:
         )
 
 
+def _migration_0025_internal_certificate_imports(conn: Connection) -> None:
+    from functions.internal_activation import internal_activations_table
+
+    _add_column_if_missing(conn, user_pdfs_table.name, "internal_import_id", "VARCHAR(36)")
+    certificate_imports_table.create(bind=conn, checkfirst=True)
+    certificate_import_operations_table.create(bind=conn, checkfirst=True)
+    internal_activations_table.create(bind=conn, checkfirst=True)
+
+
 MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0001_companies", _migration_0001_companies),
     ("0002_remove_phone_columns", _migration_0002_remove_phone_columns),
@@ -1589,6 +1618,7 @@ MIGRATIONS: List[Tuple[str, MigrationFn]] = [
         _migration_0023_migrate_legacy_course_categories,
     ),
     ("0024_mark_original_pdf_filenames", _migration_0024_mark_original_pdf_filenames),
+    ("0025_internal_certificate_imports", _migration_0025_internal_certificate_imports),
 ]
 
 

@@ -26,6 +26,7 @@ from functions.hashing import (
     validate_orgnr,
 )
 from functions.logging import configure_module_logger, mask_hash
+from functions.private_account_lock import lock_private_account_writes
 from functions.requests import as_bool
 
 
@@ -64,6 +65,7 @@ def register_standard_account(
     result: dict[str, Any] = {}
 
     with get_engine().begin() as conn:
+        lock_private_account_writes(conn)
         existing_user_by_personnummer = conn.execute(
             select(users_table.c.id).where(users_table.c.personnummer == personnummer_hash)
         ).first()
