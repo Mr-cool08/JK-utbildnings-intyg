@@ -34,6 +34,10 @@ LEGACY_PDF_FILENAME_PATTERN = re.compile(r"^(?P<timestamp>\d{10})_(?P<name>.+)$"
 LEGACY_PDF_TIMESTAMP_MIN = 946684800
 
 
+class PdfRejected(ValueError):
+    pass
+
+
 def _convert_image_to_pdf(file_storage: FileStorage) -> bytes:
     file_storage.stream.seek(0)
     raw_bytes = file_storage.stream.read()
@@ -211,5 +215,5 @@ def _read_upload_pdf(
         ", ".join(verdict.findings) if verdict.findings else "inga",
     )
     if verdict.decision != "ALLOW":
-        raise ValueError("PDF:en blockerades av säkerhetsskannern.")
+        raise PdfRejected("PDF:en blockerades av säkerhetsskannern.")
     return content

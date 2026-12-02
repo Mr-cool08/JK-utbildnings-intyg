@@ -508,6 +508,31 @@ def test_update_organization_request_contact_details_only_updates_pending(empty_
     assert rows[1].user_email == "hanterat@example.com"
 
 
+@pytest.mark.parametrize("other_is_pending", [True, False])
+def test_admin_update_user_account_rejects_email_used_by_another_account(
+    empty_db, other_is_pending,
+):
+    personnummer = "19900606-6789"
+    other_personnummer = "19900607-6789"
+    old_email = "gammal@example.test"
+    occupied_email = "upptagen@example.test"
+    assert functions.admin_create_user(old_email, "Testperson", personnummer)
+    assert functions.admin_create_user(occupied_email, "Annan testperson", other_personnummer)
+    if not other_is_pending:
+        other_hash = functions.hash_value(functions.normalize_personnummer(other_personnummer))
+        assert functions.user_create_user("TillfalligtTestlosenord", other_hash)
+
+    assert users_module.admin_update_user_account(personnummer, occupied_email, "Testperson") == (
+        False, None, "email_in_use",
+    )
+    with empty_db.connect() as conn:
+        personnummer_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
+        row = conn.execute(functions.pending_users_table.select().where(
+            functions.pending_users_table.c.personnummer == personnummer_hash,
+        )).one()
+    assert row.email == old_email
+
+
 def test_admin_update_user_account_rolls_back_when_org_request_update_fails(
     empty_db,
     monkeypatch,

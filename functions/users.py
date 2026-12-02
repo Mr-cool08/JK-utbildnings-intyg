@@ -34,6 +34,7 @@ from functions.hashing import (
 )
 from functions.logging import configure_module_logger, mask_hash
 from functions.organization_links import update_organization_request_contact_details
+from functions.private_account_lock import lock_private_account_writes
 from functions.requests import as_bool
 
 
@@ -129,6 +130,7 @@ def admin_create_user(email: str, username: str, personnummer: str) -> bool:
     email_values = email_lookup_values(normalized_email)
     try:
         with get_engine().begin() as conn:
+            lock_private_account_writes(conn, pnr_hash, emails=(normalized_email,))
             existing_user = conn.execute(
                 select(users_table.c.id).where(users_table.c.email.in_(email_values))
             ).first()
@@ -177,8 +179,13 @@ def admin_create_user(email: str, username: str, personnummer: str) -> bool:
 
 def user_create_user(password: str, personnummer_hash: str) -> bool:
     # Move a pending user identified by ``personnummer_hash`` into users.
+    from functions.internal_activation import has_internal_activation
+
     try:
         with get_engine().begin() as conn:
+            lock_private_account_writes(conn, personnummer_hash)
+            if has_internal_activation(conn, personnummer_hash):
+                return False
             existing = conn.execute(
                 select(users_table.c.id).where(users_table.c.personnummer == personnummer_hash)
             ).first()
@@ -196,6 +203,7 @@ def user_create_user(password: str, personnummer_hash: str) -> bool:
             if not row:
                 logger.warning("Pending user %s not found", mask_hash(personnummer_hash))
                 return False
+            lock_private_account_writes(conn, emails=(row.email,))
             conn.execute(
                 delete(pending_users_table).where(
                     pending_users_table.c.personnummer == personnummer_hash
@@ -268,8 +276,11 @@ def admin_delete_user_account_by_hash(
 def _admin_delete_user_account_by_hash(
     personnummer_hash: str,
 ) -> tuple[bool, dict[str, int], Optional[str]]:
+    from functions.internal_activation import discard_internal_activation
+
     username = None
     with get_engine().begin() as conn:
+        lock_private_account_writes(conn, personnummer_hash)
         user_row = conn.execute(
             select(users_table.c.id, users_table.c.username).where(
                 users_table.c.personnummer == personnummer_hash
@@ -353,6 +364,7 @@ def _admin_delete_user_account_by_hash(
             ).rowcount
             or 0
         )
+        discard_internal_activation(conn, personnummer_hash)
         summary["pending_users"] = (
             conn.execute(
                 delete(pending_users_table).where(
@@ -616,17 +628,22 @@ def _complete_standard_legacy_email(
             user_conditions.append(users_table.c.personnummer == personnummer_hash)
             pending_conditions.append(pending_users_table.c.personnummer == personnummer_hash)
 
-        user_targets = conn.execute(
-            select(users_table.c.personnummer).where(*user_conditions)
-        ).fetchall()
-        pending_targets = conn.execute(
+        targets = select(users_table.c.personnummer).where(*user_conditions).union(
             select(pending_users_table.c.personnummer).where(*pending_conditions)
-        ).fetchall()
-        target_personnummer = {
-            row.personnummer for row in [*user_targets, *pending_targets]
-        }
+        )
+        target_personnummer = set(conn.scalars(targets))
         if not target_personnummer:
             return False, None, "missing"
+
+        lock_private_account_writes(
+            conn, *target_personnummer, emails=(email_hash, normalized_email)
+        )
+        # Konton kan ha hunnit ändras medan vi väntade på låsen.
+        target_personnummer.intersection_update(conn.scalars(targets))
+        if not target_personnummer:
+            return False, None, "missing"
+        user_conditions.append(users_table.c.personnummer.in_(target_personnummer))
+        pending_conditions.append(pending_users_table.c.personnummer.in_(target_personnummer))
 
         active_conflict = conn.execute(
             select(users_table.c.id).where(
@@ -888,35 +905,36 @@ def admin_update_user_account(
     personnummer: str, email: str, username: str
 ) -> tuple[bool, dict[str, int] | None, str | None]:
     # Update user or pending user record by personnummer.
+    from functions.internal_activation import has_internal_activation, queue_activation
+
     pnr_hash = _hash_personnummer(personnummer)
     normalized_email = normalize_email(email)
     email_values = email_lookup_values(normalized_email)
     with get_engine().begin() as conn:
+        lock_private_account_writes(conn, pnr_hash)
         user_row = conn.execute(
-            select(users_table.c.id).where(users_table.c.personnummer == pnr_hash)
+            select(users_table.c.email).where(users_table.c.personnummer == pnr_hash)
         ).first()
         pending_row = conn.execute(
-            select(pending_users_table.c.id).where(pending_users_table.c.personnummer == pnr_hash)
+            select(pending_users_table.c.id, pending_users_table.c.email).where(
+                pending_users_table.c.personnummer == pnr_hash
+            )
         ).first()
         if not user_row and not pending_row:
             return False, None, "missing_account"
 
-        email_conflict = conn.execute(
-            select(users_table.c.id).where(
-                users_table.c.email.in_(email_values),
-                users_table.c.personnummer != pnr_hash,
-            )
-        ).first()
-        if email_conflict:
-            return False, None, "email_in_use"
-
-        pending_conflict = conn.execute(
+        previous_emails = tuple(row.email for row in (user_row, pending_row) if row is not None)
+        lock_private_account_writes(conn, emails=(normalized_email, *previous_emails))
+        email_conflicts = select(users_table.c.id).where(
+            users_table.c.email.in_(email_values),
+            users_table.c.personnummer != pnr_hash,
+        ).union_all(
             select(pending_users_table.c.id).where(
                 pending_users_table.c.email.in_(email_values),
                 pending_users_table.c.personnummer != pnr_hash,
             )
-        ).first()
-        if pending_conflict:
+        )
+        if conn.scalar(select(email_conflicts.exists())):
             return False, None, "email_in_use"
 
         summary: dict[str, int] = {}
@@ -936,6 +954,12 @@ def admin_update_user_account(
             ).rowcount
             or 0
         )
+        if (
+            pending_row is not None
+            and pending_row.email != normalized_email
+            and has_internal_activation(conn, pnr_hash)
+        ):
+            queue_activation(conn, pending_row.id)
         summary["organization_link_requests"] = update_organization_request_contact_details(
             pnr_hash,
             username,
