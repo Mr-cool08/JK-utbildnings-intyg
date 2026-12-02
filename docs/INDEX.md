@@ -18,6 +18,7 @@ Här hittar du rätt dokument utifrån vad du arbetar med.
 
 - [Deployment](DEPLOYMENT.md)
 - [Publik drift med Cloudflare](PUBLIC_DEPLOYMENT_CLOUDFLARE.md)
+- [Internt API för intyg](INTERNT_INTYGS_API.md)
 - [Kritiska händelser och aviseringar](CRITICAL_EVENTS_NOTIFICATIONS.md)
 
 ## Säkerhet och kvalitet

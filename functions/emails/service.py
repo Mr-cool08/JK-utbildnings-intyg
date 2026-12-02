@@ -5,6 +5,7 @@ import logging
 import os
 import ssl
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email import policy
@@ -15,10 +16,13 @@ from smtplib import (
     SMTP,
     SMTPAuthenticationError,
     SMTPException,
+    SMTPNotSupportedError,
+    SMTPRecipientsRefused,
+    SMTPResponseException,
     SMTPServerDisconnected,
     SMTP_SSL,
 )
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 from urllib.parse import urljoin
 
 from config_loader import load_environment
@@ -46,23 +50,42 @@ class SMTPSettings:
     from_address: str
 
 
+class EmailDeliveryError(RuntimeError):
+    def __init__(self, code: str, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+
+
 def load_smtp_settings() -> SMTPSettings:
     """Read SMTP configuration from environment variables."""
 
     smtp_server = os.getenv("smtp_server")
-    smtp_port = int(os.getenv("smtp_port", "587"))
     smtp_user = os.getenv("smtp_user")
     smtp_password = os.getenv("smtp_password")
-    smtp_timeout = int(os.getenv("smtp_timeout", "10"))
     smtp_from = os.getenv("smtp_from") or smtp_user
 
+    try:
+        smtp_port = int(os.getenv("smtp_port", "587"))
+        smtp_timeout = int(os.getenv("smtp_timeout", "10"))
+    except ValueError:
+        raise EmailDeliveryError(
+            "smtp_konfigurationsfel", "SMTP-porten och tidsgränsen måste vara heltal."
+        ) from None
+    if not 0 < smtp_port <= 65535 or smtp_timeout <= 0:
+        raise EmailDeliveryError("smtp_konfigurationsfel", "Ogiltig SMTP-port eller tidsgräns.")
+
     if not (smtp_server and smtp_user and smtp_password):
-        raise RuntimeError("Saknar env: smtp_server, smtp_user eller smtp_password")
+        raise EmailDeliveryError(
+            "smtp_konfigurationsfel", "Saknar env: smtp_server, smtp_user eller smtp_password"
+        )
 
     try:
         normalized_from = normalize_valid_email(smtp_from)
     except ValueError as exc:
-        raise RuntimeError("Ogiltig avsändaradress. Ange en giltig smtp_from.") from exc
+        raise EmailDeliveryError(
+            "smtp_konfigurationsfel", "Ogiltig avsändaradress. Ange en giltig smtp_from."
+        ) from exc
 
     return SMTPSettings(
         server=smtp_server,
@@ -88,10 +111,15 @@ def normalize_valid_email(address: str) -> str:
     if domain.startswith("-") or domain.endswith("-") or ".." in domain:
         raise ValueError("Ogiltig e-postadress.")
 
-    if normalized != address:
-        logger.debug("Normalized recipient email from %r to %s", address, normalized)
-
     return normalized
+
+
+def _recipient_delivery_error(refused: Mapping[str, tuple[int, bytes]]) -> EmailDeliveryError:
+    return EmailDeliveryError(
+        "smtp_mottagare_avvisad",
+        "E-postservern accepterade inte mottagaren.",
+        retryable=any(400 <= status < 500 for status, _ in refused.values()),
+    )
 
 
 def send_email_message(
@@ -104,44 +132,23 @@ def send_email_message(
     masked_user = mask_hash(functions.hash_value(settings.user))
 
     def _send_using_connection(smtp: SMTP, use_ssl: bool) -> None:
-        if hasattr(smtp, "ehlo"):
-            smtp.ehlo()
-
+        smtp.ehlo()
         if not use_ssl:
-            try:
-                from inspect import signature
-
-                if "context" in signature(smtp.starttls).parameters:
-                    smtp.starttls(context=context)
-                    logger.debug("SMTP STARTTLS initierad med kontext")
-                else:
-                    smtp.starttls()
-                    logger.debug("SMTP STARTTLS initierad utan kontext")
-            except (TypeError, ValueError):
-                smtp.starttls()
-                logger.debug("SMTP STARTTLS initierad (fallback)")
-
-            if hasattr(smtp, "ehlo"):
-                smtp.ehlo()
+            smtp.starttls(context=context)
+            logger.debug("SMTP STARTTLS initierad med kontext")
+            smtp.ehlo()
 
         smtp.login(settings.user, settings.password)
         logger.debug("SMTP inloggning lyckades för %s", masked_user)
 
-        if hasattr(smtp, "send_message"):
-            refused = smtp.send_message(
-                msg,
-                from_addr=settings.from_address,
-                to_addrs=[normalized_recipient],
-            )
-        else:
-            refused = smtp.sendmail(
-                settings.from_address, [normalized_recipient], msg.as_string()
-            )
-
-        logger.debug("SMTP svar för %s: %s", recipient_mask, refused or "ok")
+        refused = smtp.send_message(
+            msg,
+            from_addr=settings.from_address,
+            to_addrs=[normalized_recipient],
+        )
+        logger.debug("SMTP avvisade %d mottagare", len(refused))
         if refused:
-            logger.error("SMTP server refused recipients: %s", recipient_mask)
-            raise RuntimeError("E-postservern accepterade inte mottagaren.")
+            raise SMTPRecipientsRefused(refused)
 
     try:
         use_ssl = settings.port == 465
@@ -154,8 +161,18 @@ def send_email_message(
             settings.timeout,
         )
 
-        with _open_smtp_connection_with_retries(settings, context) as smtp:
+        connection = ExitStack()
+        smtp = connection.enter_context(
+            _open_smtp_connection_with_retries(settings, context)
+        )
+        try:
             _send_using_connection(smtp, use_ssl)
+        finally:
+            # A failed QUIT must not replace the message delivery outcome.
+            try:
+                connection.close()
+            except OSError:
+                logger.warning("SMTP-sessionen kunde inte avslutas normalt.")
 
         logger.debug(
             "Meddelande-ID för utskick till %s: %s",
@@ -165,16 +182,39 @@ def send_email_message(
 
     except SMTPAuthenticationError as exc:
         logger.error("SMTP login failed for %s", masked_user)
-        raise RuntimeError("SMTP-inloggning misslyckades") from exc
+        raise EmailDeliveryError(
+            "smtp_konfigurationsfel",
+            "SMTP-inloggning misslyckades",
+            retryable=400 <= exc.smtp_code < 500,
+        ) from exc
+    except SMTPRecipientsRefused as exc:
+        logger.error("SMTP server refused recipients: %s", recipient_mask)
+        raise _recipient_delivery_error(exc.recipients) from exc
+    except (SMTPNotSupportedError, ssl.SSLCertVerificationError) as exc:
+        logger.error("SMTP-anslutningens säkerhetsinställningar är ogiltiga.")
+        raise EmailDeliveryError(
+            "smtp_konfigurationsfel", "SMTP-anslutningens säkerhetsinställningar är ogiltiga."
+        ) from exc
     except SMTPServerDisconnected as exc:
         logger.error("Server closed the connection during SMTP session")
-        raise RuntimeError("Det gick inte att skicka e-post") from exc
+        raise EmailDeliveryError(
+            "smtp_anslutningsfel", "Det gick inte att skicka e-post", retryable=True
+        ) from exc
+    except SMTPResponseException as exc:
+        logger.error("SMTP avvisade utskicket med statuskod %s.", exc.smtp_code)
+        raise EmailDeliveryError(
+            "smtp_utskicksfel",
+            "Det gick inte att skicka e-post",
+            retryable=400 <= exc.smtp_code < 500,
+        ) from exc
     except SMTPException as exc:
         logger.error("SMTP error when sending to %s", recipient_mask)
-        raise RuntimeError("Det gick inte att skicka e-post") from exc
+        raise EmailDeliveryError("smtp_utskicksfel", "Det gick inte att skicka e-post") from exc
     except OSError as exc:
         logger.error("Connection error to email server")
-        raise RuntimeError("Det gick inte att ansluta till e-postservern") from exc
+        raise EmailDeliveryError(
+            "smtp_anslutningsfel", "Det gick inte att ansluta till e-postservern", retryable=True
+        ) from exc
 
 
 def open_smtp_connection(settings: SMTPSettings, context: ssl.SSLContext) -> SMTP:
@@ -356,10 +396,14 @@ def _build_app_url(path: str) -> str:
     return urljoin(normalized_base_url, path.lstrip("/"))
 
 
-def send_creation_email(to_email: str, link: str) -> None:
+def send_creation_email(to_email: str, link: str, *, expires_at: datetime | None = None) -> None:
     """Send an account creation email containing ``link``."""
 
     safe_link = escape(link, quote=True)
+    validity = ""
+    if expires_at is not None:
+        deadline = expires_at.astimezone(timezone.utc)
+        validity = f"<p>Länken gäller till {deadline:%Y-%m-%d kl. %H.%M} UTC.</p>"
     content = (
         "<p>Hej,</p>"
         "<p>Vi har tagit emot en begäran om att skapa ett konto. "
@@ -367,6 +411,7 @@ def send_creation_email(to_email: str, link: str) -> None:
         f"{_render_action_button(link, 'Skapa konto')}"
         "<p>Om knappen inte fungerar kan du kopiera länken:</p>"
         f"<p><a href='{safe_link}'>{safe_link}</a></p>"
+        f"{validity}"
         "<p>Om du inte begärde detta e-postmeddelande kan du ignorera det.</p>"
     )
 

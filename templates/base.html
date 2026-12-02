@@ -2,6 +2,7 @@
 <!DOCTYPE html>
 <html lang="sv">
 <head>
+    {% if request.endpoint != 'activate_private_account' %}
     <script
         type="text/javascript"
         data-cmp-ab="1"
@@ -44,6 +45,7 @@
     gtag('js', new Date());
     gtag('config', 'G-EHG218KKPZ');
     </script>
+    {% endif %}
     
     <link rel="icon" type="image/x-icon" href="{{ url_for('favicon') }}">
     <meta charset="UTF-8">

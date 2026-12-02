@@ -12,6 +12,9 @@
             {% endif %}
             <p>{{ description|default('Välj ett starkt lösenord för ditt företagskonto. Lösenordet måste vara minst åtta tecken långt.') }}</p>
             <form method="post" class="form-card">
+                {% if csrf_token %}
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                {% endif %}
                 <label for="password">Lösenord</label>
                 <input type="password" id="password" name="password" minlength="8" required>
 

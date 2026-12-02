@@ -23,6 +23,9 @@ Viktiga variabler att gå igenom:
 docker compose -f docker-compose.yml up -d --build
 ```
 
+Serverinstallationer som använder intygsintegrationen kör med en extra
+Compose-fil. Se [start, uppdatering och verifiering av det interna API:t](INTERNT_INTYGS_API.md#drift).
+
 ## Aktiva tjänster i nuvarande Compose
 
 - `app` - huvudappen för `utbildningsintyg.se`

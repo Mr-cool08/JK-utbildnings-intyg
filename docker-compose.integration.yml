@@ -1,0 +1,81 @@
+services:
+  app:
+    image: ${COMPOSE_PROJECT_NAME}-app
+    environment:
+      INTERNAL_ACTIVATION_KEY_FILE: /run/secrets/intyg_activation_key
+    secrets:
+      - intyg_activation_key
+
+  intyg-api:
+    image: ${COMPOSE_PROJECT_NAME}-app
+    pull_policy: never
+    command:
+      - gunicorn
+      - --bind
+      - 0.0.0.0:8080
+      - --workers
+      - '1'
+      - --threads
+      - '2'
+      - --timeout
+      - '90'
+      - --user
+      - app
+      - --group
+      - app
+      - internal_api:app
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-}:${POSTGRES_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-}
+      INTERNAL_API_KEY_FILE: /run/secrets/intyg_api_key
+    secrets:
+      - intyg_api_key
+    depends_on:
+      app:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "--max-time", "2", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 5
+    networks:
+      - integration_net
+      - db_net
+    restart: unless-stopped
+
+  intyg-aktiveringsmejl:
+    image: ${COMPOSE_PROJECT_NAME}-app
+    pull_policy: never
+    user: app:app
+    command: ["python", "-m", "scripts.send_internal_activation_emails"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-}:${POSTGRES_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-}
+      INTERNAL_ACTIVATION_KEY_FILE: /run/secrets/intyg_activation_key
+    secrets:
+      - intyg_activation_key
+    depends_on:
+      app:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    networks:
+      - db_net
+      - worker_net
+    restart: unless-stopped
+
+networks:
+  integration_net:
+    external: true
+    name: jk_intyg_integration_net
+
+secrets:
+  intyg_api_key:
+    file: /etc/utbildningsintyg/intyg_api_key
+  intyg_activation_key:
+    file: /etc/utbildningsintyg/intyg_activation_key
+
+# Copyright (c) Liam Suorsa and Mika Suorsa

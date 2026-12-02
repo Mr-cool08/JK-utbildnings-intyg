@@ -38,6 +38,7 @@ from flask import (
 )
 from flask.typing import ResponseReturnValue
 from markupsafe import Markup
+from sqlalchemy.exc import SQLAlchemyError
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -71,6 +72,7 @@ configure_root_logging()
 mimetypes.add_type("image/webp", ".webp")
 
 import functions
+from functions import internal_activation
 
 ensure_csrf_token = sec.ensure_csrf_token
 validate_csrf_token = sec.validate_csrf_token
@@ -625,7 +627,7 @@ def _log_request_start() -> None:
         return
 
     # Skip logging for health check endpoint and other non-essential endpoints
-    if request.endpoint in ("health", "robots_txt"):
+    if request.endpoint in ("health", "robots_txt", "activate_private_account"):
         return
     
     g.request_start = time.monotonic()
@@ -655,6 +657,7 @@ def _log_request_start() -> None:
         mask_sensitive_data(request.args.to_dict(flat=False)),
     )
     if request.is_json and request.endpoint not in {
+        "admin_send_create_password_link",
         "user_upload_filename_check_route",
         "user_update_pdf_route",
     }:
@@ -666,6 +669,15 @@ def _log_request_start() -> None:
 
 @app.after_request
 def _log_request_end(response: Response) -> Response:
+    if request.endpoint == "activate_private_account":
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; form-action 'self'; "
+            "base-uri 'none'; frame-ancestors 'none'"
+        )
+        return response
     if _is_pytest_running():
         return response
 
@@ -813,6 +825,8 @@ def debug_clear_session():
 @app.route("/create_user/<pnr_hash>", methods=["POST", "GET"])
 def create_user(pnr_hash: str):  # type: ignore[no-untyped-def]
     # Allow a pending user to set a password and activate the account.
+    if internal_activation.is_internal_pending_account(pnr_hash):
+        return _render_create_supervisor_page(invalid=True), 404
     logger.info("Hanterar create_user för hash %s", pnr_hash)
     if request.method == "POST":
         password = request.form.get("password", "").strip()
@@ -848,6 +862,41 @@ def create_user(pnr_hash: str):  # type: ignore[no-untyped-def]
         )
     logger.warning("Användarhash %s hittades inte under create_user", pnr_hash)
     abort(404, description="Standardkonto hittades inte")
+
+
+@app.route(internal_activation.ACTIVATION_PATH, methods=["GET", "POST"])
+def activate_private_account() -> ResponseReturnValue:
+    token = request.args.get("token", "")
+    invalid_message = (
+        "Länken är ogiltig, har gått ut eller har redan använts. "
+        "Kontakta administratören om du behöver en ny länk."
+    )
+    try:
+        if not internal_activation.has_valid_activation_token(token):
+            return _render_create_supervisor_page(invalid=True, invalid_message=invalid_message), 404
+
+        if request.method in {"GET", "HEAD"}:
+            return _render_create_supervisor_page(csrf_token=ensure_csrf_token())
+
+        password = request.form.get("password", "").strip()
+        confirm = request.form.get("confirm", "").strip()
+        if not validate_csrf_token():
+            error = CSRF_EXPIRED_MESSAGE
+        elif password != confirm:
+            error = "Lösenorden måste matcha."
+        elif len(password) < 8:
+            error = "Lösenordet måste vara minst 8 tecken långt."
+        else:
+            if internal_activation.activate_with_token(token, password):
+                flash("Lösenordet är skapat. Du kan nu logga in på ditt privatkonto.", "success")
+                return redirect(url_for("login"))
+            return _render_create_supervisor_page(invalid=True, invalid_message=invalid_message), 404
+        return _render_create_supervisor_page(error=error, csrf_token=ensure_csrf_token()), 400
+    except SQLAlchemyError as exc:
+        logger.error("Databasfel vid kontoaktivering: %s", type(exc).__name__)
+        return _render_create_supervisor_page(
+            invalid=True, invalid_message="Kontot kunde inte aktiveras just nu. Försök igen senare."
+        ), 503
 
 
 @app.route("/foretagskonto/skapa/<activation_token>", methods=["GET", "POST"])
@@ -3711,6 +3760,18 @@ def admin_send_create_password_link():  # pragma: no cover
             ),
             404,
         )
+
+    try:
+        if internal_activation.requeue_internal_activation(personnummer_hash, admin_name):
+            return jsonify(
+                {
+                    "status": "success",
+                    "message": "En ny skapa-konto-länk har köats till kontots sparade e-postadress.",
+                }
+            )
+    except SQLAlchemyError as exc:
+        logger.error("Databasfel när skapa-konto-länk köades: %s", type(exc).__name__)
+        return jsonify({"status": "error", "message": "Kunde inte köa skapa-konto-länken."}), 503
 
     link = url_for("create_user", pnr_hash=personnummer_hash, _external=True)
     if email:

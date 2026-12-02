@@ -38,6 +38,10 @@ class ScanVerdict(NamedTuple):
     findings: list[str]
 
 
+class PdfScannerUnavailable(ValueError):
+    pass
+
+
 def _collect_matches_from_strings(strings: Iterable[str]) -> set[str]:
     matches: set[str] = set()
     for candidate in strings:
@@ -82,11 +86,11 @@ def scan_pdf_bytes(pdf_bytes: bytes, logger: logging.Logger | None = None) -> Sc
     """Analysera PDF med Quicksand och returnera ALLOW eller REJECT."""
 
     logger = logger or logging.getLogger(__name__)
-    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
-        tmp.write(pdf_bytes)
-        tmp_path = tmp.name
-
+    tmp_path = None
     try:
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+            tmp_path = tmp.name
+            tmp.write(pdf_bytes)
         result = subprocess.run(
             ["quicksand", "-f", "json", tmp_path],
             check=False,
@@ -95,17 +99,18 @@ def scan_pdf_bytes(pdf_bytes: bytes, logger: logging.Logger | None = None) -> Sc
             timeout=55,
             text=True,
         )
-    except FileNotFoundError:
-        logger.error("Quicksand saknas på systemet")
-        raise ValueError("Säkerhetsskannern är inte tillgänglig just nu.")
+    except OSError:
+        logger.error("Quicksand kunde inte köras eller skapa en temporär fil")
+        raise PdfScannerUnavailable("Säkerhetsskannern är inte tillgänglig just nu.") from None
     except subprocess.TimeoutExpired:
-        logger.warning("Quicksand-tidgräns överskreds för %s", tmp_path)
-        raise ValueError("PDF:en kunde inte skannas i tid.")
+        logger.warning("Quicksand-tidgräns överskreds")
+        raise PdfScannerUnavailable("PDF:en kunde inte skannas i tid.") from None
     finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            logger.warning("Kunde inte ta bort temporär PDF %s", tmp_path)
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                logger.warning("Kunde inte ta bort temporär PDF")
 
     findings: set[str] = set()
     stdout = result.stdout or ""
@@ -148,10 +153,9 @@ def scan_pdf_bytes(pdf_bytes: bytes, logger: logging.Logger | None = None) -> Sc
             # Säkerhetsavvägning: fail closed vid okänd/nonzero scanner-status för att
             # minska risken för false negatives, även om det kan ge fler false positives.
             logger.error(
-                "Quicksand returnerade kod %s utan tydligt benign klassificering: %s",
+                "Quicksand returnerade kod %s utan tydligt benign klassificering",
                 result.returncode,
-                stderr,
             )
-            raise ValueError("Säkerhetsskannern rapporterade ett fel.")
+            raise PdfScannerUnavailable("Säkerhetsskannern rapporterade ett fel.")
 
     return ScanVerdict(decision, sorted(findings))
