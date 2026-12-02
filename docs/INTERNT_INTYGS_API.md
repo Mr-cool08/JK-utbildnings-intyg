@@ -167,6 +167,14 @@ Vid `versionskonflikt` hämtar programmet status på nytt så att den aktuella v
 - Efter att intyget har raderats ger både `GET` och ett identiskt återförsök `404` med `intyg_hittades_inte`. Nyckeln förblir knuten till samma import, så ett återförsök återskapar inte intyget.
 - Vid `versionskonflikt` hämtar klienten aktuell version och kontrollerar ändringen innan den skickar en ny begäran med ny version och ny nyckel. Ett PDF-byte påverkar bara intyget för det konto som importen redan är kopplad till.
 
+## Administrativ uppföljning
+
+På **Integrationer** kan en administratör söka på import-ID eller intygs-ID, följa versionen och aktiveringsmejlet samt öppna tillhörande intyg och mottagarkonto. Nya fel från autentiserade import- och ersättningsanrop visas per timme med felkod och senaste förfråge-ID. Historiken visar de senaste 30 dagarna. Importformulär, nycklar och originalfiler ingår inte i felhistoriken.
+
+Administratören kan ersätta en importerad PDF i intygets detaljvy. Ersättningen skannas, kontrollerar den version som vyn visar och ökar samma importversion som `PUT /internt/v1/intyg/{import_id}/pdf`. Import-ID och intygs-ID behålls. En annan klient behöver sedan hämta den nya versionen inför nästa rättelse.
+
+Importhistoriken finns kvar efter en administrativ radering. Integrationer visar då att intyget saknas och klientens återförsök får samma `404` som vid en tidigare radering. Mottagarkorrigering för importerade intyg behöver hanteras hos den interna klienten eftersom ett eventuellt aktiveringsjobb är kopplat till det ursprungliga mottagarkontot.
+
 ## Fel och felsökning
 
 Alla svar har headern `X-Request-ID`. Ett fel har samma ID som `forfragan_id` i JSON samt `fel.kod`, `fel.meddelande`, `fel.aterforsok` och vid fältfel `fel.falt`. Utgå från felkoden i klientprogrammet. Knyt supportärenden till förfrågans ID och undvik att logga personnummer, e-postadresser, PDF-innehåll, aktiveringslänkar och nycklar.

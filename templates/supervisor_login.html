@@ -14,6 +14,10 @@
                 <label for="orgnr">Organisationsnummer</label>
                 <input type="text" id="orgnr" name="orgnr" inputmode="numeric" pattern="[0-9\s-]{6,12}" required placeholder="Exempel: 556966-8337">
 
+                <label for="email">E-post för ditt företagskonto</label>
+                <input type="email" id="email" name="email" autocomplete="username" aria-describedby="email-help">
+                <p id="email-help">Ange e-post om du har fått ett eget företagskonto.</p>
+
                 <label for="password">Lösenord</label>
                 <input type="password" id="password" name="password" required>
 

@@ -17,6 +17,8 @@ Det här är den nuvarande huvudstrukturen i projektet.
 
 ## Applikationskod
 
+- `functions/admin_panel/` innehåller Flask Blueprinten för administration och områdesspecifika HTTP-vyer.
+
 - `functions/` - affärslogik för användare, admin, organisationer, databas, säkerhet, loggning, e-post och PDF-lagring.
 - `services/` - stödtjänster som PDF-skanning och hjälptjänster kring drift.
 

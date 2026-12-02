@@ -1,0 +1,8 @@
+{% extends 'admin_base.html' %}
+{% block title %}Formuläret har gått ut{% endblock %}
+{% block content %}
+<h1>Formuläret har gått ut</h1>
+<p class="admin-feedback admin-feedback-error" role="alert">{{ error }}</p>
+<a href="{{ url_for('admin.login_admin') }}">Till administratörsinloggningen</a>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

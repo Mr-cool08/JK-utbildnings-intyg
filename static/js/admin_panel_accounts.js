@@ -29,7 +29,7 @@
   const copyLastPersonnummerBtn = document.getElementById('copyLastPersonnummerBtn');
   const clearAdminFormsBtn = document.getElementById('clearAdminFormsBtn');
   const adminToolsMessage = document.getElementById('adminToolsMessage');
-  const csrfToken = document.querySelector('[data-csrf-token]')?.dataset.csrfToken || '';
+  const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || '';
   const storage = window.AdminPanelStorage;
 
   function setMessageElement(element, text, isError) {
@@ -45,7 +45,7 @@
     try {
       await fetch('/admin/api/klientlogg', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
         body: JSON.stringify(payload)
       });
     } catch {
@@ -81,26 +81,6 @@
 
   function buildUnexpectedFormatError() {
     return new Error('Servern svarade med ett oväntat format. Logga in igen och försök på nytt.');
-  }
-
-  function setMessageWithLink(element, text, link, linkText) {
-    if (!element) return;
-    element.textContent = '';
-    element.classList.remove('error');
-    if (text) {
-      element.appendChild(document.createTextNode(text));
-    }
-    if (link) {
-      const spacer = document.createTextNode(' ');
-      element.appendChild(spacer);
-      const anchor = document.createElement('a');
-      anchor.href = link;
-      anchor.textContent = linkText || 'Öppna återställningslänken';
-      anchor.target = '_blank';
-      anchor.rel = 'noopener';
-      element.appendChild(anchor);
-    }
-    element.style.display = text || link ? '' : 'none';
   }
 
   function getLastPersonnummer() {
@@ -330,6 +310,7 @@
         },
         body: JSON.stringify({
           personnummer_hash: personnummerHash,
+          bekrafta: true,
           ...(trimmedEmail ? { email: trimmedEmail } : {}),
           ...(csrfToken ? { csrf_token: csrfToken } : {})
         }),
@@ -507,11 +488,10 @@
           if (!res.ok) {
             throw new Error(data.message || 'Kunde inte skicka skapa-konto-länk.');
           }
-          setMessageWithLink(
+          setMessageElement(
             passwordStatusMessage,
-            data.message || 'Skapa-konto-länk skickad.',
-            data.link,
-            'Öppna skapa-konto-länken',
+            data.message || 'Aktiveringsmejlet behandlades.',
+            ['misslyckat', 'avstangt'].includes(data.delivery),
           );
         } catch (err) {
           setMessageElement(passwordStatusMessage, err.message, true);
@@ -553,7 +533,7 @@
       try {
         const res = await fetch('/admin/api/skicka-aterstallning', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
           body: JSON.stringify({ personnummer, email, account_type: accountType })
         });
         const data = await parseJsonResponse(res, 'Skickade återställning');
@@ -563,7 +543,8 @@
         if (!res.ok) {
           throw new Error(data.message || 'Kunde inte skicka återställning.');
         }
-        setMessageWithLink(resetMessage, data.message || 'Återställningsmejl skickat.', data.link);
+        setMessageElement(resetMessage, data.message || 'Återställningen behandlades.',
+          ['misslyckat', 'avstangt'].includes(data.delivery));
       } catch (err) {
         setMessageElement(resetMessage, err.message, true);
       }
@@ -586,7 +567,11 @@
       }
       setMessageElement(verifyCertificateMessage, 'Verifierar…', false);
       try {
-        const res = await fetch(`/verify_certificate/${encodeURIComponent(personnummer)}`);
+        const res = await fetch('/admin/api/intyg/verifiera', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+          body: JSON.stringify({ personnummer }),
+        });
         const data = await parseJsonResponse(res, 'Verifierade certifikat');
         if (!data) {
           throw buildUnexpectedFormatError();

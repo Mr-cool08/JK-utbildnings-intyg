@@ -1,34 +1,112 @@
-<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->
-{% extends 'base.html' %}
-{% block title %}Admin — Verifiera intyg{% endblock %}
+{% extends 'admin_base.html' %}
+{% block title %}Intyg{% endblock %}
+{% block head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/admin_certificates.css') }}">
+{% endblock %}
 {% block content %}
-<h1>Admin — Verifiera intyg</h1>
-<p>Kontrollera om ett standardkonto har ett verifierat certifikat.</p>
+<h1>Intyg</h1>
 
-<nav class="admin-nav" aria-label="Administrationsnavigering">
-    <a class="btn" href="{{ url_for('admin') }}">Start</a>
-    <a class="btn" href="{{ url_for('admin_accounts') }}">Konton &amp; återställning</a>
-    <a class="btn" href="{{ url_for('admin_certificates') }}">Intyg &amp; verifiering</a>
-    <a class="btn" href="{{ url_for('admin_company_accounts') }}">Företagskonton</a>
-    <a class="btn" href="{{ url_for('admin_applications') }}">Ansökningar</a>
-    <a class="btn" href="{{ url_for('admin_invoicing') }}">Fakturering</a>
-    <a class="btn" href="{{ url_for('admin_advanced') }}">Avancerade verktyg</a>
-    <a class="btn" href="{{ url_for('admin_guide') }}">Guide</a>
-</nav>
+<section class="panel" aria-labelledby="certificate-list-heading">
+  <h2 id="certificate-list-heading">Sök bland intyg</h2>
+  <form id="certificate-filters" class="certificate-filters" method="post" action="{{ url_for('admin.admin_certificates') }}">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    {% if filters.konto %}
+      <input type="hidden" name="konto" value="{{ filters.konto }}">
+      <input type="hidden" name="kontostatus" value="{{ filters.kontostatus }}">
+    {% endif %}
+    <label>Filnamn eller mottagarens namn <input name="sok" value="{{ filters.sok }}" maxlength="160" type="search"></label>
+    <label>Företag eller organisationsnummer <input name="foretag" value="{{ filters.foretag }}" maxlength="160" type="search"></label>
+    <label>Kategori
+      <select name="kategori">
+        <option value="">Alla kategorier</option>
+        {% for slug, label in categories %}
+          <option value="{{ slug }}"{{ ' selected' if filters.kategori == slug }}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Status
+      <select name="status">
+        <option value="">Alla intyg</option>
+        <option value="snart"{{ ' selected' if filters.status == 'snart' }}>Löper ut inom {{ expiring_days }} dagar</option>
+        <option value="utgangna"{{ ' selected' if filters.status == 'utgangna' }}>Utgångna</option>
+        <option value="utan-giltighet"{{ ' selected' if filters.status == 'utan-giltighet' }}>Saknar slutdatum</option>
+        <option value="utan-mottagare"{{ ' selected' if filters.status == 'utan-mottagare' }}>Saknar mottagarkonto</option>
+      </select>
+    </label>
+    <label>Uppladdat från <input type="date" name="uppladdat_fran" value="{{ filters.uppladdat_fran }}"></label>
+    <label>Uppladdat till <input type="date" name="uppladdat_till" value="{{ filters.uppladdat_till }}"></label>
+    <label>Källa
+      <select name="kalla">
+        <option value="">Alla källor</option>
+        <option value="import"{{ ' selected' if filters.kalla == 'import' }}>Internt API</option>
+      </select>
+    </label>
+    <label>Sortering
+      <select name="sortering">
+        <option value=""{{ ' selected' if not filters.sortering }}>Senast uppladdade</option>
+        <option value="aldsta"{{ ' selected' if filters.sortering == 'aldsta' }}>Äldst först</option>
+        <option value="giltighet"{{ ' selected' if filters.sortering == 'giltighet' }}>Närmaste slutdatum</option>
+        <option value="namn"{{ ' selected' if filters.sortering == 'namn' }}>Filnamn A–Ö</option>
+      </select>
+    </label>
+    <div class="certificate-actions">
+      <button class="btn" type="submit">Filtrera</button>
+      <a href="{{ url_for('admin.admin_certificates') }}">Rensa filter</a>
+    </div>
+  </form>
 
-<section class="panel">
-    <h2>Verifiera intyg</h2>
-    <p>Kontrollera om ett standardkonto har ett verifierat certifikat.</p>
-    <form id="verifyCertificateForm" class="inline-form" method="post">
-        <label for="verifyPersonnummer">Personnummer</label>
-        <input id="verifyPersonnummer" name="verifyPersonnummer" type="text" required placeholder="ÅÅMMDDXXXX" data-personnummer-target="true" />
-        <button type="submit" class="btn">Verifiera</button>
-        <span id="verifyCertificateMessage" class="message" aria-live="polite"></span>
-    </form>
+  {% set category_labels = dict(categories) %}
+  {% if rows %}
+  <div class="certificate-table-scroll" tabindex="0" role="region" aria-label="Intygsresultat">
+    <table class="certificate-table">
+      <thead><tr><th scope="col">Filnamn</th><th scope="col">Mottagare</th><th scope="col">Kategori</th><th scope="col">Uppladdat</th><th scope="col">Giltigt till</th></tr></thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <td><a href="{{ url_for('admin.admin_certificate_detail', pdf_id=row.id) }}">{{ row.filename }}</a>{% if row.internal_import_id %}<span class="certificate-badge">Internt API</span>{% endif %}</td>
+          <td>{{ row.recipient or 'Mottagarkonto saknas' }}{% if row.company %}<small>{{ row.company }}</small>{% endif %}</td>
+          <td>{% for category in row.categories.split(',') if category %}{{ category_labels.get(category, category) }}{% if not loop.last %}<br>{% endif %}{% else %}Saknas{% endfor %}</td>
+          <td><time datetime="{{ row.uploaded_at.isoformat() }}">{{ row.uploaded_at.strftime('%Y-%m-%d') }}</time></td>
+          <td>
+            {% if row.expires_on %}
+              <time datetime="{{ row.expires_on.isoformat() }}">{{ row.expires_on.isoformat() }}</time>
+              {% if row.expires_on < today %}<span class="certificate-badge certificate-badge-expiry">Utgånget</span>
+              {% elif (row.expires_on - today).days <= expiring_days %}<span class="certificate-badge certificate-badge-expiry">Löper ut snart</span>{% endif %}
+            {% else %}Saknas{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p>Inga intyg matchar sökningen.</p>
+  {% endif %}
+  {% if page > 1 or has_next %}
+  <nav class="certificate-actions" aria-label="Resultatsidor">
+    {% if page > 1 %}<button type="submit" form="certificate-filters" name="sida" value="{{ page - 1 }}">Föregående</button>{% endif %}
+    <span>Sida {{ page }}</span>
+    {% if has_next %}<button type="submit" form="certificate-filters" name="sida" value="{{ page + 1 }}">Nästa</button>{% endif %}
+  </nav>
+  {% endif %}
 </section>
 
-<script src="{{ url_for('static', filename='js/admin_panel_storage.js') }}"></script>
-<script src="{{ url_for('static', filename='js/admin_panel_personnummer.js') }}"></script>
-<script src="{{ url_for('static', filename='js/admin_panel_accounts.js') }}"></script>
+{% include '_admin_certificate_upload.html' %}
+
+<details class="panel">
+  <summary>Kontrollera ett intygs verifieringsstatus</summary>
+  <form id="verifyCertificateForm" method="post" action="{{ url_for('admin.admin_verify_certificate') }}">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <label for="verifyPersonnummer">Personnummer</label>
+    <input id="verifyPersonnummer" name="personnummer" type="text" autocomplete="off" required placeholder="ÅÅMMDDXXXX" data-personnummer-target="true">
+    <button type="submit">Verifiera</button>
+    <p id="verifyCertificateMessage" aria-live="polite"></p>
+  </form>
+</details>
 {% endblock %}
-<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/admin.js') }}" defer></script>
+<script src="{{ url_for('static', filename='js/admin_panel_personnummer.js') }}" defer></script>
+<script src="{{ url_for('static', filename='js/admin_panel_accounts.js') }}" defer></script>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

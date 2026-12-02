@@ -1,0 +1,55 @@
+{% extends 'admin_base.html' %}
+{% block title %}Administratörer{% endblock %}
+{% block content %}
+<header class="admin-page-header">
+  <h1>Administratörer</h1>
+  <a class="btn" href="{{ url_for('admin.admin_create_administrator') }}">Skapa administratörskonto</a>
+</header>
+<section class="panel" aria-labelledby="administrator-list-heading">
+  <h2 id="administrator-list-heading">Administratörskonton</h2>
+  <form method="get" class="inline-form admin-filters" role="search">
+    <label>Namn eller e-post <input type="text" name="q" value="{{ search }}" maxlength="160"></label>
+    <label>Status
+      <select name="status">
+        <option value="">Alla</option>
+        <option value="aktiv"{% if status == 'aktiv' %} selected{% endif %}>Aktivt</option>
+        <option value="inaktiv"{% if status == 'inaktiv' %} selected{% endif %}>Avaktiverat</option>
+      </select>
+    </label>
+    <label>Sortera på
+      <select name="sort">
+        <option value="username">Användarnamn</option>
+        <option value="name"{% if sort == 'name' %} selected{% endif %}>Visningsnamn</option>
+      </select>
+    </label>
+    <button class="btn" type="submit">Filtrera</button>
+  </form>
+  {% if accounts %}
+  <div class="table-scroll" tabindex="0" role="region" aria-label="Administratörskonton">
+    <table class="data-table">
+      <thead><tr><th scope="col">Namn</th><th scope="col">Användarnamn</th><th scope="col">E-post</th><th scope="col">Status</th></tr></thead>
+      <tbody>
+      {% for account in accounts %}
+      <tr>
+        <th scope="row"><a href="{{ url_for('admin.admin_administrator_detail', account_id=account.id) }}">{{ account.display_name }}</a></th>
+        <td>{{ account.username }}</td>
+        <td>{{ account.email or 'Saknas' }}</td>
+        <td><span class="admin-status">{{ 'Aktivt' if account.active else 'Avaktiverat' }}</span></td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p role="status">Inga administratörskonton matchar sökningen.</p>
+  {% endif %}
+  {% if page > 1 or has_next %}
+  <nav class="admin-pagination" aria-label="Sidor med administratörskonton">
+    {% if page > 1 %}<a href="{{ url_for('admin.admin_administrators', q=search, status=status, sort=sort, page=page-1) }}">Föregående</a>{% endif %}
+    <span aria-current="page">Sida {{ page }}</span>
+    {% if has_next %}<a href="{{ url_for('admin.admin_administrators', q=search, status=status, sort=sort, page=page+1) }}">Nästa</a>{% endif %}
+  </nav>
+  {% endif %}
+</section>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

@@ -5,6 +5,8 @@
   const pdfResults = document.getElementById('pdfResults');
   const pdfResultBody = document.getElementById('pdfResultBody');
   const storage = window.AdminPanelStorage;
+  const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || '';
+  const jsonHeaders = { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken };
 
   function setMessageElement(element, text, isError) {
     if (!element) return;
@@ -19,7 +21,7 @@
     try {
       await fetch('/admin/api/klientlogg', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify(payload)
       });
     } catch {
@@ -81,8 +83,9 @@
     return normalized;
   }
 
-  let categories = normalizeCategories(window.APP_CATEGORIES);
-  let lastLookup = '';
+  const categoryConfig = document.querySelector('[data-course-categories]')?.dataset.courseCategories;
+  let categories = normalizeCategories(JSON.parse(categoryConfig || '[]'));
+  let latestLookup = 0;
 
   function setLookupMessage(text, isError) {
     setMessageElement(pdfLookupMessage, text, isError);
@@ -114,7 +117,7 @@
     return { control: select, disabled: false };
   }
 
-  function renderPdfRow(pdf) {
+  function renderPdfRow(pdf, personnummer, lookup) {
     const tr = document.createElement('tr');
     const idCell = document.createElement('td');
     idCell.textContent = String(pdf.id);
@@ -142,7 +145,7 @@
     saveBtn.addEventListener('click', async () => {
       if (disabled) return;
       const selectedValues = Array.from(control.selectedOptions).map((o) => o.value);
-      await updatePdf(pdf.id, selectedValues);
+      await updatePdf(pdf.id, selectedValues, personnummer, lookup);
     });
     const deleteBtn = document.createElement('button');
     deleteBtn.type = 'button';
@@ -152,7 +155,7 @@
       if (!window.confirm('Är du säker på att du vill ta bort PDF:en?')) {
         return;
       }
-      await deletePdf(pdf.id);
+      await deletePdf(pdf.id, personnummer, lookup);
     });
 
     actionsCell.appendChild(saveBtn);
@@ -161,46 +164,49 @@
     return tr;
   }
 
-  async function fetchOverview(personnummer) {
-    setLookupMessage('Hämtar uppgifter…', false);
+  async function fetchOverview(personnummer, message = '') {
+    const lookup = ++latestLookup;
+    pdfResults.hidden = true;
+    pdfResultBody.replaceChildren();
+    setLookupMessage(message || 'Hämtar uppgifter…', false);
     try {
       const res = await fetch('/admin/api/oversikt', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ personnummer })
       });
       const data = await parseJsonResponse(res, 'Hämtade PDF-översikt');
+      if (lookup !== latestLookup) return;
       if (!data) {
         throw buildUnexpectedFormatError();
       }
       if (!res.ok) {
         throw new Error(data.message || 'Kunde inte hämta uppgifter.');
       }
-      pdfResultBody.replaceChildren();
       if (!data.data || !Array.isArray(data.data.pdfs) || data.data.pdfs.length === 0) {
-        setLookupMessage('Inga PDF:er hittades för angivet personnummer.', false);
-        pdfResults.hidden = true;
+        setLookupMessage(message || 'Inga PDF:er hittades för angivet personnummer.', false);
         return;
       }
       categories = normalizeCategories(data.data.categories);
       data.data.pdfs.forEach((pdf) => {
-        pdfResultBody.appendChild(renderPdfRow(pdf));
+        pdfResultBody.appendChild(renderPdfRow(pdf, personnummer, lookup));
       });
       pdfResults.hidden = false;
-      setLookupMessage('PDF:er hämtade.', false);
+      setLookupMessage(message || 'PDF:er hämtade.', false);
     } catch (err) {
+      if (lookup !== latestLookup) return;
       pdfResults.hidden = true;
       setLookupMessage(err.message, true);
     }
   }
 
-  async function updatePdf(pdfId, newCategories) {
+  async function updatePdf(pdfId, newCategories, personnummer, lookup) {
     setLookupMessage('Sparar kategorier…', false);
     try {
       const res = await fetch('/admin/api/uppdatera-pdf', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ personnummer: lastLookup, pdf_id: pdfId, categories: newCategories })
+        headers: jsonHeaders,
+        body: JSON.stringify({ personnummer, pdf_id: pdfId, categories: newCategories })
       });
       const data = await parseJsonResponse(res, 'Uppdaterade PDF-kategorier');
       if (!data) {
@@ -209,20 +215,19 @@
       if (!res.ok) {
         throw new Error(data.message || 'Kunde inte uppdatera PDF.');
       }
-      setLookupMessage('Kategorier uppdaterade.', false);
-      await fetchOverview(lastLookup);
+      if (lookup === latestLookup) await fetchOverview(personnummer, 'Kategorier uppdaterade.');
     } catch (err) {
-      setLookupMessage(err.message, true);
+      if (lookup === latestLookup) setLookupMessage(err.message, true);
     }
   }
 
-  async function deletePdf(pdfId) {
+  async function deletePdf(pdfId, personnummer, lookup) {
     setLookupMessage('Tar bort PDF…', false);
     try {
       const res = await fetch('/admin/api/radera-pdf', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ personnummer: lastLookup, pdf_id: pdfId })
+        headers: jsonHeaders,
+        body: JSON.stringify({ personnummer, pdf_id: pdfId, bekrafta: true })
       });
       const data = await parseJsonResponse(res, 'Raderade PDF');
       if (!data) {
@@ -231,10 +236,9 @@
       if (!res.ok) {
         throw new Error(data.message || 'Kunde inte ta bort PDF.');
       }
-      setLookupMessage('PDF borttagen.', false);
-      await fetchOverview(lastLookup);
+      if (lookup === latestLookup) await fetchOverview(personnummer, 'PDF borttagen.');
     } catch (err) {
-      setLookupMessage(err.message, true);
+      if (lookup === latestLookup) setLookupMessage(err.message, true);
     }
   }
 
@@ -248,11 +252,15 @@
         setLookupMessage('Ange ett personnummer.', true);
         return;
       }
-      lastLookup = value;
       if (storage) {
         storage.storeLastPersonnummer(value);
       }
       fetchOverview(value);
+    });
+    window.addEventListener('pagehide', () => {
+      latestLookup += 1;
+      pdfResults.hidden = true;
+      pdfResultBody.replaceChildren();
     });
   }
 })();

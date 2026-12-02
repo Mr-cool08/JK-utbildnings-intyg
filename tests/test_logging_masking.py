@@ -1,4 +1,5 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
+from conftest import bind_test_admin_session
 import io
 import logging
 import os
@@ -28,7 +29,8 @@ def _file_storage(data: bytes, filename: str) -> FileStorage:
 def _admin_client():
     client = app.app.test_client()
     with client.session_transaction() as sess:
-        sess["admin_logged_in"] = True
+        bind_test_admin_session(sess)
+        sess["csrf_token"] = "test-token"
     return client
 
 
@@ -103,7 +105,10 @@ def test_admin_upload_logging_masks_sensitive_data(empty_db, caplog):
     caplog.set_level(logging.DEBUG, logger="functions")
     with caplog.at_level(logging.DEBUG, logger="app"):
         with _admin_client() as client:
-            response = client.post("/admin", data=data, content_type="multipart/form-data")
+            response = client.post(
+                "/admin", data=data, content_type="multipart/form-data",
+                headers={"X-CSRF-Token": "test-token"},
+            )
 
     assert response.status_code == 200
     log_text = caplog.text

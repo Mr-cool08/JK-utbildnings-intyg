@@ -6,9 +6,12 @@ import os
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
+from uuid import uuid4
 
 from sqlalchemy import insert, select, update
 
+from functions.admin import log_admin_action
+from functions.companies import lock_supervisor_account_writes
 from functions.database import (
     pending_users_table,
     password_resets_table,
@@ -25,6 +28,8 @@ from functions.hashing import (
     normalize_email,
 )
 from functions.logging import configure_module_logger, mask_hash
+from functions.pdf_storage import pdf_write_transaction
+from functions.private_account_lock import lock_private_account_writes
 from functions.requests import as_bool
 from functions.users import verify_certificate
 
@@ -40,14 +45,20 @@ def _hash_token(token: str) -> str:
 
 
 def create_password_reset_token(personnummer: str, email: str) -> str:
-    # Skapa ett återställningstoken för en användare.
-    personnummer_hash = _hash_personnummer(personnummer)
+    return create_private_reset_token(_hash_personnummer(personnummer), email)
+
+
+def create_private_reset_token(personnummer_hash: str, email: str, *, admin: str | None = None) -> str:
     normalized_email = normalize_email(email)
     email_values = email_lookup_values(normalized_email)
 
-    with get_engine().begin() as conn:
+    with pdf_write_transaction() as conn:
+        lock_private_account_writes(conn, personnummer_hash)
         row = conn.execute(
-            select(users_table.c.email).where(users_table.c.personnummer == personnummer_hash)
+            select(users_table.c.id, users_table.c.email).where(
+                users_table.c.personnummer == personnummer_hash,
+                users_table.c.blocked.is_(False),
+            )
         ).first()
         if not row:
             pending = conn.execute(
@@ -77,19 +88,26 @@ def create_password_reset_token(personnummer: str, email: str) -> str:
                 token_hash=token_hash,
             )
         )
+        if admin is not None:
+            log_admin_action(admin, "begärde lösenordsåterställning", f"konto=aktiv:{row.id}", conn=conn)
 
     logger.info("Skapade återställningstoken för %s", mask_hash(personnummer_hash))
     return token
 
 
-def create_supervisor_password_reset_token(email: str) -> str:
+def create_supervisor_password_reset_token(
+    email: str, *, admin: str | None = None, membership_id: int | None = None
+) -> str:
     # Skapa ett återställningstoken för ett företagskonto.
     normalized_email = normalize_email(email)
     email_values = email_lookup_values(normalized_email)
 
     with get_engine().begin() as conn:
+        lock_supervisor_account_writes(conn, normalized_email)
         row = conn.execute(
-            select(supervisors_table.c.email).where(supervisors_table.c.email.in_(email_values))
+            select(supervisors_table.c.id, supervisors_table.c.email).where(
+                supervisors_table.c.email.in_(email_values), supervisors_table.c.blocked.is_(False)
+            )
         ).first()
         if not row:
             logger.warning(
@@ -106,6 +124,12 @@ def create_supervisor_password_reset_token(email: str) -> str:
                 token_hash=token_hash,
             )
         )
+        if admin is not None:
+            target = (
+                f"företagskonto_id={membership_id}" if membership_id is not None
+                else f"konto=foretagskonto:{row.id}"
+            )
+            log_admin_action(admin, "begärde företagsåterställning", target, conn=conn)
 
     logger.info(
         "Skapade återställningstoken för företagskonto %s",
@@ -160,7 +184,13 @@ def reset_password_with_token(token: str, new_password: str) -> bool:
     # Återställ lösenordet för det angivna tokenet.
     token_hash = _hash_token(token)
     now = datetime.now(timezone.utc)
-    with get_engine().begin() as conn:
+    with pdf_write_transaction() as conn:
+        identity = conn.scalar(select(password_resets_table.c.personnummer).where(
+            password_resets_table.c.token_hash == token_hash
+        ))
+        if identity is None:
+            return False
+        lock_private_account_writes(conn, identity)
         row = conn.execute(
             select(
                 password_resets_table.c.personnummer,
@@ -179,14 +209,16 @@ def reset_password_with_token(token: str, new_password: str) -> bool:
         if created_at and created_at.tzinfo is None:
             created_at = created_at.replace(tzinfo=timezone.utc)
         if created_at and now - created_at > timedelta(days=2):
-            logger.warning("Utgånget återställningstoken för %s", row.personnummer)
+            logger.warning("Utgånget återställningstoken för %s", mask_hash(row.personnummer))
             return False
 
-        conn.execute(
+        updated = conn.execute(
             update(users_table)
-            .where(users_table.c.personnummer == row.personnummer)
-            .values(password=hash_password(new_password))
+            .where(users_table.c.personnummer == row.personnummer, users_table.c.blocked.is_(False))
+            .values(password=hash_password(new_password), session_version=uuid4().hex)
         )
+        if updated.rowcount != 1:
+            return False
         conn.execute(
             update(password_resets_table)
             .where(password_resets_table.c.token_hash == token_hash)
@@ -194,7 +226,7 @@ def reset_password_with_token(token: str, new_password: str) -> bool:
         )
 
     verify_certificate.cache_clear()
-    logger.info("Lösenord återställt för %s", row.personnummer)
+    logger.info("Lösenord återställt för %s", mask_hash(row.personnummer))
     return True
 
 
@@ -202,7 +234,7 @@ def reset_supervisor_password_with_token(token: str, new_password: str) -> bool:
     # Återställ lösenordet för ett företagskonto med angivet token.
     token_hash = _hash_token(token)
     now = datetime.now(timezone.utc)
-    with get_engine().begin() as conn:
+    with pdf_write_transaction() as conn:
         row = conn.execute(
             select(
                 supervisor_password_resets_table.c.email,
@@ -213,30 +245,35 @@ def reset_supervisor_password_with_token(token: str, new_password: str) -> bool:
         if not row:
             logger.warning("Okänt företagskonto-återställningstoken användes")
             return False
-        if row.used_at is not None:
-            logger.warning("Förbrukat företagskonto-återställningstoken användes igen")
-            return False
-
         created_at = row.created_at
         if created_at and created_at.tzinfo is None:
             created_at = created_at.replace(tzinfo=timezone.utc)
         if created_at and now - created_at > timedelta(days=2):
             logger.warning(
                 "Utgånget företagskonto-återställningstoken för %s",
-                row.email,
+                mask_hash(hash_value(row.email)),
             )
             return False
 
-        conn.execute(
-            update(supervisors_table)
-            .where(supervisors_table.c.email == row.email)
-            .values(password=hash_password(new_password))
-        )
-        conn.execute(
+        lock_supervisor_account_writes(conn, row.email)
+        active = conn.scalar(select(supervisors_table.c.id).where(
+            supervisors_table.c.email == row.email, supervisors_table.c.blocked.is_(False),
+        ))
+        if active is None:
+            return False
+        claimed = conn.execute(
             update(supervisor_password_resets_table)
-            .where(supervisor_password_resets_table.c.token_hash == token_hash)
+            .where(
+                supervisor_password_resets_table.c.token_hash == token_hash,
+                supervisor_password_resets_table.c.used_at.is_(None),
+            )
             .values(used_at=now)
         )
+        if not claimed.rowcount:
+            return False
+        conn.execute(update(supervisors_table).where(supervisors_table.c.id == active).values(
+            password=hash_password(new_password), session_version=secrets.token_urlsafe(24),
+        ))
 
-    logger.info("Lösenord återställt för företagskonto %s", row.email)
+    logger.info("Lösenord återställt för företagskonto %s", mask_hash(hash_value(row.email)))
     return True

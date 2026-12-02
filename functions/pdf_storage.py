@@ -13,7 +13,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import StaticPool
 
-from functions.database import user_pdfs_table, get_engine
+from functions.database import certificate_imports_table, user_pdfs_table, get_engine
 from functions.hashing import _hash_personnummer, _is_valid_hash
 from functions.logging import configure_module_logger, mask_hash
 
@@ -25,6 +25,14 @@ _shared_sqlite_pdf_lock = Lock()
 class DuplicatePdfFilenameError(ValueError):
     def __init__(self) -> None:
         super().__init__("Det finns redan ett intyg med det här filnamnet.")
+
+
+class PdfNotFound(LookupError):
+    pass
+
+
+class PdfVersionConflict(ValueError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -92,6 +100,50 @@ def check_pdf_filenames_available(
 ) -> None:
     with pdf_read_connection() as conn:
         _check_filenames_available(conn, personnummer_hash, filenames)
+
+
+def replace_pdf_content(
+    conn: Connection,
+    personnummer_hash: str,
+    pdf_id: int,
+    content: bytes,
+    *,
+    import_id: str | None,
+    expected_version: int | None,
+) -> int | None:
+    # Lås intyget under kontrollen och spara importversion och PDF i samma transaktion.
+    lock_pdf_writes(conn, personnummer_hash)
+    version = None
+    if import_id is not None:
+        version = conn.scalar(
+            select(certificate_imports_table.c.version).where(
+                certificate_imports_table.c.id == import_id,
+                certificate_imports_table.c.pdf_id == pdf_id,
+            )
+        )
+        if version is None or version != expected_version:
+            raise PdfVersionConflict("Intygets version stämmer inte. Hämta aktuell version.")
+
+    replaced = conn.execute(
+        update(user_pdfs_table)
+        .where(
+            user_pdfs_table.c.id == pdf_id,
+            user_pdfs_table.c.personnummer == personnummer_hash,
+            user_pdfs_table.c.internal_import_id == import_id,
+        )
+        .values(content=content)
+    )
+    if replaced.rowcount != 1:
+        raise PdfNotFound("Intyget finns inte kvar.")
+
+    if version is not None:
+        version += 1
+        conn.execute(
+            update(certificate_imports_table)
+            .where(certificate_imports_table.c.id == import_id)
+            .values(version=version)
+        )
+    return version
 
 
 def _serialize_categories(categories: Sequence[str] | None) -> str:

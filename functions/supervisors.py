@@ -6,9 +6,11 @@ import os
 import secrets
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import delete, func, insert, or_, select, update
+from sqlalchemy import Connection, delete, func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
+from functions.admin import log_admin_action
+from functions.companies import create_unlinked_pending_supervisor, lock_supervisor_account_writes
 from functions.database import (
     companies_table,
     company_users_table,
@@ -25,12 +27,15 @@ from functions.hashing import (
     _is_valid_hash,
     email_lookup_values,
     hash_password,
+    hash_value,
     normalize_email,
     normalize_email_reference,
     validate_orgnr,
     verify_password,
 )
 from functions.logging import configure_module_logger, mask_email_reference, mask_hash
+from functions.link_request_history import close_supervisor_link_requests
+from functions.private_account_lock import lock_private_account_writes
 from functions.requests import as_bool
 
 
@@ -54,40 +59,10 @@ def _email_reference_values(value: str) -> tuple[str, ...]:
 def admin_create_supervisor(email: str, name: str) -> bool:
     # Create a pending supervisor that needs to activate the account.
     normalized_email = normalize_email(email)
-    email_values = email_lookup_values(normalized_email)
     try:
         with get_engine().begin() as conn:
-            existing_supervisor = conn.execute(
-                select(supervisors_table.c.id).where(supervisors_table.c.email.in_(email_values))
-            ).first()
-            if existing_supervisor:
-                logger.warning(
-                    "Supervisor %s already exists",
-                    mask_email_reference(normalized_email),
-                )
-                return False
-
-            existing_pending = conn.execute(
-                select(pending_supervisors_table.c.id).where(
-                    pending_supervisors_table.c.email.in_(email_values)
-                )
-            ).first()
-            if existing_pending:
-                logger.warning(
-                    "Pending supervisor already exists for %s",
-                    mask_email_reference(normalized_email),
-                )
-                return False
-
-            conn.execute(
-                insert(pending_supervisors_table).values(
-                    email=normalized_email,
-                    name=name,
-                    activation_token=_new_activation_token(),
-                    created_at=func.now(),
-                )
-            )
-    except IntegrityError:
+            create_unlinked_pending_supervisor(conn, normalized_email, name)
+    except (IntegrityError, ValueError):
         logger.warning(
             "Pending supervisor already exists or was created concurrently for %s",
             mask_email_reference(normalized_email),
@@ -98,28 +73,39 @@ def admin_create_supervisor(email: str, name: str) -> bool:
     return True
 
 
-def ensure_pending_supervisor_activation_token(email: str) -> str:
+def ensure_pending_supervisor_activation_token(
+    email: str, *, admin: str | None = None, membership_id: int | None = None
+) -> str:
     normalized_email = normalize_email(email)
     email_values = email_lookup_values(normalized_email)
 
     with get_engine().begin() as conn:
+        lock_supervisor_account_writes(conn, normalized_email)
         row = conn.execute(
             select(
                 pending_supervisors_table.c.id,
                 pending_supervisors_table.c.activation_token,
-            ).where(pending_supervisors_table.c.email.in_(email_values))
+            ).where(
+                pending_supervisors_table.c.email.in_(email_values),
+                pending_supervisors_table.c.blocked.is_(False),
+            )
         ).first()
         if not row:
             raise ValueError("Företagskontot väntar inte på aktivering.")
-        if row.activation_token:
-            return row.activation_token
-
-        activation_token = _new_activation_token()
-        conn.execute(
-            update(pending_supervisors_table)
-            .where(pending_supervisors_table.c.id == row.id)
-            .values(activation_token=activation_token)
-        )
+        activation_token = row.activation_token
+        if not activation_token:
+            activation_token = _new_activation_token()
+            conn.execute(
+                update(pending_supervisors_table)
+                .where(pending_supervisors_table.c.id == row.id)
+                .values(activation_token=activation_token)
+            )
+        if admin is not None:
+            target = (
+                f"företagskonto_id={membership_id}" if membership_id is not None
+                else f"konto=vantande-foretagskonto:{row.id}"
+            )
+            log_admin_action(admin, "begärde nytt företagsaktiveringsmejl", target, conn=conn)
 
     return activation_token
 
@@ -132,7 +118,8 @@ def get_pending_supervisor_email_by_token(activation_token: str) -> Optional[str
     with get_engine().connect() as conn:
         row = conn.execute(
             select(pending_supervisors_table.c.email).where(
-                pending_supervisors_table.c.activation_token == token
+                pending_supervisors_table.c.activation_token == token,
+                pending_supervisors_table.c.blocked.is_(False),
             )
         ).first()
     return row.email if row else None
@@ -162,6 +149,7 @@ def supervisor_activate_account(email_hash: str, password: str) -> bool:
     email_values = _email_reference_values(email_hash)
     try:
         with get_engine().begin() as conn:
+            lock_supervisor_account_writes(conn, email_hash)
             existing = conn.execute(
                 select(supervisors_table.c.id).where(supervisors_table.c.email.in_(email_values))
             ).first()
@@ -176,7 +164,10 @@ def supervisor_activate_account(email_hash: str, password: str) -> bool:
                 select(
                     pending_supervisors_table.c.email,
                     pending_supervisors_table.c.name,
-                ).where(pending_supervisors_table.c.email.in_(email_values))
+                ).where(
+                    pending_supervisors_table.c.email.in_(email_values),
+                    pending_supervisors_table.c.blocked.is_(False),
+                )
             ).first()
             if not row:
                 logger.warning(
@@ -227,7 +218,9 @@ def verify_supervisor_credentials(email: str, password: str) -> bool:
         return False
     with get_engine().connect() as conn:
         row = conn.execute(
-            select(supervisors_table.c.password).where(supervisors_table.c.email.in_(email_values))
+            select(supervisors_table.c.password).where(
+                supervisors_table.c.email.in_(email_values), supervisors_table.c.blocked.is_(False)
+            )
         ).first()
     if not row:
         return False
@@ -235,41 +228,36 @@ def verify_supervisor_credentials(email: str, password: str) -> bool:
 
 
 def get_supervisor_login_details_for_orgnr(
-    orgnr: str,
+    orgnr: str, *, email: str | None = None,
 ) -> Optional[Dict[str, str]]:
     # Hämta inloggningsuppgifter för ett företagskonto via organisationsnummer.
     normalized_orgnr = validate_orgnr(orgnr)
-
     with get_engine().connect() as conn:
-        rows = conn.execute(
-            select(
-                company_users_table.c.email,
-                company_users_table.c.name,
-                company_users_table.c.updated_at,
-                company_users_table.c.id,
-            )
-            .select_from(
-                company_users_table.join(
-                    companies_table,
-                    company_users_table.c.company_id == companies_table.c.id,
-                )
-            )
-            .where(
-                companies_table.c.orgnr == normalized_orgnr,
-                company_users_table.c.role == "foretagskonto",
-            )
-            .order_by(
-                company_users_table.c.updated_at.desc(),
-                company_users_table.c.id.desc(),
-            )
-        ).fetchall()
+        return _get_supervisor_login_details(conn, normalized_orgnr, email=email)
 
-    if not rows:
-        return None
+
+def _get_supervisor_login_details(
+    conn: Connection, orgnr: str, *, email: str | None = None, lock_accounts: bool = False
+) -> Optional[Dict[str, str]]:
+    query = (
+        select(company_users_table.c.email, company_users_table.c.name)
+        .join(companies_table, company_users_table.c.company_id == companies_table.c.id)
+        .where(
+            companies_table.c.orgnr == orgnr,
+            company_users_table.c.role == "foretagskonto",
+        )
+        .order_by(company_users_table.c.updated_at.desc(), company_users_table.c.id.desc())
+    )
+    if email:
+        query = query.where(company_users_table.c.email.in_(email_lookup_values(email)))
+    else:
+        query = query.where(company_users_table.c.requires_login_email.is_(False))
+    if lock_accounts:
+        query = query.with_for_update(of=company_users_table)
 
     candidates: list[tuple[str, tuple[str, ...], str]] = []
     email_references: list[str] = []
-    for row in rows:
+    for row in conn.execute(query):
         mapping = row._mapping
         stored_email = (mapping["email"] or "").strip()
         try:
@@ -285,28 +273,60 @@ def get_supervisor_login_details_for_orgnr(
     if not email_references:
         return None
 
-    with get_engine().connect() as conn:
-        supervisor_rows = conn.execute(
-            select(supervisors_table.c.email, supervisors_table.c.name).where(
-                supervisors_table.c.email.in_(email_references)
-            )
-        ).fetchall()
-
-    names_by_reference = {row.email: row.name for row in supervisor_rows}
+    supervisor_query = select(
+        supervisors_table.c.email, supervisors_table.c.name, supervisors_table.c.session_version
+    ).where(
+        supervisors_table.c.email.in_(email_references), supervisors_table.c.blocked.is_(False)
+    )
+    active_accounts = {row.email: row for row in conn.execute(supervisor_query)}
 
     for normalized_email, lookup_values, fallback_name in candidates:
         for email_reference in lookup_values:
-            supervisor_name = names_by_reference.get(email_reference)
-            if supervisor_name is None:
+            active = active_accounts.get(email_reference)
+            if active is None:
                 continue
             return {
                 "email": normalized_email,
                 "email_hash": email_reference,
-                "name": supervisor_name or fallback_name,
-                "orgnr": normalized_orgnr,
+                "name": active.name or fallback_name,
+                "orgnr": orgnr,
+                "session_version": active.session_version,
             }
 
     return None
+
+
+def get_supervisor_session_state(
+    email_reference: str, orgnr: str | None = None
+) -> tuple[str, str] | None:
+    try:
+        references = _email_reference_values(email_reference)
+    except ValueError:
+        return None
+    with get_engine().connect() as conn:
+        row = conn.execute(
+            select(supervisors_table.c.name, supervisors_table.c.session_version).where(
+                supervisors_table.c.email.in_(references), supervisors_table.c.blocked.is_(False)
+            )
+        ).first()
+        if row is None:
+            return None
+        if orgnr:
+            memberships = conn.scalars(
+                select(company_users_table.c.email)
+                .join(companies_table, company_users_table.c.company_id == companies_table.c.id)
+                .where(companies_table.c.orgnr == orgnr, company_users_table.c.role == "foretagskonto")
+            )
+            references_set = set(references)
+            for membership in memberships:
+                try:
+                    if references_set.intersection(_email_reference_values(membership)):
+                        break
+                except ValueError:
+                    continue
+            else:
+                return None
+    return row.name, row.session_version
 
 
 def get_supervisor_name_by_hash(email_hash: str) -> Optional[str]:
@@ -579,8 +599,12 @@ def create_supervisor_link_request(
     pnr_hash = _hash_personnummer(personnummer)
 
     with get_engine().begin() as conn:
+        lock_private_account_writes(conn, pnr_hash)
+        lock_supervisor_account_writes(conn, supervisor_email_hash)
         supervisor_row = conn.execute(
-            select(supervisors_table.c.email).where(supervisors_table.c.email.in_(email_values))
+            select(supervisors_table.c.email).where(
+                supervisors_table.c.email.in_(email_values), supervisors_table.c.blocked.is_(False)
+            )
         ).first()
         if not supervisor_row:
             logger.warning(
@@ -646,6 +670,8 @@ def user_accept_link_request(personnummer_hash: str, supervisor_email_hash: str)
         return False
 
     with get_engine().begin() as conn:
+        lock_private_account_writes(conn, personnummer_hash)
+        lock_supervisor_account_writes(conn, supervisor_email_hash)
         request_row = conn.execute(
             select(
                 supervisor_link_requests_table.c.id,
@@ -658,9 +684,17 @@ def user_accept_link_request(personnummer_hash: str, supervisor_email_hash: str)
         if not request_row:
             return False
 
+        closed = close_supervisor_link_requests(
+            conn,
+            supervisor_link_requests_table.c.id == request_row.id,
+            status="approved",
+            actor="Standardkonto",
+        )
+        if not closed:
+            return False
         existing_connection = conn.execute(
             select(supervisor_connections_table.c.id).where(
-                supervisor_connections_table.c.supervisor_email == request_row.supervisor_email,
+                supervisor_connections_table.c.supervisor_email.in_(email_values),
                 supervisor_connections_table.c.user_personnummer == personnummer_hash,
             )
         ).first()
@@ -673,11 +707,6 @@ def user_accept_link_request(personnummer_hash: str, supervisor_email_hash: str)
                 )
             )
 
-        conn.execute(
-            delete(supervisor_link_requests_table).where(
-                supervisor_link_requests_table.c.id == request_row.id
-            )
-        )
     return True
 
 
@@ -692,13 +721,15 @@ def user_reject_link_request(personnummer_hash: str, supervisor_email_hash: str)
         logger.warning("Avvisade ogiltig e-postreferens")
         return False
     with get_engine().begin() as conn:
-        result = conn.execute(
-            delete(supervisor_link_requests_table).where(
-                supervisor_link_requests_table.c.supervisor_email.in_(email_values),
-                supervisor_link_requests_table.c.user_personnummer == personnummer_hash,
-            )
+        lock_private_account_writes(conn, personnummer_hash)
+        result = close_supervisor_link_requests(
+            conn,
+            supervisor_link_requests_table.c.supervisor_email.in_(email_values),
+            supervisor_link_requests_table.c.user_personnummer == personnummer_hash,
+            status="rejected",
+            actor="Standardkonto",
         )
-    return result.rowcount > 0
+    return result > 0
 
 
 def user_remove_supervisor_connection(personnummer_hash: str, supervisor_email_hash: str) -> bool:
@@ -722,20 +753,23 @@ def user_remove_supervisor_connection(personnummer_hash: str, supervisor_email_h
 
 
 def admin_link_supervisor_to_user(
-    orgnr: str, personnummer: str
+    orgnr: str, personnummer: str, *, admin: str | None = None, reason: str = "",
 ) -> tuple[bool, str, Optional[str]]:
     # Create a connection between a supervisor and a user.
-    details = get_supervisor_login_details_for_orgnr(orgnr)
-    if not details:
-        logger.warning("Supervisor not found for orgnr %s", orgnr)
-        return False, "missing_supervisor", None
-    email_hash = details["email_hash"]
-    email_values = _email_reference_values(email_hash)
+    normalized_orgnr = validate_orgnr(orgnr)
     pnr_hash = _hash_personnummer(personnummer)
 
     with get_engine().begin() as conn:
+        lock_private_account_writes(conn, pnr_hash)
+        details = _get_supervisor_login_details(conn, normalized_orgnr, lock_accounts=True)
+        if not details:
+            return False, "missing_supervisor", None
+        email_hash = details["email_hash"]
+        email_values = _email_reference_values(details["email"])
         user_row = conn.execute(
-            select(users_table.c.id).where(users_table.c.personnummer == pnr_hash)
+            select(users_table.c.id).where(
+                users_table.c.personnummer == pnr_hash, users_table.c.blocked.is_(False)
+            )
         ).first()
         if not user_row:
             logger.warning(
@@ -766,12 +800,18 @@ def admin_link_supervisor_to_user(
                 created_at=func.now(),
             )
         )
-        conn.execute(
-            delete(supervisor_link_requests_table).where(
-                supervisor_link_requests_table.c.supervisor_email.in_(email_values),
-                supervisor_link_requests_table.c.user_personnummer == pnr_hash,
-            )
+        close_supervisor_link_requests(
+            conn,
+            supervisor_link_requests_table.c.supervisor_email.in_(email_values),
+            supervisor_link_requests_table.c.user_personnummer == pnr_hash,
+            status="approved", actor=admin or "Administration",
         )
+        if admin:
+            log_admin_action(
+                admin, "kopplade företagskonto",
+                f"standardkonto_id={user_row.id}, org_ref={mask_hash(hash_value(normalized_orgnr))}, motivering={reason}",
+                conn=conn,
+            )
 
     logger.info(
         "Supervisor %s connected to user %s",
@@ -779,6 +819,99 @@ def admin_link_supervisor_to_user(
         mask_hash(pnr_hash),
     )
     return True, "created", email_hash
+
+
+def admin_move_supervisor_connection(
+    from_orgnr: str, to_orgnr: str, personnummer: str, *, admin: str, reason: str = "",
+) -> str:
+    source_orgnr = validate_orgnr(from_orgnr)
+    target_orgnr = validate_orgnr(to_orgnr)
+    if source_orgnr == target_orgnr:
+        return "exists"
+    personnummer_hash = _hash_personnummer(personnummer)
+    with get_engine().begin() as conn:
+        lock_private_account_writes(conn, personnummer_hash)
+        accounts = {
+            orgnr: _get_supervisor_login_details(conn, orgnr, lock_accounts=True)
+            for orgnr in sorted((source_orgnr, target_orgnr))
+        }
+        source = accounts[source_orgnr]
+        target = accounts[target_orgnr]
+        if source is None or target is None:
+            return "missing_supervisor"
+
+        user_id = conn.scalar(
+            select(users_table.c.id).where(users_table.c.personnummer == personnummer_hash)
+        )
+        if user_id is None:
+            return "missing_user"
+        source_references = _email_reference_values(source["email"])
+        target_references = _email_reference_values(target["email"])
+        user_connections = supervisor_connections_table.c.user_personnummer == personnummer_hash
+        existing_target = conn.scalar(
+            select(supervisor_connections_table.c.id).where(
+                user_connections,
+                supervisor_connections_table.c.supervisor_email.in_(target_references),
+            )
+        )
+        if existing_target is not None:
+            return "exists"
+
+        removed = conn.execute(
+            delete(supervisor_connections_table).where(
+                user_connections,
+                supervisor_connections_table.c.supervisor_email.in_(source_references),
+            )
+        )
+        if not removed.rowcount:
+            return "missing_connection"
+
+        conn.execute(
+            insert(supervisor_connections_table).values(
+                supervisor_email=target["email_hash"],
+                user_personnummer=personnummer_hash,
+                created_at=func.now(),
+            )
+        )
+        close_supervisor_link_requests(
+            conn,
+            supervisor_link_requests_table.c.supervisor_email.in_(target_references),
+            supervisor_link_requests_table.c.user_personnummer == personnummer_hash,
+            status="approved",
+            actor=admin,
+        )
+        log_admin_action(
+            admin,
+            "ändrade företagskoppling",
+            f"standardkonto_id={user_id}, "
+            f"från_org_ref={mask_hash(hash_value(source_orgnr))}, "
+                f"till_org_ref={mask_hash(hash_value(target_orgnr))}, motivering={reason}",
+            conn=conn,
+        )
+    return "changed"
+
+
+def admin_unlink_supervisor_from_user(orgnr: str, identity: str, *, admin: str, reason: str) -> str:
+    normalized_orgnr = validate_orgnr(orgnr)
+    if not _is_valid_hash(identity):
+        raise ValueError("Standardkontots identitet är ogiltig.")
+    with get_engine().begin() as conn:
+        lock_private_account_writes(conn, identity)
+        account = _get_supervisor_login_details(conn, normalized_orgnr, lock_accounts=True)
+        if account is None:
+            return "missing_supervisor"
+        result = conn.execute(supervisor_connections_table.delete().where(
+            supervisor_connections_table.c.supervisor_email.in_(_email_reference_values(account["email"])),
+            supervisor_connections_table.c.user_personnummer == identity,
+        ))
+        if not result.rowcount:
+            return "missing_connection"
+        log_admin_action(
+            admin, "tog bort företagskoppling",
+            f"standardkonto_ref={mask_hash(identity)}, org_ref={mask_hash(hash_value(normalized_orgnr))}, motivering={reason}",
+            conn=conn,
+        )
+    return "removed"
 
 
 def get_supervisor_overview(email_hash: str) -> Optional[Dict[str, Any]]:
@@ -798,6 +931,7 @@ def get_supervisor_overview(email_hash: str) -> Optional[Dict[str, Any]]:
 
         connections = conn.execute(
             select(
+                supervisor_connections_table.c.id.label("connection_id"),
                 supervisor_connections_table.c.user_personnummer,
                 users_table.c.username,
             )
@@ -816,6 +950,7 @@ def get_supervisor_overview(email_hash: str) -> Optional[Dict[str, Any]]:
             "email_hash": supervisor_row.email,
             "connections": [
                 {
+                    "id": row.connection_id,
                     "personnummer_hash": row.user_personnummer,
                     "username": row.username,
                 }
@@ -825,7 +960,7 @@ def get_supervisor_overview(email_hash: str) -> Optional[Dict[str, Any]]:
 
 
 def admin_delete_supervisor_account(
-    orgnr: str,
+    orgnr: str, *, admin: str | None = None,
 ) -> tuple[bool, dict[str, int], str]:
     # Remove a supervisor account and related records based on orgnr.
     normalized_orgnr = validate_orgnr(orgnr)
@@ -839,6 +974,11 @@ def admin_delete_supervisor_account(
         "companies": 0,
     }
     with get_engine().begin() as conn:
+        company = conn.scalar(select(companies_table.c.id).where(
+            companies_table.c.orgnr == normalized_orgnr,
+        ).with_for_update())
+        if company is None:
+            return False, summary, normalized_orgnr
         rows = conn.execute(
             select(company_users_table.c.email, company_users_table.c.company_id)
             .select_from(
@@ -851,18 +991,37 @@ def admin_delete_supervisor_account(
                 companies_table.c.orgnr == normalized_orgnr,
                 company_users_table.c.role == "foretagskonto",
             )
+            .order_by(company_users_table.c.id)
+            .with_for_update(of=company_users_table)
         ).fetchall()
 
         if not rows:
             return False, summary, normalized_orgnr
+        if admin and len(rows) > 1:
+            raise ValueError("Öppna företaget och välj vilket konto som ska raderas.")
 
         email_references: list[str] = []
         company_ids = {row.company_id for row in rows if row.company_id is not None}
+        lock_supervisor_account_writes(conn, *(row.email for row in rows))
         for row in rows:
             try:
                 email_references.extend(_email_reference_values(row.email))
             except ValueError:
                 continue
+
+        if admin and email_references:
+            known_references = set(email_references)
+            other_memberships = conn.scalars(select(company_users_table.c.email).where(
+                company_users_table.c.role == "foretagskonto",
+                (company_users_table.c.company_id.is_(None)) | (company_users_table.c.company_id.not_in(company_ids)),
+            ))
+            for other_email in other_memberships:
+                try:
+                    other_references = _email_reference_values(other_email)
+                except ValueError:
+                    continue
+                if known_references.intersection(other_references):
+                    raise ValueError("E-postreferensen tillhör flera företagskonton och måste utredas först.")
 
         if company_ids:
             summary["company_users"] = (
@@ -931,5 +1090,11 @@ def admin_delete_supervisor_account(
                     or 0
                 )
 
-    logger.info("Admin raderade företagskonto för %s", normalized_orgnr)
+        if admin:
+            log_admin_action(
+                admin, "raderade företagskonto", f"org_ref={mask_hash(hash_value(normalized_orgnr))}",
+                conn=conn,
+            )
+
+    logger.info("Admin raderade företagskonto för %s", mask_hash(hash_value(normalized_orgnr)))
     return True, summary, normalized_orgnr

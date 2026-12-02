@@ -1,0 +1,35 @@
+<details class="panel" id="ladda-upp">
+  <summary>Ladda upp intyg</summary>
+  <p>Ange mottagarens uppgifter. Om standardkontot saknas skapas det tillsammans med intygen.</p>
+  <form id="adminForm" autocomplete="off" enctype="multipart/form-data" method="post" action="{{ url_for('admin.admin_upload_certificates') }}">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <input type="hidden" name="visa_intyg" value="1">
+    <div class="certificate-filters">
+      <label>Mottagarens namn <input id="username" name="username" type="text" required maxlength="200"></label>
+      <label>E-postadress <input id="email" name="email" type="email" required maxlength="254"></label>
+      <label>Personnummer <input id="personnummer" name="personnummer" type="text" required placeholder="ÅÅMMDDXXXX" data-personnummer-target="true"></label>
+      <label>PDF-filer <input id="pdf" name="pdf" type="file" accept="application/pdf,.pdf" multiple required aria-describedby="certificate-upload-size"></label>
+    </div>
+    <p id="certificate-upload-size">Högst 50 MB per uppladdning.</p>
+    <fieldset id="fileCategoryGroup" hidden>
+      <legend>Kategori för varje fil</legend>
+      <div id="fileCategoryList" class="certificate-filters"></div>
+    </fieldset>
+    <template id="fileCategoryTemplate">
+      <label class="file-category-item">
+        <span class="file-name"></span>
+        <select class="file-category-select" required>
+          <option value="">Välj kategori</option>
+          {% for slug, label in upload_categories %}<option value="{{ slug }}">{{ label }}</option>{% endfor %}
+        </select>
+      </label>
+    </template>
+    <button id="submitBtn" type="submit" class="btn">Ladda upp intyg</button>
+    <div id="progressContainer" class="progress-container" style="display:none" role="status">
+      <div id="progressBar" class="progress-bar" aria-hidden="true"></div>
+      <p class="progress-text">Skannar och sparar intygen…</p>
+    </div>
+    <p id="result" class="message" style="display:none" aria-live="polite"></p>
+  </form>
+</details>
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

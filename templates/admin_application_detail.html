@@ -1,0 +1,106 @@
+{% extends 'admin_base.html' %}
+{% block title %}Ansökan {{ application.id }}{% endblock %}
+{% block content %}
+<a class="btn-link" href="{{ url_for('admin.admin_applications') }}">Till ansökningar</a>
+<h1>{{ application.name }}</h1>
+<p>Ansökan {{ application.id }} · {{ account_type_labels.get(application.account_type, 'Okänd kontotyp') }}</p>
+{% if error %}<p class="admin-feedback admin-feedback-error" role="alert">{{ error }}</p>{% endif %}
+
+<section class="panel" aria-labelledby="application-details-title">
+    <h2 id="application-details-title">Ansökningsuppgifter</h2>
+    <dl class="application-detail">
+        <div><dt>Status</dt><dd><span class="status-badge badge-{{ application.status }}">{{ status_labels.get(application.status, 'Okänd') }}</span></dd></div>
+        <div><dt>E-post</dt><dd>{{ application.email }}</dd></div>
+        <div><dt>Inskickad</dt><dd>{{ application.created_label or '–' }}</dd></div>
+        <div><dt>Senast uppdaterad</dt><dd>{{ application.updated_label or '–' }}</dd></div>
+        {% if application.account_type == 'standard' %}
+        <div><dt>Personnummer</dt><dd>{{ 'Registrerat' if application.has_personnummer else 'Saknas' }}</dd></div>
+        {% endif %}
+        {% if application.account_type == 'foretagskonto' or application.company_name or application.orgnr_normalized %}
+        <div><dt>Organisationsnummer</dt><dd>{{ application.orgnr_normalized or '–' }}</dd></div>
+        <div><dt>Företagsnamn</dt><dd>{{ application.company_name or '–' }}</dd></div>
+        <div><dt>Fakturaadress</dt><dd>{{ application.invoice_address or '–' }}</dd></div>
+        <div><dt>Fakturakontakt</dt><dd>{{ application.invoice_contact or '–' }}</dd></div>
+        <div><dt>Fakturamärkning</dt><dd>{{ application.invoice_reference or '–' }}</dd></div>
+        {% endif %}
+        <div><dt>Kommentar</dt><dd>{{ application.comment or '–' }}</dd></div>
+    </dl>
+</section>
+
+{% if application.status == 'pending' %}
+<details class="panel"{% if error and submitted_action == 'edit' %} open{% endif %}>
+    <summary>Komplettera uppgifter</summary>
+    <form method="post" class="admin-form" autocomplete="off">
+        <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+        <input type="hidden" name="revision" value="{{ application.revision }}">
+        <label for="applicantName">Namn</label>
+        <input id="applicantName" name="name" value="{{ form_values.get('name', application.name) }}" required maxlength="255">
+        <label for="applicantEmail">E-post</label>
+        <input id="applicantEmail" name="email" type="email" value="{{ form_values.get('email', application.email) }}" required maxlength="254">
+        {% if application.account_type == 'standard' %}
+        <label for="applicantIdentity">Ersätt eller komplettera personnummer</label>
+        <input id="applicantIdentity" name="personnummer" inputmode="numeric" maxlength="16" autocomplete="off" aria-describedby="applicantIdentityHelp">
+        <small id="applicantIdentityHelp">Lämna tomt för att behålla nuvarande uppgift.</small>
+        {% else %}
+        <label for="applicantOrg">Organisationsnummer</label>
+        <input id="applicantOrg" name="orgnr_normalized" value="{{ form_values.get('orgnr_normalized', application.orgnr_normalized) }}" inputmode="numeric" required maxlength="16">
+        <label for="applicantCompany">Företagsnamn</label>
+        <input id="applicantCompany" name="company_name" value="{{ form_values.get('company_name', application.company_name) }}" required maxlength="255">
+        <label for="applicantInvoiceAddress">Fakturaadress</label>
+        <textarea id="applicantInvoiceAddress" name="invoice_address" rows="3" required maxlength="1000">{{ form_values.get('invoice_address', application.invoice_address or '') }}</textarea>
+        <label for="applicantInvoiceContact">Fakturakontakt</label>
+        <input id="applicantInvoiceContact" name="invoice_contact" value="{{ form_values.get('invoice_contact', application.invoice_contact or '') }}" required maxlength="255">
+        <label for="applicantInvoiceReference">Fakturamärkning</label>
+        <input id="applicantInvoiceReference" name="invoice_reference" value="{{ form_values.get('invoice_reference', application.invoice_reference or '') }}" required maxlength="255">
+        {% endif %}
+        <label for="applicantComment">Kommentar</label>
+        <textarea id="applicantComment" name="comment" rows="3" maxlength="2000">{{ form_values.get('comment', application.comment or '') }}</textarea>
+        <button class="btn" type="submit" name="action" value="edit">Spara uppgifter</button>
+    </form>
+</details>
+
+<section class="panel" aria-labelledby="application-decision-title">
+    <h2 id="application-decision-title">Fatta beslut</h2>
+    {% if application.decision_reason %}<p>{{ application.decision_reason }}</p>{% endif %}
+    <form method="post" class="admin-form">
+        <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+        <input type="hidden" name="revision" value="{{ application.revision }}">
+        <label for="decisionReason">Motivering</label>
+        <textarea id="decisionReason" name="reason" rows="3" maxlength="1000" aria-describedby="decisionHelp">{{ submitted_reason }}</textarea>
+        <small id="decisionHelp">Vid avslag skickas motiveringen till den sökande.</small>
+        <label class="admin-check"><input type="checkbox" name="confirm" value="yes" required> Jag har granskat uppgifterna och bekräftar beslutet.</label>
+        <div class="button-row">
+            <button type="submit" class="btn" name="action" value="approved">Godkänn ansökan</button>
+            <button type="submit" class="btn btn-danger" name="action" value="rejected">Avslå ansökan</button>
+        </div>
+    </form>
+</section>
+{% else %}
+<section class="panel" aria-labelledby="application-history-title">
+    <h2 id="application-history-title">Beslut</h2>
+    <dl class="application-detail">
+        <div><dt>Handläggare</dt><dd>{{ application.reviewed_by or '–' }}</dd></div>
+        <div><dt>Beslutsdatum</dt><dd>{{ application.reviewed_label or '–' }}</dd></div>
+        <div><dt>Motivering</dt><dd>{{ application.decision_reason or '–' }}</dd></div>
+        <div>
+            <dt>Senaste e-postutskick</dt>
+            <dd>
+                {% if email_delivery %}
+                {{ email_delivery.status }}{% if email_delivery.time %} · {{ email_delivery.time }}{% endif %}
+                {% if email_delivery.error %}<br>{{ email_delivery.error }}{% endif %}
+                {% else %}
+                Status saknas
+                {% endif %}
+            </dd>
+        </div>
+    </dl>
+    {% if can_resend %}
+    <form method="post">
+        <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+        <button class="btn btn-secondary" type="submit" name="action" value="resend">Skicka aktiveringsmejl igen</button>
+    </form>
+    {% endif %}
+</section>
+{% endif %}
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

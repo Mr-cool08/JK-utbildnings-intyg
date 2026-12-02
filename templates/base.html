@@ -46,7 +46,7 @@
     gtag('config', 'G-EHG218KKPZ');
     </script>
     {% endif %}
-    
+
     <link rel="icon" type="image/x-icon" href="{{ url_for('favicon') }}">
     <meta charset="UTF-8">
     <title>{% block title %}Utbildningsintyg{% endblock %}</title>
@@ -193,7 +193,7 @@
                     </p>
                     <div class="footer-contact">
                         <span class="footer-label">Kontakt</span>
-                        <a href="mailto:support@utbildningsintyg.se">support@utbildningsintyg.se</a>
+                        <a href="mailto:{{ support_email() }}">{{ support_email() }}</a>
                     </div>
                 </div>
                 <div class="footer-columns">
@@ -213,7 +213,7 @@
                             <li><a href="/dashboard">Mina intyg</a></li>
                             <li><a href="/foretagskonto">Företagskonto</a></li>
                             <li><a href="https://stats.uptimerobot.com/m20FjS9BDu">Status</a></li>
-                            <li><a href="mailto:support@utbildningsintyg.se">Kontakta oss</a></li>
+                            <li><a href="mailto:{{ support_email() }}">Kontakta oss</a></li>
                         </ul>
                     </div>
                     <div class="footer-links">

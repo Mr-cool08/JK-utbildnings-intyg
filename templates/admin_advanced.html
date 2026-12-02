@@ -1,67 +1,67 @@
 <!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->
-{% extends 'base.html' %}
-{% block title %}Admin — Avancerad databasredigerare{% endblock %}
+{% extends 'admin_base.html' %}
+{% block title %}Avancerat · Administration{% endblock %}
 {% block content %}
-<h1>Avancerad databasredigerare</h1>
-<p>Här kan du läsa, skapa, uppdatera och ta bort poster i databasen. Alla åtgärder loggas tillsammans med din administratörsidentitet.</p>
-
-<nav class="admin-nav" aria-label="Administrationsnavigering">
-    <a class="btn" href="{{ url_for('admin') }}">Start</a>
-    <a class="btn" href="{{ url_for('admin_accounts') }}">Konton &amp; återställning</a>
-    <a class="btn" href="{{ url_for('admin_certificates') }}">Intyg &amp; verifiering</a>
-    <a class="btn" href="{{ url_for('admin_company_accounts') }}">Företagskonton</a>
-    <a class="btn" href="{{ url_for('admin_applications') }}">Ansökningar</a>
-    <a class="btn" href="{{ url_for('admin_invoicing') }}">Fakturering</a>
-    <a class="btn" href="{{ url_for('admin_advanced') }}">Avancerade verktyg</a>
-    <a class="btn" href="{{ url_for('admin_guide') }}">Guide</a>
-</nav>
+<h1>Avancerat</h1>
+<p>Granska tabellposter och korrigera de fält som är tillgängliga för redigering. Ändringar sparas i revisionshistoriken.</p>
 
 <section class="panel">
-    <h2>Välj tabell</h2>
-    <form id="tableForm" class="inline-form">
-        <label for="tableSelect">Tabell</label>
-        <select id="tableSelect" name="table">
-            {% for name in tables %}
-            <option value="{{ name }}">{{ name }}</option>
-            {% endfor %}
-        </select>
-
-        <label for="searchInput">Sök</label>
-        <input id="searchInput" name="search" type="text" placeholder="Filtrera poster" />
-
-        <button type="submit" class="btn">Ladda poster</button>
+    <h2>Sök tabellposter</h2>
+    <form id="tableForm" class="admin-filters" method="post">
+        <div class="admin-field">
+            <label for="tableSelect">Tabell</label>
+            <select id="tableSelect" name="table">
+                {% for name, label in tables.items() %}
+                <option value="{{ name }}">{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="admin-field">
+            <label for="searchInput">Rad-ID eller text</label>
+            <input id="searchInput" name="search" type="text" maxlength="200" autocomplete="off">
+        </div>
+        <div class="admin-field">
+            <label for="sortSelect">Sortera efter</label>
+            <select id="sortSelect" name="sort">
+                <option value="id">Rad-ID</option>
+            </select>
+        </div>
+        <div class="admin-field">
+            <label for="directionSelect">Ordning</label>
+            <select id="directionSelect" name="direction">
+                <option value="asc">Stigande</option>
+                <option value="desc">Fallande</option>
+            </select>
+        </div>
+        <button type="submit" class="btn">Visa poster</button>
     </form>
 </section>
 
 <section class="panel">
     <h2>Poster</h2>
-    <p id="tableStatus" class="message" aria-live="polite">Välj en tabell för att se poster.</p>
-    <div id="tableContainer" class="responsive-table" hidden>
+    <p id="tableStatus" class="message" role="status">Laddar poster…</p>
+    <noscript><p>Aktivera JavaScript för att använda tabellvyn.</p></noscript>
+    <div id="tableContainer" class="responsive-table" tabindex="0" role="region" aria-label="Tabellposter" hidden>
         <table>
             <thead id="tableHead"></thead>
             <tbody id="tableBody"></tbody>
         </table>
     </div>
+    <nav id="tablePagination" class="button-row" aria-label="Sidindelning" hidden>
+        <button type="button" id="previousPage" class="btn btn-secondary" disabled>Föregående sida</button>
+        <button type="button" id="nextPage" class="btn btn-secondary" disabled>Nästa sida</button>
+    </nav>
 </section>
 
-<section class="panel">
-    <h2>Redigera post</h2>
-    <p>Ange fält och värden i JSON-format. Binära kolumner använder Base64-kodning.</p>
-    <form id="editorForm" class="stacked-form">
-        <label for="rowIdInput">Rad-ID</label>
-        <input id="rowIdInput" name="rowId" type="number" min="1" placeholder="ID" />
-
-        <label for="payloadInput">Data (JSON)</label>
-        <textarea id="payloadInput" name="payload" rows="6" placeholder='{"kolumn": "värde"}'></textarea>
-
-        <div class="button-row">
-            <button type="button" id="createBtn" class="btn btn-secondary">Skapa ny rad</button>
-            <button type="button" id="updateBtn" class="btn btn-secondary">Uppdatera rad</button>
-            <button type="button" id="deleteBtn" class="btn btn-danger">Ta bort rad</button>
-        </div>
-        <p id="editorMessage" class="message" aria-live="polite"></p>
+<section id="editorPanel" class="panel" aria-labelledby="editorTitle" hidden>
+    <h2 id="editorTitle" tabindex="-1"></h2>
+    <dl id="editorDetails" class="application-detail"></dl>
+    <form id="editorForm" class="admin-form" method="post" aria-labelledby="editorTitle">
+        <fieldset id="editorFields" class="stacked-form" aria-label="Redigerbara uppgifter"></fieldset>
+        <button type="submit" id="updateBtn" class="btn">Spara ändringar</button>
+        <p id="editorMessage" class="message" role="status" hidden></p>
     </form>
 </section>
 
-<script src="{{ url_for('static', filename='js/admin_advanced.js') }}"></script>
+<script src="{{ url_for('static', filename='js/admin_advanced.js') }}" defer></script>
 {% endblock %}

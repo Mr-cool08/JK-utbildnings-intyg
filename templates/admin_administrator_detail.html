@@ -1,0 +1,55 @@
+{% extends 'admin_base.html' %}
+{% block title %}{{ account.display_name }} · Administratör{% endblock %}
+{% block content %}
+<a href="{{ url_for('admin.admin_administrators') }}">Alla administratörer</a>
+<header class="admin-page-header">
+  <h1>{{ account.display_name }}</h1>
+  <span class="admin-status">{{ 'Aktivt' if account.active else 'Avaktiverat' }}</span>
+</header>
+{% if own_account %}<p>Det här är ditt administratörskonto.</p>{% endif %}
+{% if error %}<p role="alert" class="admin-feedback admin-feedback-error">{{ error }}</p>{% endif %}
+<section class="panel" aria-labelledby="administrator-profile-heading">
+  <h2 id="administrator-profile-heading">Kontouppgifter</h2>
+  <form method="post" class="admin-form">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <input type="hidden" name="revision" value="{{ account.revision }}">
+    <label>Användarnamn <input name="anvandarnamn" type="text" value="{{ account.username }}" maxlength="128" required></label>
+    <label>Visningsnamn <input name="visningsnamn" type="text" value="{{ account.display_name }}" maxlength="160" required></label>
+    <label>E-post <input name="epost" type="email" value="{{ account.email or '' }}" maxlength="254"{% if account.email %} required{% endif %}></label>
+    <p>När e-postadressen ändras avslutas kontots pågående sessioner.</p>
+    <button class="btn" type="submit" name="action" value="spara">Spara kontouppgifter</button>
+  </form>
+</section>
+
+{% if account.active %}
+<section class="panel" aria-labelledby="administrator-reset-heading">
+  <h2 id="administrator-reset-heading">Lösenordsåterställning</h2>
+  {% if account.email %}
+  <form method="post" class="admin-form" action="{{ url_for('admin.admin_request_password_reset', account_id=account.id) }}">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <label class="admin-check"><input name="bekrafta" type="checkbox" value="ja" required> Skicka återställningslänk till {{ account.email }}.</label>
+    <button class="btn" type="submit">Skicka återställningslänk</button>
+  </form>
+  {% else %}
+  <p>Registrera en e-postadress för att kunna skicka en återställningslänk.</p>
+  {% endif %}
+</section>
+{% endif %}
+
+<section class="panel" aria-labelledby="administrator-access-heading">
+  <h2 id="administrator-access-heading">Åtkomst till adminpanelen</h2>
+  <form method="post" class="admin-form">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <input type="hidden" name="revision" value="{{ account.revision }}">
+    {% if account.active %}
+    <p>Vid avaktivering avslutas kontots pågående sessioner. Revisionshistoriken finns kvar.</p>
+    <label class="admin-check"><input name="bekrafta" type="checkbox" value="ja" required> Bekräfta att {{ account.display_name }} ska förlora åtkomsten.</label>
+    <button class="btn btn-danger" type="submit" name="action" value="avaktivera">Avaktivera konto</button>
+    {% else %}
+    <label class="admin-check"><input name="bekrafta" type="checkbox" value="ja" required> Bekräfta att {{ account.display_name }} ska få tillbaka åtkomsten.</label>
+    <button class="btn" type="submit" name="action" value="ateraktivera">Återaktivera konto</button>
+    {% endif %}
+  </form>
+</section>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

@@ -1,0 +1,35 @@
+{% extends 'admin_base.html' %}
+{% block title %}Intygskategorier{% endblock %}
+{% block content %}
+<header class="admin-page-header"><h1>Intygskategorier</h1></header>
+{% if error %}<p class="admin-feedback admin-feedback-error" role="alert">{{ error }}</p>{% endif %}
+<section class="panel" aria-labelledby="category-list">
+  <h2 id="category-list">Kategorier</h2>
+  {% for category in categories %}
+  <details>
+    <summary>{{ category.label }} · {{ counts[category.slug] }} intyg{% if not category.active %} · Inaktiv{% endif %}</summary>
+    <form method="post" class="admin-form">
+      <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+      <input type="hidden" name="slug" value="{{ category.slug }}">
+      <label>Visningsnamn <input name="label" value="{{ category.label }}" maxlength="120" required></label>
+      <label>Sorteringsordning <input name="sort_order" type="number" value="{{ category.sort_order }}" min="1" max="9999" required></label>
+      <label class="admin-check"><input type="checkbox" name="active" value="yes"{% if category.active %} checked{% endif %}> Kan väljas på nya intyg</label>
+      <button class="btn" name="operation" value="update">Spara kategori</button>
+    </form>
+    {% if counts[category.slug] %}<a href="{{ url_for('admin.admin_certificates', kategori=category.slug) }}">Öppna intyg i kategorin</a>{% endif %}
+  </details>
+  {% endfor %}
+</section>
+<section class="panel" aria-labelledby="category-create">
+  <h2 id="category-create">Ny kategori</h2>
+  <form method="post" class="admin-form">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <label>Visningsnamn <input name="label" maxlength="120" required></label>
+    <label>Kategoriidentifierare <input name="slug" maxlength="80" pattern="[a-z0-9]+(?:-[a-z0-9]+)*" required></label>
+    <label>Sorteringsordning <input name="sort_order" type="number" value="{{ categories|length + 1 }}" min="1" max="9999" required></label>
+    <label class="admin-check"><input type="checkbox" name="active" value="yes" checked> Kan väljas på nya intyg</label>
+    <button class="btn" name="operation" value="create">Skapa kategori</button>
+  </form>
+</section>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

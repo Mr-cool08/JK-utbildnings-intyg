@@ -1,0 +1,31 @@
+{% extends 'admin_base.html' %}
+{% block title %}Datakvalitet{% endblock %}
+{% block content %}
+<header class="admin-page-header"><h1>Datakvalitet</h1></header>
+<section class="panel" aria-label="Datakvalitetskontroller">
+  {% set checks = [
+    ('Äldre e-postreferenser', issues.legacy, 'Konton med hashade e-postreferenser behöver en aktuell adress för att kunna få mejl.', url_for('admin.admin_accounts', status='aldre-epost'), 'Öppna berörda konton'),
+    ('Identitetskonflikter', issues.conflicts, 'Väntande standardkonton med samma identitet eller e-post som ett aktivt konto.', url_for('admin.admin_accounts', status='konflikter'), 'Granska berörda konton'),
+    ('Saknad företagskoppling', issues.company_membership, 'Registrerade företagskonton utan länk till en organisation.', url_for('admin.admin_legacy_company_accounts'), 'Öppna fristående företagskonton'),
+    ('Ofullständiga fakturauppgifter', issues.invoicing, 'Organisationer som saknar fakturaadress eller fakturakontakt.', url_for('admin.admin_invoicing', underlag='saknas'), 'Öppna fakturering'),
+    ('Intyg utan mottagarkonto', issues.pdf_owner, 'Intyg vars mottagarreferens saknar ett aktivt eller väntande standardkonto.', url_for('admin.admin_certificates', status='utan-mottagare'), 'Öppna berörda intyg'),
+    ('Kopplingar utan mottagarkonto', issues.orphan_link, 'Företagskopplingar vars standardkonto saknas.', url_for('admin.admin_company_accounts'), 'Granska företagskopplingar'),
+    ('Importreferenser utan PDF', issues.import_without_pdf, 'En importreferens kan finnas kvar efter att ett intyg har raderats.', url_for('admin.admin_integrations', status='saknas') if admin_has_route('admin.admin_integrations') else none, 'Öppna berörda importer'),
+  ] %}
+  <div class="admin-table-scroll" tabindex="0" role="region" aria-label="Datakvalitetskontroller">
+    <table>
+      <thead><tr><th scope="col">Kontroll</th><th scope="col">Träffar</th><th scope="col">Åtgärd</th></tr></thead>
+      <tbody>{% for title, count, text, href, action in checks %}
+      <tr><th scope="row">{{ title }}<br><small>{{ text }}</small></th><td>{{ count }}</td><td>{% if href %}<a href="{{ href }}">{{ action }}</a>{% endif %}</td></tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+</section>
+<section class="panel" aria-labelledby="unknown-categories">
+  <h2 id="unknown-categories">Historiska kategorier som saknas i registret</h2>
+  {% if unknown %}<ul>{% for slug, count in unknown %}<li>{{ slug }} · {{ count }} intyg</li>{% endfor %}</ul>
+  <a href="{{ url_for('admin.admin_categories') }}">Öppna kategoriregistret</a>
+  {% else %}<p>Alla kategorier som används på intyg finns i registret.</p>{% endif %}
+</section>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

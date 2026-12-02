@@ -281,6 +281,7 @@ def test_ensure_demo_data_handles_company_users_without_timestamp_defaults(empty
                     name VARCHAR NOT NULL,
                     email VARCHAR NOT NULL,
                     created_via_application_id INTEGER,
+                    requires_login_email BOOLEAN NOT NULL DEFAULT FALSE,
                     created_at DATETIME NOT NULL,
                     updated_at DATETIME NOT NULL,
                     UNIQUE (email, role)

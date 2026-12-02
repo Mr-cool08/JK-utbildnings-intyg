@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 from datetime import date
-from email.errors import HeaderParseError
-from email.headerregistry import Address
 from hashlib import sha256
 from itertools import chain
 import json
@@ -14,7 +12,7 @@ from traceback import extract_tb
 from uuid import UUID, uuid4
 
 from flask import Flask, Request, current_app, g, jsonify, request
-from sqlalchemy import and_, insert, or_, select, union_all, update
+from sqlalchemy import and_, insert, select
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
@@ -26,21 +24,27 @@ from course_categories import normalize_category_slugs
 from functions.database import (
     certificate_import_operations_table as operations,
     certificate_imports_table as imports,
-    pending_users_table,
     user_pdfs_table,
-    users_table,
 )
-from functions.emails.service import normalize_valid_email
-from functions.hashing import _hash_personnummer, email_lookup_values
+from functions.hashing import hash_value
 from functions.internal_activation import get_activation_status, queue_activation
+from functions.internal_import_history import record_internal_import_error
 from functions.pdf import service as pdf
 from functions.pdf_storage import (
     DuplicatePdfFilenameError,
     PdfBlob,
-    lock_pdf_writes,
+    PdfNotFound,
+    PdfVersionConflict,
     pdf_read_connection,
     pdf_write_transaction,
+    replace_pdf_content,
     store_new_pdf_blobs,
+)
+from functions.private_accounts import (
+    PrivateAccountConflict,
+    find_or_register_private_account,
+    normalize_private_email,
+    normalize_private_personnummer,
 )
 from functions.private_account_lock import lock_import_operation, lock_private_account_writes
 from services.pdf_scanner import PdfScannerUnavailable
@@ -206,25 +210,13 @@ def _record_operation(
 
 
 def _ensure_account(conn: Connection, identity: str, email: str, name: str) -> str | None:
-    email_values = email_lookup_values(email)
-    account_matches = []
-    for table in (users_table, pending_users_table):
-        same_identity = table.c.personnummer == identity
-        same_email = table.c.email.in_(email_values)
-        account_matches.append(
-            select(and_(same_identity, same_email)).where(or_(same_identity, same_email))
-        )
-    matches = conn.scalars(union_all(*account_matches).limit(2)).all()
-    if matches == [True]:
-        return None
-    if matches:
+    try:
+        account = find_or_register_private_account(conn, identity, email, name)
+    except PrivateAccountConflict as exc:
         raise APIError(
             409, "kontokonflikt", "Personnummer och e-post matchar inte samma privatkonto."
-        )
-    pending_id = conn.execute(
-        insert(pending_users_table).values(personnummer=identity, email=email, username=name)
-    ).inserted_primary_key[0]
-    return queue_activation(conn, pending_id)
+        ) from exc
+    return queue_activation(conn, account.id) if account.status == "created" else None
 
 
 def _import_certificate():
@@ -232,14 +224,13 @@ def _import_certificate():
     file = _upload(IMPORT_FIELDS)
     name = _field("namn")
     try:
-        email = normalize_valid_email(_field("epost"))
-        Address(addr_spec=email)
-    except (ValueError, HeaderParseError) as exc:
+        email = normalize_private_email(_field("epost"))
+    except ValueError as exc:
         raise _invalid_field("epost", "Ange en giltig e-postadress.") from exc
-    identity = _field("personnummer")
-    if not re.fullmatch(r"(?:[0-9]{2})?[0-9]{6}[-+]?[0-9]{4}", identity):
-        raise _invalid_field("personnummer", "Ange ett svenskt personnummer.")
-    identity = _hash_personnummer(identity)
+    try:
+        identity = hash_value(normalize_private_personnummer(_field("personnummer")))
+    except ValueError as exc:
+        raise _invalid_field("personnummer", "Ange ett svenskt personnummer.") from exc
     categories = normalize_category_slugs([_field("kategori")])
     if not categories:
         raise _invalid_field("kategori", "Ange en befintlig kurskategori.")
@@ -266,7 +257,6 @@ def _import_certificate():
         prior = _replay(conn, key, fingerprint)
         if prior is not None:
             return jsonify(prior), 200
-        lock_private_account_writes(conn, identity, emails=(email,))
         import_id = str(uuid4())
         activation_id = _ensure_account(conn, identity, email, name)
         pdf_id = store_new_pdf_blobs(
@@ -307,25 +297,27 @@ def _replace_certificate(import_id: UUID):
             return jsonify(prior), 200
         lock_private_account_writes(conn, owner)
         row = _get_import(conn, import_id_str)
-        if row.version != expected_version:
+        try:
+            version = replace_pdf_content(
+                conn,
+                owner,
+                row.pdf_id,
+                content,
+                import_id=import_id_str,
+                expected_version=expected_version,
+            )
+        except PdfVersionConflict as exc:
             raise APIError(
                 409,
                 "versionskonflikt",
                 "Intygets version stämmer inte. Hämta aktuell version.",
                 field="forvantad_version",
-            )
-        lock_pdf_writes(conn, owner)
-        replaced = conn.execute(
-            update(user_pdfs_table).where(
-                user_pdfs_table.c.id == row.pdf_id,
-                user_pdfs_table.c.internal_import_id == import_id_str,
-                user_pdfs_table.c.personnummer == owner,
-            ).values(content=content)
-        )
-        if replaced.rowcount != 1:
-            raise APIError(404, "intyg_hittades_inte", "Det importerade intyget finns inte kvar.")
-        version = expected_version + 1
-        conn.execute(update(imports).where(imports.c.id == import_id_str).values(version=version))
+            ) from exc
+        except PdfNotFound as exc:
+            raise APIError(
+                404, "intyg_hittades_inte", "Det importerade intyget finns inte kvar."
+            ) from exc
+        assert version is not None
         _record_operation(conn, key, fingerprint, import_id_str, version)
         result = _result(conn, row, version)
     current_app.logger.info(
@@ -360,6 +352,7 @@ def create_app(*, api_key: str | None = None) -> Flask:
                 and compare_digest(supplied.encode("utf-8"), configured_key)
             ):
                 raise APIError(401, "obehorig", "En giltig API-nyckel krävs.")
+            g.authorized_internal_api = True
 
     @api.after_request
     def add_response_headers(response):
@@ -376,6 +369,13 @@ def create_app(*, api_key: str | None = None) -> Flask:
             "API-fel | forfragan_id=%s kod=%s komponent=%s",
             g.request_id, error.code, error.component,
         )
+        operations = {"_import_certificate": "import", "_replace_certificate": "ersattning"}
+        operation = operations.get(request.endpoint or "")
+        if operation and getattr(g, "authorized_internal_api", False) and error.component != "databas":
+            try:
+                record_internal_import_error(operation, error.code, error.status, g.request_id)
+            except Exception as exc:
+                api.logger.warning("Importfelet kunde inte sparas (%s)", type(exc).__name__)
         response = jsonify(forfragan_id=g.request_id, fel=details)
         headers = {
             401: {"WWW-Authenticate": "Bearer"},

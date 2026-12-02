@@ -1,13 +1,18 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
+from conftest import bind_test_admin_session
 import app
 import functions
 
 
 def _admin_session(client):
     with client.session_transaction() as sess:
-        sess['admin_logged_in'] = True
-        sess['admin_username'] = 'admin'
+        bind_test_admin_session(sess, 'admin')
         sess['csrf_token'] = 'test-csrf'
+
+
+def _enable_mocked_mail(monkeypatch):
+    monkeypatch.setattr(app.email_service, 'send_email', lambda *_args, **_kwargs: None)
+    monkeypatch.setenv('DISABLE_EMAILS', 'false')
 
 
 def test_admin_list_applications(empty_db):
@@ -33,7 +38,7 @@ def test_admin_list_applications(empty_db):
     assert any(entry['id'] == first for entry in payload['data'])
 
 
-def test_admin_get_application_by_id(empty_db):
+def test_admin_get_application_by_id(empty_db, monkeypatch):
     client = app.app.test_client()
     _admin_session(client)
 
@@ -48,6 +53,11 @@ def test_admin_get_application_by_id(empty_db):
         'Kontaktperson',
         'Ref-GET',
     )
+    row = functions.get_application_request(application_id)
+    monkeypatch.setattr(
+        functions, 'get_application_request',
+        lambda _application_id: dict(row, private_reference='syntetiskt-skyddat-varde'),
+    )
 
     response = client.get(f'/admin/api/ansokningar/{application_id}')
     assert response.status_code == 200
@@ -58,9 +68,11 @@ def test_admin_get_application_by_id(empty_db):
     assert payload['data']['email'] == 'get@example.com'
     assert payload['data']['account_type'] == 'foretagskonto'
     assert payload['data']['company_name'] == 'Hämtning AB'
+    assert 'personnummer_hash' not in payload['data'] and 'private_reference' not in payload['data']
 
 
 def test_admin_approve_application_api(empty_db, monkeypatch):
+    _enable_mocked_mail(monkeypatch)
     client = app.app.test_client()
     _admin_session(client)
 
@@ -95,8 +107,9 @@ def test_admin_approve_application_api(empty_db, monkeypatch):
     assert payload['data']['account_type'] == 'foretagskonto'
     assert payload['data']['supervisor_email'] == 'foretagskonto@example.com'
     assert creation_sent['email'] == 'foretagskonto@example.com'
-    assert 'creation_link' in payload
-    assert creation_sent['link'] == payload['creation_link']
+    assert payload['email_status'] == 'accepted'
+    assert 'creation_link' not in payload and 'access_link' not in payload
+    assert creation_sent['link'] not in response.get_data(as_text=True)
     assert "/foretagskonto/skapa/" in creation_sent['link']
     assert "foretagskonto@example.com" not in creation_sent['link']
     activation_token = creation_sent['link'].rstrip('/').split('/')[-1]
@@ -121,6 +134,7 @@ def test_admin_approve_application_api(empty_db, monkeypatch):
 def test_admin_approve_standard_application_creates_activation_link(
     empty_db, monkeypatch
 ):
+    _enable_mocked_mail(monkeypatch)
     client = app.app.test_client()
     _admin_session(client)
 
@@ -152,8 +166,10 @@ def test_admin_approve_standard_application_creates_activation_link(
     assert payload['status'] == 'success'
     assert payload['data']['account_type'] == 'standard'
     assert creation_sent['email'] == 'standard@example.com'
-    assert 'creation_link' in payload
-    assert creation_sent['link'] == payload['creation_link']
+    assert payload['email_status'] == 'accepted'
+    assert 'creation_link' not in payload and 'access_link' not in payload
+    assert 'user_personnummer_hash' not in payload['data']
+    assert creation_sent['link'] not in response.get_data(as_text=True)
 
     with empty_db.connect() as conn:
         application = conn.execute(
@@ -178,6 +194,7 @@ def test_admin_approve_standard_application_creates_activation_link(
 def test_admin_approve_application_form_post_sends_activation_email(
     empty_db, monkeypatch
 ):
+    _enable_mocked_mail(monkeypatch)
     client = app.app.test_client()
     _admin_session(client)
 
@@ -214,17 +231,18 @@ def test_admin_approve_application_form_post_sends_activation_email(
     payload = response.get_json()
     assert payload['status'] == 'success'
     assert payload['message'] == (
-        'Ansökan godkänd. Aktiveringsmejl skickat till företagskontot.'
+        'Ansökan godkänd. E-postservern tog emot meddelandet.'
     )
     assert creation_sent['email'] == 'formular@example.com'
-    assert payload['creation_link'] == creation_sent['link']
-    assert payload['access_link'] == creation_sent['link']
-    assert payload['access_link_type'] == 'activation'
+    assert payload['email_status'] == 'accepted'
+    assert payload['email_type'] == 'activation'
+    assert creation_sent['link'] not in response.get_data(as_text=True)
 
 
 def test_admin_approve_application_api_sends_access_email_for_active_supervisor(
     empty_db, monkeypatch
 ):
+    _enable_mocked_mail(monkeypatch)
     client = app.app.test_client()
     _admin_session(client)
 
@@ -268,15 +286,15 @@ def test_admin_approve_application_api_sends_access_email_for_active_supervisor(
     payload = response.get_json()
     assert payload['status'] == 'success'
     assert payload['message'] == (
-        'Ansökan godkänd. Företagskontot finns redan och ett åtkomstmejl har skickats.'
+        'Ansökan godkänd. E-postservern tog emot meddelandet.'
     )
     assert payload['data']['account_type'] == 'foretagskonto'
     assert payload['data']['supervisor_activation_required'] is False
     assert creation_sent['called'] is False
     assert reset_sent['email'] == normalized_email
-    assert payload['access_link'] == reset_sent['link']
-    assert payload['access_link_type'] == 'password_reset'
-    assert payload['access_link_label'] == 'Återställningslänk'
+    assert payload['email_status'] == 'accepted'
+    assert payload['email_type'] == 'password_reset'
+    assert reset_sent['link'] not in response.get_data(as_text=True)
     assert 'creation_link' not in payload
 
     reset_token = reset_sent['link'].rstrip('/').split('/')[-1]
@@ -329,6 +347,7 @@ def test_admin_reject_application_api(empty_db, monkeypatch):
     
     Sends a POST to the admin rejection endpoint for a created application, asserts a 200 response with a success payload containing the supplied reason, checks that a rejection email was sent to the applicant, and verifies the application row in the database has status 'rejected' and the decision_reason set to the provided reason.
     """
+    _enable_mocked_mail(monkeypatch)
     client = app.app.test_client()
     _admin_session(client)
 

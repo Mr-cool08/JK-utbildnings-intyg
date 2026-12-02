@@ -4,12 +4,14 @@ from __future__ import annotations
 import os
 import time
 from collections import deque
+from threading import Lock
 
 from flask import request
 
 _PUBLIC_FORM_LIMIT = 5
 _PUBLIC_FORM_WINDOW = 60 * 60  # 1 timme
 _public_form_attempts: dict[str, deque[float]] = {}
+_public_form_lock = Lock()
 _CLEANUP_INTERVAL = 10 * 60
 _last_cleanup: float = 0.0
 
@@ -70,15 +72,20 @@ def register_public_submission(ip: str) -> bool:
     """Registrera formulärförsök och rate-limita per IP."""
     now = time.time()
 
-    _cleanup_expired_attempts(now)
-
-    bucket = _public_form_attempts.setdefault(ip, deque())
-    _trim_bucket(bucket, now)
-
-    if len(bucket) >= _PUBLIC_FORM_LIMIT:
-        return False
-    bucket.append(now)
+    with _public_form_lock:
+        _cleanup_expired_attempts(now)
+        bucket = _public_form_attempts.setdefault(ip, deque())
+        _trim_bucket(bucket, now)
+        if len(bucket) >= _PUBLIC_FORM_LIMIT:
+            return False
+        bucket.append(now)
     return True
+
+
+def clear_public_submission(ip: str) -> None:
+    """Nollställ försöksräknaren när den skyddade inloggningen lyckas."""
+    with _public_form_lock:
+        _public_form_attempts.pop(ip, None)
 
 
 def as_bool(value: str | None) -> bool:

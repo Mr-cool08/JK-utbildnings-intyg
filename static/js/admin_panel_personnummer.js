@@ -4,6 +4,7 @@
   if (!storage) return;
 
   document.querySelectorAll('[data-personnummer-target="true"]').forEach((input) => {
+    input.autocomplete = 'off';
     input.addEventListener('blur', (event) => {
       storage.storeLastPersonnummer(event.target.value);
     });

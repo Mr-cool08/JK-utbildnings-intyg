@@ -1,0 +1,21 @@
+{% extends 'admin_base.html' %}
+{% block title %}Systemstatus{% endblock %}
+{% block content %}
+<header class="admin-page-header"><h1>Systemstatus</h1></header>
+<section class="panel" aria-label="Driftkontroller">
+  <div class="admin-table-scroll" tabindex="0" role="region" aria-label="Driftkontroller">
+    <table>
+      <thead><tr><th scope="col">Tjänst</th><th scope="col">Status</th><th scope="col">Senast observerat</th></tr></thead>
+      <tbody>{% for name, state, last in statuses %}
+        <tr><th scope="row">{{ name }}</th><td>{{ state }}</td><td>{{ last|datetimeformat if last else '—' }}</td></tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+</section>
+<section class="panel" aria-labelledby="system-events">
+  <h2 id="system-events">Drifthändelser</h2>
+  <p>Misslyckade administrativa utskick under det senaste dygnet <strong>{{ failures }}</strong></p>
+  <a href="{{ url_for('admin.admin_mail', status='misslyckat') }}">Öppna misslyckade utskick</a>
+</section>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

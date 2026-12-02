@@ -3,287 +3,280 @@
   const tableForm = document.getElementById('tableForm');
   const tableSelect = document.getElementById('tableSelect');
   const searchInput = document.getElementById('searchInput');
+  const sortSelect = document.getElementById('sortSelect');
+  const directionSelect = document.getElementById('directionSelect');
   const tableStatus = document.getElementById('tableStatus');
   const tableContainer = document.getElementById('tableContainer');
   const tableHead = document.getElementById('tableHead');
   const tableBody = document.getElementById('tableBody');
-  const rowIdInput = document.getElementById('rowIdInput');
-  const payloadInput = document.getElementById('payloadInput');
-  const createBtn = document.getElementById('createBtn');
+  const pagination = document.getElementById('tablePagination');
+  const previous = document.getElementById('previousPage');
+  const next = document.getElementById('nextPage');
+  const editorForm = document.getElementById('editorForm');
+  const editorPanel = document.getElementById('editorPanel');
+  const editorTitle = document.getElementById('editorTitle');
+  const editorDetails = document.getElementById('editorDetails');
+  const editorFields = document.getElementById('editorFields');
   const updateBtn = document.getElementById('updateBtn');
-  const deleteBtn = document.getElementById('deleteBtn');
   const editorMessage = document.getElementById('editorMessage');
-  let currentSchema = [];
-  const allowedTables = new Set(
-    Array.from(tableSelect?.options || [])
-      .map((option) => option.value)
-      .filter(Boolean)
-  );
+  const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content;
 
-  async function sendClientLog(payload) {
-    if (!payload) return;
-    if (payload.url && payload.url.includes('/admin/api/klientlogg')) return;
-    try {
-      await fetch('/admin/api/klientlogg', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-    } catch {
-      return;
-    }
+  let latestLoad;
+  let displayed;
+  let selected;
+
+  function setMessage(element, message, isError = false) {
+    element.textContent = message;
+    element.hidden = !message;
+    element.classList.toggle('error', isError);
   }
 
-  async function parseJsonResponse(response, context) {
-    const contentType = response.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
-      sendClientLog({
-        message: 'Svarade inte med JSON.',
-        context,
-        url: response.url,
-        status: response.status,
-        details: { contentType }
-      });
-      return null;
+  async function fetchJson(url, options = {}) {
+    const response = await fetch(url, options);
+    if (!response.headers.get('content-type')?.includes('application/json')) {
+      throw new Error('Servern svarade oväntat. Logga in igen och försök på nytt.');
     }
-    try {
-      return await response.json();
-    } catch {
-      sendClientLog({
-        message: 'Kunde inte tolka JSON.',
-        context,
-        url: response.url,
-        status: response.status,
-        details: { contentType }
-      });
-      return null;
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(data.message || 'Åtgärden kunde inte genomföras.');
     }
+    return data;
   }
 
-  function buildUnexpectedFormatError() {
-    return new Error('Servern svarade med ett oväntat format. Logga in igen och försök på nytt.');
+  function writeOptions(method, payload) {
+    return {
+      method,
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken || '' },
+      body: JSON.stringify(payload)
+    };
   }
 
-  function getSelectedTable() {
-    const tableName = tableSelect.value;
-    if (!allowedTables.has(tableName)) {
-      throw new Error('Ogiltigt tabellval.');
+  function rowUrl(table) {
+    return `/admin/advanced/api/rows/${encodeURIComponent(table)}`;
+  }
+
+  function resetEditor() {
+    selected = null;
+    editorPanel.hidden = true;
+    editorFields.replaceChildren();
+    editorDetails.replaceChildren();
+    setMessage(editorMessage, '');
+  }
+
+  function displayValue(column, value) {
+    if (column.choices) {
+      const labels = new Map(column.choices.map(({ value, label }) => [value, label]));
+      return (value || '').split(',').filter(Boolean).map(slug => labels.get(slug) || slug).join(', ') || '–';
     }
-    return tableName;
+    return value == null || value === '' ? '–' : String(value);
   }
 
-  function setTableStatus(message, isError) {
-    if (!tableStatus) return;
-    tableStatus.textContent = message || '';
-    tableStatus.classList.toggle('error', Boolean(isError));
-  }
-
-  function setEditorMessage(message, isError) {
-    if (!editorMessage) return;
-    editorMessage.textContent = message || '';
-    editorMessage.classList.toggle('error', Boolean(isError));
-  }
-
-  function renderTable(rows) {
-    if (!Array.isArray(rows) || rows.length === 0) {
-      tableContainer.hidden = true;
-      setTableStatus('Inga poster att visa.', false);
-      return;
+  function fieldControl(column, value) {
+    let input;
+    if (column.choices) {
+      input = document.createElement('select');
+      input.multiple = true;
+      const current = new Set((value || '').split(',').filter(Boolean));
+      for (const { value, label, active } of column.choices) {
+        const alreadySelected = current.delete(value);
+        if (active || alreadySelected) {
+          input.add(new Option(active ? label : `${label} (inaktiv)`, value, false, alreadySelected));
+        }
+      }
+      for (const slug of current) {
+        input.add(new Option(`${slug} (historisk)`, slug, false, true));
+      }
+    } else if (column.name === 'note' || column.name === 'invoice_address') {
+      input = document.createElement('textarea');
+      input.rows = 3;
+      input.value = value ?? '';
+    } else {
+      input = document.createElement('input');
+      input.type = column.type === 'Date' ? 'date' : 'text';
+      input.value = value ?? '';
+      input.required = column.name === 'name' || column.name === 'username';
     }
-    if (currentSchema.length === 0) {
-      currentSchema = Object.keys(rows[0]).map((name) => ({ name }));
-    }
-    tableHead.innerHTML = '';
-    tableBody.innerHTML = '';
+    if (column.max_length && !column.choices) input.maxLength = column.max_length;
+    input.id = `advanced-${column.name}`;
+    input.name = column.name;
+    return input;
+  }
 
-    const headRow = document.createElement('tr');
-    currentSchema.forEach((column) => {
+  function selectRow(view, row, focus = false) {
+    if (displayed !== view) return;
+    resetEditor();
+    selected = { view, row };
+    editorTitle.textContent = `Post ${row.id} · ${view.label}`;
+    for (const column of view.schema) {
+      const value = row[column.name];
+      if (column.editable) {
+        const label = document.createElement('label');
+        const input = fieldControl(column, value);
+        label.htmlFor = input.id;
+        label.textContent = column.choices ? 'Kategorier (flera kan väljas)' : column.label;
+        const field = document.createElement('div');
+        field.className = 'admin-field';
+        field.append(label, input);
+        editorFields.append(field);
+      } else {
+        const term = document.createElement('dt');
+        term.textContent = column.label;
+        const description = document.createElement('dd');
+        description.textContent = displayValue(column, value);
+        const detail = document.createElement('div');
+        detail.append(term, description);
+        editorDetails.append(detail);
+      }
+    }
+    updateBtn.hidden = !view.schema.some(column => column.editable);
+    editorFields.hidden = updateBtn.hidden;
+    editorFields.disabled = false;
+    updateBtn.disabled = false;
+    editorPanel.hidden = false;
+    if (focus) editorTitle.focus();
+  }
+
+  function render(view, keepRow) {
+    sortSelect.replaceChildren(...view.schema.map(column => new Option(column.label, column.name)));
+    sortSelect.value = view.sort;
+
+    const headers = document.createElement('tr');
+    for (const label of [...view.schema.map(column => column.label), 'Åtgärd']) {
       const th = document.createElement('th');
-      th.textContent = column.name;
-      headRow.appendChild(th);
-    });
-    tableHead.appendChild(headRow);
-
-    rows.forEach((row) => {
+      th.scope = 'col';
+      th.textContent = label;
+      headers.append(th);
+    }
+    tableHead.replaceChildren(headers);
+    tableBody.replaceChildren();
+    for (const row of view.rows) {
       const tr = document.createElement('tr');
-      currentSchema.forEach((column) => {
+      for (const column of view.schema) {
         const td = document.createElement('td');
-        const value = row[column.name];
-        if (typeof value === 'string' && value.length > 120) {
-          td.textContent = value.slice(0, 120) + '…';
-        } else if (value === null || value === undefined) {
-          td.textContent = '';
-        } else {
-          td.textContent = String(value);
+        const value = displayValue(column, row[column.name]);
+        td.textContent = value.length > 120 ? `${value.slice(0, 120)}…` : value;
+        tr.append(td);
+      }
+      const actionCell = document.createElement('td');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'btn btn-secondary';
+      button.textContent = 'Öppna';
+      button.setAttribute('aria-label', `Öppna post ${row.id}`);
+      button.addEventListener('click', () => selectRow(view, row, true));
+      actionCell.append(button);
+      tr.append(actionCell);
+      tableBody.append(tr);
+    }
+    tableContainer.hidden = view.rows.length === 0;
+    previous.disabled = view.page <= 1;
+    next.disabled = !view.has_next;
+    pagination.hidden = previous.disabled && next.disabled;
+    const count = view.rows.length === 1 ? '1 post' : `${view.rows.length} poster`;
+    setMessage(tableStatus, view.rows.length ? `Sida ${view.page} · ${count}` : 'Inga poster matchar sökningen.');
+    const savedRow = view.rows.find(row => row.id === keepRow);
+    if (savedRow) selectRow(view, savedRow);
+  }
+
+  async function refresh(query, page = 1, keepRow, successMessage = '') {
+    latestLoad?.abort();
+    const controller = new AbortController();
+    latestLoad = controller;
+    displayed = null;
+    resetEditor();
+    tableContainer.hidden = true;
+    pagination.hidden = true;
+    previous.disabled = true;
+    next.disabled = true;
+    setMessage(tableStatus, successMessage ? `${successMessage} Laddar poster…` : 'Laddar poster…');
+    const { table, search, sort, direction } = query;
+    const params = new URLSearchParams({ page: String(page), sort, direction });
+    const options = search ? writeOptions('POST', { search }) : {};
+    const endpoint = `${rowUrl(table)}${search ? '/sok' : ''}?${params}`;
+
+    try {
+      const [schema, rows] = await Promise.all([
+        fetchJson(`/admin/advanced/api/schema/${encodeURIComponent(table)}`, { signal: controller.signal }),
+        fetchJson(endpoint, { ...options, signal: controller.signal })
+      ]);
+      if (latestLoad !== controller || tableSelect.value !== table) return;
+      displayed = { ...query, ...rows, schema: schema.schema, label: tableSelect.selectedOptions[0].text };
+      render(displayed, keepRow);
+      if (successMessage) {
+        setMessage(tableStatus, `${successMessage} ${tableStatus.textContent}`);
+      }
+    } catch (error) {
+      if (latestLoad === controller && tableSelect.value === table) {
+        setMessage(tableStatus, `${successMessage} ${error.message}`.trim(), true);
+      }
+    }
+  }
+
+  function readQuery(sort = sortSelect.value) {
+    return {
+      table: tableSelect.value,
+      search: searchInput.value.trim(),
+      sort,
+      direction: directionSelect.value
+    };
+  }
+
+  function updatedValues(selection) {
+    const changes = {};
+    for (const column of selection.view.schema.filter(column => column.editable)) {
+      const input = editorForm.elements.namedItem(column.name);
+      const previousValue = selection.row[column.name];
+      if (column.choices) {
+        const before = (previousValue || '').split(',').filter(Boolean).sort().join(',');
+        const after = Array.from(input.selectedOptions, option => option.value).sort().join(',');
+        if (after !== before) changes[column.name] = after;
+      } else {
+        if (input.value !== (previousValue ?? '')) {
+          changes[column.name] = input.value === '' && column.nullable ? null : input.value;
         }
-        tr.appendChild(td);
-      });
-      tableBody.appendChild(tr);
-    });
-
-    tableContainer.hidden = false;
-    setTableStatus(`${rows.length} poster visade.`, false);
+      }
+    }
+    return changes;
   }
 
-  async function loadSchema(tableName) {
-    const res = await fetch(`/admin/advanced/api/schema/${encodeURIComponent(tableName)}`);
-    const data = await parseJsonResponse(res, 'Läste tabellschema');
-    if (!data) {
-      throw buildUnexpectedFormatError();
-    }
-    if (!res.ok) {
-      throw new Error(data.message || 'Kunde inte läsa tabellens schema.');
-    }
-    currentSchema = data.schema || [];
-    return currentSchema;
-  }
+  tableForm.addEventListener('submit', event => {
+    event.preventDefault();
+    refresh(readQuery());
+  });
+  tableSelect.addEventListener('change', () => {
+    sortSelect.replaceChildren(new Option('Rad-ID', 'id'));
+    refresh(readQuery('id'));
+  });
+  previous.addEventListener('click', () => refresh(displayed, displayed.page - 1));
+  next.addEventListener('click', () => refresh(displayed, displayed.page + 1));
 
-  async function loadRows(tableName, searchTerm) {
-    const params = new URLSearchParams();
-    if (searchTerm) {
-      params.set('sok', searchTerm);
-    }
-    const res = await fetch(`/admin/advanced/api/rows/${encodeURIComponent(tableName)}?${params.toString()}`);
-    const data = await parseJsonResponse(res, 'Läste tabellrader');
-    if (!data) {
-      throw buildUnexpectedFormatError();
-    }
-    if (!res.ok) {
-      throw new Error(data.message || 'Kunde inte läsa poster.');
-    }
-    renderTable(data.rows || []);
-  }
-
-  function parsePayload() {
-    const raw = payloadInput.value.trim();
-    if (!raw) {
-      return {};
-    }
-    try {
-      return JSON.parse(raw);
-    } catch (err) {
-      throw new Error('Ogiltigt JSON-format.');
-    }
-  }
-
-  async function refresh() {
-    let tableName;
-    try {
-      tableName = getSelectedTable();
-    } catch (err) {
-      setTableStatus(err.message, true);
+  editorForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const selection = selected;
+    if (!selection || selected.view !== displayed || updateBtn.disabled) return;
+    const { view, row } = selection;
+    const values = updatedValues(selection);
+    if (!Object.keys(values).length) {
+      setMessage(editorMessage, 'Det finns inga ändringar att spara.');
       return;
     }
-    setTableStatus('Laddar…', false);
+    updateBtn.disabled = true;
+    editorFields.disabled = true;
+    setMessage(editorMessage, 'Sparar posten…');
     try {
-      await loadSchema(tableName);
-      await loadRows(tableName, searchInput.value.trim());
-    } catch (err) {
-      setTableStatus(err.message, true);
+      await fetchJson(`${rowUrl(view.table)}/${row.id}`, writeOptions('PUT', { revision: row.revision, values }));
+      if (selected === selection) {
+        await refresh(view, view.page, row.id, 'Posten sparades.');
+      }
+    } catch (error) {
+      if (selected === selection) setMessage(editorMessage, error.message, true);
+    } finally {
+      if (selected === selection) {
+        updateBtn.disabled = false;
+        editorFields.disabled = false;
+      }
     }
-  }
+  });
 
-  if (tableForm) {
-    tableForm.addEventListener('submit', (event) => {
-      event.preventDefault();
-      refresh();
-    });
-  }
-
-  if (createBtn) {
-    createBtn.addEventListener('click', async () => {
-      setEditorMessage('Skapar rad…', false);
-      try {
-        const payload = parsePayload();
-        const tableName = getSelectedTable();
-        const res = await fetch(`/admin/advanced/api/rows/${encodeURIComponent(tableName)}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        const data = await parseJsonResponse(res, 'Skapade tabellrad');
-        if (!data) {
-          throw buildUnexpectedFormatError();
-        }
-        if (!res.ok) {
-          throw new Error(data.message || 'Kunde inte skapa rad.');
-        }
-        setEditorMessage('Rad skapad.', false);
-        payloadInput.value = '';
-        await refresh();
-      } catch (err) {
-        setEditorMessage(err.message, true);
-      }
-    });
-  }
-
-  if (updateBtn) {
-    updateBtn.addEventListener('click', async () => {
-      setEditorMessage('Uppdaterar rad…', false);
-      try {
-        const payload = parsePayload();
-        const id = Number(rowIdInput.value);
-        if (!id) {
-          throw new Error('Ange ett giltigt rad-ID.');
-        }
-        const tableName = getSelectedTable();
-        const res = await fetch(`/admin/advanced/api/rows/${encodeURIComponent(tableName)}/${id}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        const data = await parseJsonResponse(res, 'Uppdaterade tabellrad');
-        if (!data) {
-          throw buildUnexpectedFormatError();
-        }
-        if (!res.ok) {
-          throw new Error(data.message || 'Kunde inte uppdatera rad.');
-        }
-        setEditorMessage('Rad uppdaterad.', false);
-        await refresh();
-      } catch (err) {
-        setEditorMessage(err.message, true);
-      }
-    });
-  }
-
-  if (deleteBtn) {
-    deleteBtn.addEventListener('click', async () => {
-      setEditorMessage('Tar bort rad…', false);
-      try {
-        const id = Number(rowIdInput.value);
-        if (!id) {
-          throw new Error('Ange ett giltigt rad-ID.');
-        }
-        const tableName = getSelectedTable();
-        const res = await fetch(`/admin/advanced/api/rows/${encodeURIComponent(tableName)}/${id}`, {
-          method: 'DELETE'
-        });
-        const data = await parseJsonResponse(res, 'Tog bort tabellrad');
-        if (!data) {
-          throw buildUnexpectedFormatError();
-        }
-        if (!res.ok) {
-          throw new Error(data.message || 'Kunde inte ta bort rad.');
-        }
-        setEditorMessage('Rad borttagen.', false);
-        await refresh();
-      } catch (err) {
-        setEditorMessage(err.message, true);
-      }
-    });
-  }
-
-  if (tableSelect) {
-    tableSelect.addEventListener('change', () => {
-      payloadInput.value = '';
-      rowIdInput.value = '';
-      setEditorMessage('', false);
-      refresh();
-    });
-  }
-
-  if (tableSelect && tableSelect.value) {
-    refresh();
-  }
+  refresh(readQuery());
 })();

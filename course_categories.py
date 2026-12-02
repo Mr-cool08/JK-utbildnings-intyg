@@ -287,14 +287,39 @@ LEGACY_CATEGORY_SLUG_MAP.update(
 _CATEGORY_LOOKUP = {slug: label for slug, label in COURSE_CATEGORIES}
 
 
+def _category_catalog() -> tuple[tuple[str, str, bool], ...]:
+    from flask import g, has_app_context
+    from sqlalchemy import select
+
+    from functions.database import course_categories_table, get_engine
+
+    if has_app_context() and "course_category_catalog" in g:
+        return g.course_category_catalog
+    with get_engine().connect() as conn:
+        table = course_categories_table.c
+        rows = conn.execute(select(table.slug, table.label, table.active)
+                            .order_by(table.sort_order, table.slug)).all()
+    catalog = tuple((row.slug, row.label, row.active) for row in rows)
+    if has_app_context():
+        g.course_category_catalog = catalog
+    return catalog
+
+
+def list_course_categories(*, include_inactive: bool = False) -> list[tuple[str, str]]:
+    return [(slug, label) for slug, label, active in _category_catalog() if active or include_inactive]
+
+
 def normalize_category_slugs(values: Iterable[str]) -> List[str]:
     # Filtrera och normalisera inkommande kategori-slugs.
 
+    active = {slug for slug, _ in list_course_categories()}
     normalized: List[str] = []
     seen: set[str] = set()
     for raw in values:
+        if not isinstance(raw, str):
+            continue
         slug = raw.strip().lower()
-        if slug and slug in _CATEGORY_LOOKUP and slug not in seen:
+        if slug and slug in active and slug not in seen:
             normalized.append(slug)
             seen.add(slug)
     return normalized
@@ -323,4 +348,8 @@ def migrate_legacy_category_slugs(values: Iterable[str]) -> List[str]:
 def labels_for_slugs(slugs: Iterable[str]) -> List[str]:
     # Returnera svenska etiketter för angivna kategori-slugs.
 
-    return [_CATEGORY_LOOKUP[slug] for slug in slugs if slug in _CATEGORY_LOOKUP]
+    values = list(slugs)
+    if not values:
+        return []
+    lookup = dict(list_course_categories(include_inactive=True))
+    return [lookup[slug] for slug in values if slug in lookup]

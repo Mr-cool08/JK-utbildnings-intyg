@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import hmac
 import secrets
-from typing import Any
-
 from flask import request, session
 
 
@@ -20,24 +18,23 @@ def ensure_csrf_token() -> str:
     return token
 
 
-def extract_csrf_token() -> str | None:
+def extract_csrf_token(*, allow_query: bool = True) -> str | None:
     """Extrahera CSRF-token från JSON, headers, formulär eller query-parametrar."""
-    if request.is_json:
-        payload: dict[str, Any] = request.get_json(silent=True) or {}
-        token = payload.get("csrf_token")
-        if token:
-            return str(token)
     token = request.headers.get("X-CSRF-Token")
     if token:
         return token
+    if request.is_json:
+        payload = request.get_json(silent=True)
+        if isinstance(payload, dict) and isinstance(payload.get("csrf_token"), str):
+            return payload["csrf_token"]
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
         form_token = request.form.get("csrf_token")
         if form_token:
             return form_token
-    return request.args.get("csrf_token")
+    return request.args.get("csrf_token") if allow_query else None
 
 
-def validate_csrf_token(allow_if_absent: bool = False) -> bool:
+def validate_csrf_token(allow_if_absent: bool = False, *, allow_query: bool = True) -> bool:
     """Validera att ett inkommande CSRF-token matchar sessionens token.
 
     ``allow_if_absent`` används för bakåtkompatibilitet i flöden där en
@@ -46,7 +43,7 @@ def validate_csrf_token(allow_if_absent: bool = False) -> bool:
     kandidat saknas returnerar funktionen True om flaggan är satt.
     """
     expected = session.get(CSRF_SESSION_KEY)
-    candidate = extract_csrf_token()
+    candidate = extract_csrf_token(allow_query=allow_query)
 
     if not expected and not candidate:
         return allow_if_absent

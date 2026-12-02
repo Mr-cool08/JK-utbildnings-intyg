@@ -1,0 +1,107 @@
+{% extends 'admin_base.html' %}
+{% block title %}Intyg {{ certificate.id }}{% endblock %}
+{% block head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/admin_certificates.css') }}">
+{% endblock %}
+{% block content %}
+<p><a href="{{ url_for('admin.admin_certificates') }}">Till alla intyg</a></p>
+<h1 class="certificate-file-name">{{ certificate.filename }}</h1>
+{% if detail_error %}<p role="alert" class="admin-feedback admin-feedback-error">{{ detail_error }}</p>{% endif %}
+
+<section class="panel" aria-labelledby="certificate-summary">
+  <h2 id="certificate-summary">Intygsuppgifter</h2>
+  <dl class="certificate-metadata">
+    <div><dt>Intygs-ID</dt><dd>{{ certificate.id }}</dd></div>
+    <div><dt>Mottagare</dt><dd>
+      {% if account_details_available and certificate.active_account_id %}
+        <a href="{{ url_for('admin.admin_account_detail', status='aktiv', account_id=certificate.active_account_id) }}">{{ certificate.recipient }}</a>
+      {% elif account_details_available and certificate.pending_account_id %}
+        <a href="{{ url_for('admin.admin_account_detail', status='vantande', account_id=certificate.pending_account_id) }}">{{ certificate.recipient }}</a> (väntar på aktivering)
+      {% else %}{{ certificate.recipient or 'Mottagarkonto saknas' }}{% endif %}
+    </dd></div>
+    {% if certificate.company %}<div><dt>Företag</dt><dd>{{ certificate.company }}</dd></div>{% endif %}
+    <div><dt>Uppladdat</dt><dd>{{ certificate.uploaded_at.strftime('%Y-%m-%d') }}</dd></div>
+    <div><dt>Senaste repetitionspåminnelse</dt><dd>{{ certificate.last_expiry_reminder_sent_at.strftime('%Y-%m-%d') if certificate.last_expiry_reminder_sent_at else 'Ingen registrerad' }}</dd></div>
+    {% if certificate.internal_import_id %}
+      <div><dt>Import-ID</dt><dd><a href="{{ url_for('admin.admin_integrations', sok=certificate.internal_import_id) }}">{{ certificate.internal_import_id }}</a></dd></div>
+      <div><dt>Importversion</dt><dd>{{ certificate.version or 'Saknas' }}</dd></div>
+    {% endif %}
+  </dl>
+  <div class="certificate-actions">
+    <a class="btn" href="{{ url_for('admin.admin_certificate_pdf', pdf_id=certificate.id) }}" target="_blank" rel="noopener">Förhandsgranska PDF</a>
+    <a href="{{ url_for('admin.admin_certificate_pdf', pdf_id=certificate.id, ladda_ned=1) }}">Ladda ner PDF</a>
+  </div>
+</section>
+
+<section class="panel" aria-labelledby="certificate-edit">
+  <h2 id="certificate-edit">Redigera intyg</h2>
+  <form method="post" action="{{ url_for('admin.admin_change_certificate', pdf_id=certificate.id) }}">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <input type="hidden" name="atgard" value="metadata">
+    <div class="certificate-filters">
+      <label>Filnamn <input name="namn" value="{{ display_name }}" required></label>
+      <label>Giltigt till <input name="giltigt_till" type="date" value="{{ certificate.expires_on.isoformat() if certificate.expires_on else '' }}"></label>
+    </div>
+    <label>Kategorier
+      <select name="kategorier" multiple size="5">
+        {% set category_labels = dict(categories) %}
+        {% for slug, label in categories %}<option value="{{ slug }}"{{ ' selected' if slug in selected_categories }}>{{ label }}</option>{% endfor %}
+        {% for slug in selected_categories if slug not in category_labels %}<option value="{{ slug }}" selected>{{ historical_categories.get(slug, slug) }} (historisk)</option>{% endfor %}
+      </select>
+    </label>
+    <label>Anteckning <textarea maxlength="300" name="anteckning" rows="3">{{ certificate.note }}</textarea></label>
+    <button class="btn" type="submit">Spara intygsuppgifter</button>
+  </form>
+</section>
+
+<details class="panel">
+  <summary>Ersätt PDF-filen</summary>
+  <p>Intygs-ID och metadata behålls.{% if certificate.version %} Importversionen höjs när den nya filen sparas.{% endif %}</p>
+  {% if certificate.internal_import_id and certificate.version is none %}
+  <p>Importversionen saknas. Öppna integrationens historik för att undersöka importen.</p>
+  {% else %}
+  <form enctype="multipart/form-data" method="post" action="{{ url_for('admin.admin_change_certificate', pdf_id=certificate.id) }}">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <input type="hidden" name="atgard" value="ersatt">
+    {% if certificate.version %}<input type="hidden" name="version" value="{{ certificate.version }}">{% endif %}
+    <label>Ny PDF <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+    <button type="submit">Ersätt PDF</button>
+  </form>
+  {% endif %}
+</details>
+
+<details class="panel">
+  <summary>Rätta mottagare</summary>
+  {% if certificate.internal_import_id %}
+  <p>Rättelser av mottagaren för interna importer behöver hanteras vid källan eftersom aktiveringen är knuten till importens mottagare.</p>
+  {% else %}
+  <p>Den nuvarande mottagaren och anslutna företag förlorar åtkomst. Den nya mottagaren och dess behöriga företag får åtkomst.</p>
+  <form autocomplete="off" method="post" action="{{ url_for('admin.admin_change_certificate', pdf_id=certificate.id) }}">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <input type="hidden" name="atgard" value="flytta">
+    <label>Ny mottagares personnummer <input type="text" name="personnummer" autocomplete="off" required></label>
+    <label>Ny mottagares e-postadress <input type="email" name="epost" maxlength="254" required></label>
+    <label>Motivering
+      <select name="skal" required>
+        <option value="">Välj motivering</option>
+        {% for value, label in correction_reasons.items() %}<option value="{{ value }}">{{ label }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="certificate-confirmation"><input type="checkbox" name="bekrafta" value="ja" required> Jag har kontrollerat mottagarens uppgifter och bekräftar ändringen.</label>
+    <button type="submit">Rätta mottagare</button>
+  </form>
+  {% endif %}
+</details>
+
+<details class="panel">
+  <summary>Radera intyg</summary>
+  <p>PDF-filen tas bort och kan inte öppnas av mottagaren eller anslutna företag.{% if certificate.internal_import_id %} Importreferensen sparas. API:et kommer att rapportera att intyget har tagits bort.{% endif %}</p>
+  <form method="post" action="{{ url_for('admin.admin_change_certificate', pdf_id=certificate.id) }}">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <input type="hidden" name="atgard" value="radera">
+    <label class="certificate-confirmation"><input type="checkbox" name="bekrafta" value="ja" required> Jag bekräftar att intyget ska raderas.</label>
+    <button type="submit" class="danger">Radera intyg</button>
+  </form>
+</details>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

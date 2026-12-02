@@ -1,0 +1,105 @@
+{% extends 'admin_base.html' %}
+{% block title %}Integrationer{% endblock %}
+{% block head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/admin_certificates.css') }}">
+{% endblock %}
+{% block content %}
+<h1>Integrationer</h1>
+<section class="panel" aria-labelledby="internal-imports-heading">
+  <h2 id="internal-imports-heading">Importer från interna intygs-API:et</h2>
+  <form id="integration-filters" class="certificate-filters" method="post" action="{{ url_for('admin.admin_integrations') }}">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <label>Import-ID eller intygs-ID <input type="search" name="sok" value="{{ requested }}" maxlength="36"></label>
+    <label>Status
+      <select name="status">
+        <option value="">Alla importer</option>
+        <option value="saknas"{{ ' selected' if status == 'saknas' }}>Intyg saknas</option>
+        <option value="mottagare"{{ ' selected' if status == 'mottagare' }}>Mottagarkonto saknas</option>
+        <option value="aktivering"{{ ' selected' if status == 'aktivering' }}>Aktiveringsmejl misslyckades</option>
+      </select>
+    </label>
+    <label>Sortering
+      <select name="sortering">
+        <option value="">Nyaste importer</option>
+        <option value="aldst"{{ ' selected' if order == 'aldst' }}>Äldsta importer</option>
+      </select>
+    </label>
+    <div class="certificate-actions">
+      <button class="btn" type="submit">Filtrera</button>
+      <a href="{{ url_for('admin.admin_integrations') }}">Rensa filter</a>
+    </div>
+  </form>
+
+  {% if imports %}
+  <div class="certificate-table-scroll" tabindex="0" role="region" aria-label="Importresultat">
+    <table class="certificate-table">
+      <thead><tr><th scope="col">Import-ID</th><th scope="col">Intyg och version</th><th scope="col">Mottagare</th><th scope="col">Aktiveringsmejl</th><th scope="col">Tidpunkter (UTC)</th></tr></thead>
+      <tbody>
+        {% for item in imports %}
+        <tr>
+          <td>{{ item.id }}</td>
+          <td>
+            {% if item.filename %}
+              <a href="{{ url_for('admin.admin_certificate_detail', pdf_id=item.pdf_id) }}">{{ item.filename }}</a>
+            {% else %}<strong>Intyg saknas</strong>{% endif %}
+            <small>Intyg {{ item.pdf_id }} · Version {{ item.version }}</small>
+          </td>
+          <td>
+            {% if item.active_account_id %}<a href="{{ url_for('admin.admin_account_detail', account_id=item.active_account_id, status='aktiv') }}">{{ item.recipient }}</a>
+            {% elif item.pending_account_id %}<a href="{{ url_for('admin.admin_account_detail', account_id=item.pending_account_id, status='vantande') }}">{{ item.recipient }}</a>
+            <small>Väntar på aktivering</small>
+            {% elif item.filename %}Mottagarkonto saknas{% else %}Uppgift saknas{% endif %}
+          </td>
+          <td>
+            {% if item.has_activation %}
+              {{ activation_labels.get(item.activation_state, 'Status saknas') }}
+              {% if item.attempts is not none %}<small>Försök {{ item.attempts }}</small>{% endif %}
+              {% if item.error_code %}<small>{{ activation_errors.get(item.error_code, 'Utskicket behöver granskas i e-postöversikten.') }}</small>{% endif %}
+            {% else %}Ingen aktivering skapades{% endif %}
+          </td>
+          <td>
+            {% if item.first_import %}{{ item.first_import.strftime('%Y-%m-%d %H:%M') }}{% else %}Importtid saknas{% endif %}
+            {% if item.last_operation and item.last_operation != item.first_import %}<small>Senaste API-åtgärd {{ item.last_operation.strftime('%Y-%m-%d %H:%M') }}</small>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p>Inga importer matchar filtret.</p>
+  {% endif %}
+  {% if page > 1 or has_next %}
+  <nav class="certificate-actions" aria-label="Resultatsidor">
+    {% if page > 1 %}<button type="submit" form="integration-filters" name="sida" value="{{ page - 1 }}">Föregående</button>{% endif %}
+    <span>Sida {{ page }}</span>
+    {% if has_next %}<button type="submit" form="integration-filters" name="sida" value="{{ page + 1 }}">Nästa</button>{% endif %}
+  </nav>
+  {% endif %}
+</section>
+<section class="panel" aria-labelledby="import-errors-heading">
+  <h2 id="import-errors-heading">Senaste registrerade importfel</h2>
+  {% if import_errors %}
+  <p>Fel från autentiserade anrop visas per timme för de senaste 30 dagarna.</p>
+  <div class="certificate-table-scroll" tabindex="0" role="region" aria-label="Importfel">
+    <table class="certificate-table">
+      <thead><tr><th scope="col">Timme (UTC)</th><th scope="col">Åtgärd</th><th scope="col">Fel</th><th scope="col">Antal</th><th scope="col">Senaste förfråge-ID</th></tr></thead>
+      <tbody>
+        {% for error in import_errors %}
+        <tr>
+          <td>{{ error.hour.strftime('%Y-%m-%d %H:00') }}</td>
+          <td>{{ 'Import' if error.operation == 'import' else 'PDF-ersättning' }}</td>
+          <td>{{ error_messages.get(error.code, 'Anropet misslyckades.') }} <small>HTTP {{ error.status }} · {{ error.code }}</small></td>
+          <td>{{ error.count }}</td>
+          <td>{{ error.last_request_id }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p>Inga importfel har registrerats.</p>
+  {% endif %}
+</section>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

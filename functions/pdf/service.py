@@ -150,6 +150,32 @@ def save_pdfs_for_user(
     """Validera samtliga PDF:er före gemensam lagring."""
     logger = logger or logging.getLogger(__name__)
     pnr_hash = functions.hash_value(functions.normalize_personnummer(pnr))
+    blobs = prepare_pdf_blobs(pnr_hash, uploads, note=note, expires_on=expires_on, logger=logger)
+    pdf_ids = store_new_pdf_blobs(pnr_hash, blobs)
+    for pdf_id in pdf_ids:
+        logger.info("Sparade PDF för %s med id %s", mask_hash(pnr_hash), pdf_id)
+    return [
+        {
+            "id": pdf_id,
+            "filename": blob.filename,
+            "categories": blob.categories,
+            "note": blob.note,
+            "expires_on": blob.expires_on,
+        }
+        for pdf_id, blob in zip(pdf_ids, blobs)
+    ]
+
+
+def prepare_pdf_blobs(
+    pnr_hash: str,
+    uploads: Sequence[tuple[FileStorage, Sequence[str]]],
+    *,
+    note: str = "",
+    expires_on: date | None = None,
+    logger: logging.Logger | None = None,
+) -> list[PdfBlob]:
+    """Validera en sats före lagring, utan att hålla skrivlås under skanning."""
+    logger = logger or logging.getLogger(__name__)
     masked_pnr = mask_hash(pnr_hash)
     names_and_mimes = [
         _pdf_upload_name(file_storage.filename, file_storage.mimetype)
@@ -174,19 +200,7 @@ def save_pdfs_for_user(
         content = _read_upload_pdf(file_storage, mime, masked_pnr, logger)
         blobs.append(PdfBlob(filename, content, selected_categories, note, expires_on))
 
-    pdf_ids = store_new_pdf_blobs(pnr_hash, blobs)
-    for pdf_id in pdf_ids:
-        logger.info("Sparade PDF för %s med id %s", masked_pnr, pdf_id)
-    return [
-        {
-            "id": pdf_id,
-            "filename": blob.filename,
-            "categories": blob.categories,
-            "note": blob.note,
-            "expires_on": blob.expires_on,
-        }
-        for pdf_id, blob in zip(pdf_ids, blobs)
-    ]
+    return blobs
 
 
 def _read_upload_pdf(

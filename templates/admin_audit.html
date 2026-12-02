@@ -1,0 +1,56 @@
+{% extends 'admin_base.html' %}
+{% block title %}Revisionshistorik{% endblock %}
+{% block content %}
+<header class="admin-page-header"><h1>Revisionshistorik</h1></header>
+{% if error %}<p role="alert" class="admin-feedback admin-feedback-error">{{ error }}</p>{% endif %}
+<section class="panel" aria-label="Administrativa åtgärder">
+  <form method="post" class="admin-filters">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <label>Område <select name="omrade">
+      <option value="">Alla områden</option>
+      {% for key, label in areas.items() %}<option value="{{ key }}"{% if key == area %} selected{% endif %}>{{ label }}</option>{% endfor %}
+    </select></label>
+    <div class="admin-field">
+      <label for="audit-admin-account">Administratörskonto</label>
+      <select id="audit-admin-account" name="administratorkonto">
+        <option value="">Alla administratörskonton</option>
+        {% for account in admin_accounts %}
+        <option value="{{ account.id }}"{% if account.id|string == actor_account %} selected{% endif %}>
+          {{ account.display_name }} ({{ account.username }}){% if not account.active %} · Inaktivt{% endif %}
+        </option>
+        {% endfor %}
+        <option value="aldre"{% if actor_account == 'aldre' %} selected{% endif %}>Äldre poster med okänt konto</option>
+      </select>
+    </div>
+    <label>Namn vid åtgärden <input name="administrator" type="text" value="{{ actor }}" maxlength="100"></label>
+    <label>Åtgärd <input name="atgard" type="search" value="{{ action }}" maxlength="100"></label>
+    <label>Postreferens <input name="post" type="search" value="{{ target }}" maxlength="80"></label>
+    <label>Från <input name="fran" type="date" value="{{ start }}"></label>
+    <label>Till <input name="till" type="date" value="{{ end }}"></label>
+    <button class="btn" name="sida" value="1">Filtrera</button>
+    {% if entries %}
+    <div tabindex="0" class="admin-table-scroll" role="region" aria-label="Revisionshistorik">
+      <table>
+        <thead><tr><th scope="col">Tid</th><th scope="col">Administratör</th><th scope="col">Område</th><th scope="col">Åtgärd</th><th scope="col">Postreferenser</th></tr></thead>
+        <tbody>{% for entry in entries %}
+        <tr><td>{{ entry.created_at|datetimeformat }}</td><td>{{ entry.admin }}<br>
+          {% if entry.admin_account_id %}
+          <small>{{ entry.admin_account_username }} · Konto {{ entry.admin_account_id }}</small>
+          {% else %}
+          <small>Äldre post · Konto okänt</small>
+          {% endif %}
+          </td><td>{{ entry.area }}</td><td>{{ entry.action }}</td>
+          <td>{{ entry.references|join(', ') or '—' }}</td></tr>
+        {% endfor %}</tbody>
+      </table>
+    </div>
+    {% elif not error %}<p class="admin-results">Inga åtgärder matchar filtret.</p>{% endif %}
+    {% if page > 1 or has_next %}<div class="admin-pagination" aria-label="Sidindelning">
+      {% if page > 1 %}<button class="btn btn-outline" name="sida" value="{{ page - 1 }}">Föregående</button>{% endif %}
+      <span>Sida {{ page }}</span>
+      {% if has_next %}<button class="btn btn-outline" name="sida" value="{{ page + 1 }}">Nästa</button>{% endif %}
+    </div>{% endif %}
+  </form>
+</section>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

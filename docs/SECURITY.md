@@ -22,6 +22,10 @@ Hittar du en säkerhetsbrist i projektet eller den publika tjänsten ska du rapp
 
 ## Relaterade dokument
 
+Adminpanelen kräver en administratörssession för alla arbetsvyer och en sessionsbunden CSRF-token för skrivningar. Personnummeruppslag skickas i skyddade formuläranrop. Avancerat exponerar endast en explicit uppsättning tabeller och fält. Utskicks- och revisionsvyer visar tillåtna statusar och referenser. Råa token, lösenordshashar och anslutningsuppgifter visas aldrig där. Se [adminpanelens säkerhetskontrakt](ADMIN_PANEL.md).
+
+Administratörssessionen behöver matcha ett aktivt individuellt konto och kontots aktuella sessionsversion. Första godkända inloggningen med äldre miljöuppgifter migrerar kontot en gång. Revisionsidentiteten kommer från den verifierade sessionen och sparas tillsammans med kontots stabila ID. Återställningstoken lagras som envägshashar. Inaktivering, kontots e-postbyte och ändrat lösenord ogiltigförklarar tidigare sessioner och återställningslänkar.
+
 - [Kritiska händelser och aviseringar](CRITICAL_EVENTS_NOTIFICATIONS.md)
 - [Publik drift med Cloudflare](PUBLIC_DEPLOYMENT_CLOUDFLARE.md)
 - [Loggningsstilguide](loggningsstilguide.md)

@@ -182,6 +182,7 @@ def test_application_approval_handles_legacy_tables_without_timestamp_defaults(
                     name VARCHAR NOT NULL,
                     email VARCHAR NOT NULL,
                     created_via_application_id INTEGER,
+                    requires_login_email BOOLEAN NOT NULL DEFAULT FALSE,
                     created_at DATETIME NOT NULL,
                     updated_at DATETIME NOT NULL,
                     UNIQUE(email, role)
@@ -197,6 +198,7 @@ def test_application_approval_handles_legacy_tables_without_timestamp_defaults(
                     name VARCHAR NOT NULL,
                     email VARCHAR NOT NULL UNIQUE,
                     activation_token VARCHAR,
+                    blocked BOOLEAN NOT NULL DEFAULT FALSE,
                     created_at DATETIME NOT NULL
                 )
                 """
@@ -684,7 +686,8 @@ def test_standard_application_approval_handles_pending_users_without_orgnr_defau
                     username VARCHAR NOT NULL,
                     email VARCHAR NOT NULL,
                     personnummer VARCHAR NOT NULL UNIQUE,
-                    orgnr_normalized VARCHAR NOT NULL
+                    orgnr_normalized VARCHAR NOT NULL,
+                    blocked BOOLEAN NOT NULL DEFAULT FALSE
                 )
                 """
             )
@@ -695,10 +698,17 @@ def test_standard_application_approval_handles_pending_users_without_orgnr_defau
     assert result["user_activation_required"] is True
     with fresh_app_db.connect() as conn:
         pending_user = conn.execute(functions.pending_users_table.select()).first()
+        application = conn.execute(
+            functions.application_requests_table.select().where(
+                functions.application_requests_table.c.id == application_id
+            )
+        ).one()
 
     assert pending_user is not None
     assert pending_user.email == "legacy-standard@example.com"
     assert pending_user.orgnr_normalized == ""
+    assert application.status == "approved"
+    assert application.reviewed_by == "admin"
 
 
 def test_standard_application_rejects_orgnr(fresh_app_db):
@@ -716,10 +726,5 @@ def test_standard_application_rejects_orgnr(fresh_app_db):
             personnummer="8801011234",
         )
 
-        application = conn.execute(
-            functions.application_requests_table.select().where(
-                functions.application_requests_table.c.id == application_id
-            )
-        ).first()
-        assert application.status == "approved"
-        assert application.reviewed_by == "admin"
+    with fresh_app_db.connect() as conn:
+        assert conn.execute(functions.application_requests_table.select()).first() is None

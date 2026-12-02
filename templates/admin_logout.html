@@ -1,0 +1,11 @@
+{% extends 'admin_base.html' %}
+{% block title %}Logga ut{% endblock %}
+{% block content %}
+<h1>Logga ut</h1>
+<form action="{{ url_for('admin.logout_admin') }}" method="post" class="panel">
+  <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+  {% if error %}<p class="admin-feedback admin-feedback-error" role="alert">{{ error }}</p>{% endif %}
+  <button type="submit" class="btn">Logga ut</button>
+</form>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

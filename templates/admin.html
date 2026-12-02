@@ -1,77 +1,55 @@
-<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->
-{% extends 'base.html' %}
-{% block title %}Admin — Start{% endblock %}
+{% extends 'admin_base.html' %}
+{% block title %}Översikt{% endblock %}
 {% block content %}
-<h1>Admin — Start</h1>
-<p>Välj vad du vill göra. Varje område ligger på en egen sida så att det blir enklare att hitta rätt.</p>
-
-<nav class="admin-nav" aria-label="Administrationsnavigering">
-    <a class="btn" href="{{ url_for('admin') }}">Start</a>
-    <a class="btn" href="{{ url_for('admin_accounts') }}">Konton &amp; återställning</a>
-    <a class="btn" href="{{ url_for('admin_certificates') }}">Intyg &amp; verifiering</a>
-    <a class="btn" href="{{ url_for('admin_company_accounts') }}">Företagskonton</a>
-    <a class="btn" href="{{ url_for('admin_applications') }}">Ansökningar</a>
-    <a class="btn" href="{{ url_for('admin_invoicing') }}">Fakturering</a>
-    <a class="btn" href="{{ url_for('admin_advanced') }}">Avancerade verktyg</a>
-    <a class="btn" href="{{ url_for('admin_guide') }}">Guide</a>
-</nav>
-
-<section class="panel">
-    <h2>Snabbguide</h2>
-    <ol class="admin-guide">
-        <li>Öppna rätt sida i navigeringen ovan.</li>
-        <li>Följ instruktionen vid formuläret och fyll i uppgifterna.</li>
-        <li>Kontrollera att bekräftelsen visas innan du lämnar sidan.</li>
-    </ol>
-    <p>Behöver du hjälp? Läs guiden i dokumentationen och följ stegen punkt för punkt.</p>
-</section>
-
-<section class="panel">
-    <h2>Viktig information</h2>
-    <ul class="admin-guide">
-        <li>Du är inloggad som: <strong>{{ session.get('admin_username', 'okänd') }}</strong>.</li>
-        <li>Allt du gör loggas och kan följas upp.</li>
-        <li>Åtgärder som tar bort data kan inte ångras.</li>
-        <li>Be alltid om extra kontroll innan du raderar konto eller intyg.</li>
+{% macro list_item(label, value, href) %}
+  <li><a href="{{ href }}"><span>{{ label }}</span><strong>{{ value }}</strong></a></li>
+{% endmacro %}
+<header class="admin-page-header"><h1>Översikt</h1></header>
+<div class="admin-overview-grid">
+  <section class="panel admin-overview-tasks" aria-labelledby="admin-work-title">
+    <h2 id="admin-work-title">Att följa upp</h2>
+    <ul class="admin-metric-list">
+      {{ list_item('Väntande ansökningar', counts.applications, url_for('admin.admin_applications', status='pending')) }}
+      {{ list_item('Väntande standardaktiveringar', counts.private_pending, url_for('admin.admin_accounts', status='vantande')) }}
+      {{ list_item('Väntande företagsaktiveringar', counts.company_pending, url_for('admin.admin_company_accounts', status='vantande')) }}
+      {% if admin_has_route('admin.admin_link_requests') %}
+      {{ list_item('Väntande kopplingsförfrågningar', counts.company_requests + counts.organization_requests, url_for('admin.admin_link_requests', status='pending')) }}
+      {% else %}
+      <li><span>Väntande kopplingsförfrågningar</span><strong>{{ counts.company_requests + counts.organization_requests }}</strong></li>
+      {% endif %}
+      {{ list_item('Intyg som går ut inom 30 dagar', counts.expiring, url_for('admin.admin_certificates', status='snart')) }}
+      {{ list_item('Utgångna intyg', counts.expired, url_for('admin.admin_certificates', status='utgangna')) }}
+      {% if admin_has_route('admin.admin_mail') %}
+      {{ list_item('Misslyckade e-postutskick', counts.failed_activations + counts.failed_mail, url_for('admin.admin_mail', status='misslyckat')) }}
+      {% else %}
+      <li><span>Misslyckade interna aktiveringsmejl</span><strong>{{ counts.failed_activations }}</strong></li>
+      {% endif %}
     </ul>
-</section>
-
-<section class="panel">
-    <h2>Senaste adminlogg</h2>
-    <p>Här ser du de senaste åtgärderna. För full historik använd avancerade verktyg.</p>
-    <div class="table-scroll">
-        <table>
-            <thead>
-                <tr>
-                    <th>Tid</th>
-                    <th>Administratör</th>
-                    <th>Åtgärd</th>
-                    <th>Detaljer</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% if admin_log_entries %}
-                    {% for entry in admin_log_entries %}
-                    <tr>
-                        <td>{{ entry.created_at }}</td>
-                        <td>{{ entry.admin }}</td>
-                        <td>{{ entry.action }}</td>
-                        <td>{{ entry.details }}</td>
-                    </tr>
-                    {% endfor %}
-                {% else %}
-                    <tr>
-                        <td colspan="4">Ingen logg att visa ännu.</td>
-                    </tr>
-                {% endif %}
-            </tbody>
-        </table>
-    </div>
-</section>
-
-<section class="panel">
-    <h2>Dokumentation</h2>
-    <p>Superenkel guide för adminpanelen finns på sidan <a href="{{ url_for('admin_guide') }}">Guide</a>.</p>
+  </section>
+  <section class="panel" aria-labelledby="admin-register-title">
+    <h2 id="admin-register-title">Register</h2>
+    <ul class="admin-metric-list">
+      {{ list_item('Standardkonton', counts.standard_active + counts.standard_pending, url_for('admin.admin_accounts')) }}
+      {{ list_item('Spärrade standardkonton', counts.blocked_active + counts.blocked_pending, url_for('admin.admin_accounts', status='sparrade')) }}
+      {{ list_item('Företagskonton', counts.company_accounts, url_for('admin.admin_company_accounts')) }}
+      {{ list_item('Företag', counts.companies, url_for('admin.admin_invoicing')) }}
+      {{ list_item('Registrerade intyg', counts.certificates, url_for('admin.admin_certificates')) }}
+    </ul>
+  </section>
+</div>
+<section class="panel" aria-labelledby="admin-recent-title">
+  <h2 id="admin-recent-title">Senaste administrativa åtgärder</h2>
+  {% if admin_has_route('admin.admin_audit') %}<a href="{{ url_for('admin.admin_audit') }}">Öppna revisionshistoriken</a>{% endif %}
+  {% if audit %}
+  <div class="admin-table-scroll" tabindex="0" role="region" aria-label="Senaste åtgärder">
+    <table>
+      <thead><tr><th scope="col">Åtgärd</th><th scope="col">Administratör</th><th scope="col">Tid</th></tr></thead>
+      <tbody>{% for entry in audit %}
+        <tr><td>{{ entry.action }}</td><td>{{ entry.admin }}{% if entry.admin_account_username and entry.admin_account_username != entry.admin %}<br><small>{{ entry.admin_account_username }}</small>{% endif %}</td><td>{{ entry.created_at|datetimeformat }}</td></tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+  {% else %}<p>Det finns inga administrativa åtgärder att visa ännu.</p>{% endif %}
 </section>
 {% endblock %}
-<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

@@ -1,4 +1,3 @@
-import base64
 from datetime import datetime, timedelta
 
 import pytest
@@ -19,91 +18,58 @@ def test_get_table_schema_describes_known_columns(empty_db):
 
     assert schema["id"]["primary_key"] is True
     assert schema["username"]["type"] == "String"
-    assert schema["personnummer"]["nullable"] is False
+    assert schema["username"]["editable"] is True
+    assert set(schema) == {"id", "username"}
 
     with pytest.raises(ValueError):
         functions.get_table_schema("finns_inte")
 
 
-def test_table_admin_binary_round_trip_and_literal_search(empty_db):
-    _ = empty_db
-    personnummer_hash = functions.hash_value("199001019999")
-    encoded_content = base64.b64encode(b"%PDF-1.4 test").decode("ascii")
-
-    first_row = functions.create_table_row(
-        "user_pdfs",
-        {
-            "personnummer": personnummer_hash,
-            "filename": "100%_plan.pdf",
-            "content": encoded_content,
-            "categories": "kursintyg",
-        },
-    )
-    second_row = functions.create_table_row(
-        "user_pdfs",
-        {
-            "personnummer": personnummer_hash,
-            "filename": "tom.pdf",
-            "content": "",
-            "categories": "",
-        },
-    )
-    functions.create_table_row(
-        "user_pdfs",
-        {
-            "personnummer": personnummer_hash,
-            "filename": "100abcxplan.pdf",
-            "content": encoded_content,
-            "categories": "annat",
-        },
-    )
-
-    matching_rows = functions.fetch_table_rows("user_pdfs", search="100%_plan")
-    empty_content_rows = functions.fetch_table_rows("user_pdfs", search="tom.pdf")
-
-    assert first_row["content"] == encoded_content
-    assert second_row["content"] == ""
-    assert [row["filename"] for row in matching_rows] == ["100%_plan.pdf"]
-    assert empty_content_rows[0]["content"] == ""
-
-
-def test_table_admin_update_delete_and_validation_errors(empty_db):
-    _ = empty_db
-    row = functions.create_table_row(
-        "pending_users",
-        {
-            "username": "Tabellrad",
-            "email": "tabellrad@example.com",
-            "personnummer": functions.hash_value("200001019999"),
-            "orgnr_normalized": "",
-        },
-    )
-
-    assert functions.update_table_row(
-        "pending_users", row["id"], {"username": "Uppdaterad"}
-    )
-    assert functions.update_table_row(
-        "pending_users", 999999, {"username": "Finns inte"}
-    ) is False
-    assert functions.delete_table_row("pending_users", row["id"]) is True
-    assert functions.delete_table_row("pending_users", row["id"]) is False
-    assert functions.fetch_table_rows("pending_users", search="Uppdaterad") == []
-
-    with pytest.raises(ValueError):
-        functions.create_table_row("pending_users", {"id": row["id"]})
-
-    with pytest.raises(ValueError):
-        functions.update_table_row("pending_users", row["id"], {"id": row["id"]})
-
-    with pytest.raises(ValueError):
-        functions.create_table_row(
-            "user_pdfs",
-            {
-                "personnummer": functions.hash_value("200101019999"),
-                "filename": "ogiltig.pdf",
-                "content": 123,
-            },
+def test_table_admin_hides_binary_content_and_uses_literal_search(empty_db):
+    with empty_db.begin() as conn:
+        conn.execute(
+            functions.user_pdfs_table.insert(),
+            [
+                {
+                    "personnummer": functions.hash_value("199001019999"),
+                    "filename": name,
+                    "content": b"%PDF-1.4 test",
+                    "categories": "historisk-kategori",
+                }
+                for name in ("100%_plan.pdf", "100abcxplan.pdf")
+            ],
         )
+
+    matching_rows, has_next = functions.fetch_table_rows("user_pdfs", search="100%_PLAN")
+
+    assert not has_next
+    assert [row["filename"] for row in matching_rows] == ["100%_plan.pdf"]
+    assert matching_rows[0]["categories"] == "historisk-kategori"
+    assert set(matching_rows[0]) == {"id", "filename", "categories", "expires_on", "note", "revision"}
+
+
+def test_table_admin_rejects_protected_fields_and_handles_missing_row(empty_db):
+    with empty_db.begin() as conn:
+        conn.execute(
+            functions.pending_users_table.insert().values(
+                username="Tabellrad",
+                email="tabellrad@example.com",
+                personnummer=functions.hash_value("200001019999"),
+            )
+        )
+    rows, _ = functions.fetch_table_rows("pending_users")
+    row, = rows
+    options = {"revision": row["revision"], "admin": "testadmin"}
+    missing = functions.update_table_row(
+        "pending_users", 999999, {"username": "Finns inte"}, **options
+    )
+    assert missing is None
+    for protected in ("id", "email", "personnummer", "orgnr_normalized", "password", "okänd"):
+        with pytest.raises(ValueError, match="får inte ändras"):
+            functions.update_table_row(
+                "pending_users", row["id"], {"username": "Nytt namn", protected: "x"}, **options
+            )
+    assert functions.fetch_table_rows("pending_users")[0] == [row]
 
 
 def test_get_public_organization_overview_counts_users_and_company(empty_db):
@@ -233,6 +199,7 @@ def test_register_standard_account_sets_org_request_fields_without_db_defaults(e
                     user_email TEXT NOT NULL,
                     status TEXT NOT NULL,
                     handled_by_supervisor_email TEXT,
+                    handled_by_admin TEXT,
                     created_at DATETIME NOT NULL,
                     updated_at DATETIME NOT NULL,
                     handled_at DATETIME,

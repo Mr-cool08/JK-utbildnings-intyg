@@ -51,8 +51,8 @@
             <a class="btn btn-secondary" href="{{ url_for('pricing') }}">Se priser</a>
             <a class="btn" href="{{ url_for('terms_of_service') }}">Läs villkoren</a>
         </div>
-        
-        <p>Har du frågor under tiden? Hör av dig till <a href="mailto:support@utbildningsintyg.se">support@utbildningsintyg.se</a> så hjälper vi dig.</p>
+
+        <p>Har du frågor under tiden? Hör av dig till <a href="mailto:{{ support_email() }}">{{ support_email() }}</a> så hjälper vi dig.</p>
     </div>
 </section>
 
@@ -65,7 +65,7 @@
         </li>
         <li>
             <h3>Stäm av kontaktvägar</h3>
-            <p>Säkerställ att e-postadressen du angav är bevakad och att support@utbildningsintyg.se är tillagd som betrodd avsändare.</p>
+            <p>Säkerställ att e-postadressen du angav är bevakad och att {{ support_email() }} är tillagd som betrodd avsändare.</p>
         </li>
         <li>
             <h3>Planera behörigheter</h3>

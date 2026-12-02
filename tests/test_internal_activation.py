@@ -1,3 +1,4 @@
+from conftest import bind_test_admin_session
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from secrets import token_hex, token_urlsafe
@@ -102,8 +103,7 @@ def test_admin_resend_rotates_token_and_uses_stored_recipient(queued_account, mo
     with app.app.test_client() as client:
         assert client.get(original).status_code == 200
         with client.session_transaction() as browser_session:
-            browser_session["admin_logged_in"] = True
-            browser_session["admin_username"] = "test_admin"
+            bind_test_admin_session(browser_session, "test_admin")
             csrf_token = browser_session["csrf_token"]
         response = client.post(
             "/admin/api/konton/skapa-losenordslank",
@@ -220,8 +220,7 @@ def test_changed_email_requeues_delivered_invitation(queued_account, monkeypatch
     with app.app.test_client() as client:
         assert client.get(original).status_code == 200
         with client.session_transaction() as browser_session:
-            browser_session["admin_logged_in"] = True
-            browser_session["admin_username"] = "test_admin"
+            bind_test_admin_session(browser_session, "test_admin")
             csrf_token = browser_session["csrf_token"]
         response = client.post(
             "/admin/api/konton/uppdatera",

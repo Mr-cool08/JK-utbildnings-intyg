@@ -1,0 +1,75 @@
+{% extends 'admin_base.html' %}
+{% block title %}Kopplingsförfrågningar{% endblock %}
+{% block content %}
+<header class="admin-page-header">
+    <h1>Kopplingsförfrågningar</h1>
+    <p>Visa förfrågningar från företagskonton och standardkonton samt tidigare beslut.</p>
+</header>
+<section class="panel admin-company-fields">
+    <form method="get" class="inline-form">
+        <label for="request-status">Status</label>
+        <select id="request-status" name="status">
+            <option value="">Alla statusar</option>
+            {% for value, label in statuses.items() %}<option value="{{ value }}"{% if value == status %} selected{% endif %}>{{ label }}</option>{% endfor %}
+        </select>
+        <label for="request-user">Användarnamn</label>
+        <input id="request-user" name="anvandare" value="{{ username }}" maxlength="200" type="search">
+        <label for="request-orgnr">Organisationsnummer</label>
+        <input id="request-orgnr" name="orgnr" value="{{ orgnr }}" maxlength="24">
+        <label for="request-sort">Sortering</label>
+        <select id="request-sort" name="sort">
+            <option value="latest">Senaste först</option>
+            <option value="oldest"{% if sort == 'oldest' %} selected{% endif %}>Äldsta först</option>
+        </select>
+        <button class="btn" type="submit">Filtrera</button>
+    </form>
+    {% if records %}
+    <div class="table-scroll" tabindex="0" role="region" aria-label="Kopplingsförfrågningar">
+    <table class="data-table admin-request-table" role="table">
+        <thead><tr><th scope="col">Standardkonto</th><th scope="col">Organisation</th><th scope="col">Initierad av</th><th scope="col">Status</th><th scope="col">Hantering</th></tr></thead>
+        <tbody>
+            {% for record in records %}
+            <tr>
+                <th scope="row">{{ record.username }}</th>
+                <td data-label="Organisation">
+                    {% if record.company_id %}<a href="{{ url_for('admin.admin_company_detail', company_id=record.company_id) }}">{{ record.company_name }}</a>{% else %}{{ record.orgnr or 'Organisation saknas' }}{% endif %}
+                </td>
+                <td data-label="Initierad av">{{ record.initiator }}<br>{{ record.created_at|datetimeformat('%Y-%m-%d %H:%M') }}</td>
+                <td data-label="Status"><span class="admin-status">{{ statuses.get(record.status, 'Status saknas') }}</span></td>
+                <td data-label="Hantering">
+                {% if record.status == 'pending' %}
+                    <details>
+                        <summary>Avbryt förfrågan</summary>
+                        <form class="stacked-form" method="post" action="{{ url_for('admin.admin_cancel_link_request', kind=record.kind, request_id=record.id) }}">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                            <label for="reason-{{ record.kind }}-{{ record.id }}">Motivering</label>
+                            <select id="reason-{{ record.kind }}-{{ record.id }}" name="reason" required>
+                                <option value="">Välj motivering</option>
+                                {% for value, label in reasons.items() %}<option value="{{ value }}">{{ label }}</option>{% endfor %}
+                            </select>
+                            <label><input type="checkbox" name="confirm" value="yes" required> Jag bekräftar att förfrågan ska avbrytas.</label>
+                            <button class="btn btn-danger" type="submit">Avbryt</button>
+                        </form>
+                    </details>
+                {% else %}
+                    {{ record.actor or 'Uppgift saknas' }}{% if record.handled_at %}<br>{{ record.handled_at|datetimeformat('%Y-%m-%d %H:%M') }}{% endif %}
+                {% endif %}
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    </div>
+    {% else %}
+    <p role="status">Inga kopplingsförfrågningar matchar de valda filtren.</p>
+    {% endif %}
+    {% if page > 1 or has_next %}
+    <nav class="admin-pagination" aria-label="Förfrågningssidor">
+        {% if page > 1 %}<a href="{{ url_for('admin.admin_link_requests', status=status, anvandare=username, orgnr=orgnr, sort=sort, page=page-1) }}">Föregående</a>{% endif %}
+        <span aria-current="page">Sida {{ page }}</span>
+        {% if has_next %}<a href="{{ url_for('admin.admin_link_requests', status=status, anvandare=username, orgnr=orgnr, sort=sort, page=page+1) }}">Nästa</a>{% endif %}
+    </nav>
+    {% endif %}
+</section>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

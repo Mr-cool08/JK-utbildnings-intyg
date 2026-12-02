@@ -1,0 +1,85 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+from sqlalchemy import delete, func, select, update
+
+from app import app
+from functions.admin_authentication import authenticate_admin_account
+from functions.database import admin_accounts_table, admin_audit_log_table
+from functions.hashing import verify_password
+
+
+def _login(client, username: str = "test_admin", password: str = "test_password_123"):
+    client.get("/login_admin")
+    with client.session_transaction() as browser:
+        token = browser["csrf_token"]
+    return client.post(
+        "/login_admin", data={"username": username, "password": password, "csrf_token": token}
+    )
+
+
+def test_legacy_cookie_cannot_authorize_an_administrative_request(empty_db):
+    with app.test_client() as client:
+        with client.session_transaction() as browser:
+            browser.update(admin_logged_in=True, admin_username="test_admin")
+        assert client.get("/admin").status_code == 302
+        assert client.get("/admin/api/konton/lista").status_code == 403
+        with client.session_transaction() as browser:
+            assert "admin_logged_in" not in browser and "admin_username" not in browser
+
+
+def test_existing_credentials_migrate_once_and_identify_its_actor(empty_db, monkeypatch):
+    with app.test_client() as client:
+        assert _login(client).status_code == 302
+        page = client.get("/admin")
+        assert (
+            page.status_code == 200 and b"Inloggad som" in page.data and b"test_admin" in page.data
+        )
+        with client.session_transaction() as browser:
+            account_id = browser["admin_id"]
+        with empty_db.connect() as conn:
+            record = conn.execute(select(admin_accounts_table)).one()
+            assert record.id == account_id and record.password_hash != "test_password_123"
+            assert verify_password(record.password_hash, "test_password_123")
+            assert record.email is None
+            events = conn.execute(select(admin_audit_log_table)).all()
+            assert {event.admin_account_id for event in events} == {account_id}
+            assert {event.admin_account_username for event in events} == {"test_admin"}
+
+    monkeypatch.setenv("admin_password", "syntetiskt-nytt-miljolosenord")
+    assert _login(app.test_client(), password="syntetiskt-nytt-miljolosenord").status_code == 401
+    assert _login(app.test_client()).status_code == 302
+    with empty_db.connect() as conn:
+        assert conn.scalar(select(func.count()).select_from(admin_accounts_table)) == 1
+
+
+def test_migration_marker_prevents_legacy_credentials_from_bootstrapping_again(empty_db):
+    assert authenticate_admin_account("test_admin", "test_password_123") is not None
+    assert authenticate_admin_account("missing", "syntetiskt-fel") is None
+    with empty_db.begin() as conn:
+        conn.execute(update(admin_accounts_table).values(active=False))
+    assert authenticate_admin_account("test_admin", "test_password_123") is None
+    # Emulate an accidentally emptied isolated account table while retaining migration state.
+    with empty_db.begin() as conn:
+        conn.execute(delete(admin_audit_log_table))
+        conn.execute(delete(admin_accounts_table))
+    assert authenticate_admin_account("test_admin", "test_password_123") is None
+
+
+def test_legacy_bootstrap_serializes_in_real_postgres(postgres_admin_db):
+    start = Barrier(2)
+
+    def authenticate():
+        start.wait(timeout=10)
+        return authenticate_admin_account("test_admin", "test_password_123")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        work = [pool.submit(authenticate) for _ in range(2)]
+        actors = [result.result(timeout=15) for result in work]
+    assert actors[0] is not None and actors[0] == actors[1]
+    with postgres_admin_db.connect() as conn:
+        assert conn.scalar(select(func.count()).select_from(admin_accounts_table)) == 1
+        assert conn.scalar(select(func.count()).select_from(admin_audit_log_table)) == 1
+
+
+# Copyright (c) Liam Suorsa and Mika Suorsa

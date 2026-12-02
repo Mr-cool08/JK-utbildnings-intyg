@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="csrf-token" content="{{ admin_csrf_token() }}">
+  <title>{% block title %}Administration{% endblock %} · Utbildningsintyg</title>
+  <link rel="icon" href="{{ url_for('favicon') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/base.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/admin.css') }}">
+  {% block head %}{% endblock %}
+</head>
+<body class="admin-workspace">
+  <a class="admin-skip" href="#admin-content">Hoppa till innehållet</a>
+  {% if admin_actor and not admin_public_endpoint %}
+  <div class="admin-shell">
+    <aside class="admin-sidebar">
+      <a class="admin-brand" href="{{ url_for('admin.admin') }}">
+        <img src="{{ url_for('static', filename='pictures/favicon_smaller.png') }}" width="34" height="34" alt="">
+        <span>Utbildningsintyg <small>Administration</small></span>
+      </a>
+      <p class="admin-user-label"><span>Inloggad som</span>
+        <strong>{{ admin_actor.display_name }}</strong>
+        {% if admin_actor.username != admin_actor.display_name %}<small>{{ admin_actor.username }}</small>{% endif %}
+      </p>
+      <details class="admin-menu" open>
+        <summary>Meny</summary>
+        <nav aria-label="Administration" class="admin-menu-links">
+          {% for group, links in admin_navigation %}
+          <div class="admin-menu-group" aria-label="{{ group }}">
+            <p>{{ group }}</p>
+            {% for endpoint, label in links %}
+            <a href="{{ url_for(endpoint) }}"{% if request.endpoint == endpoint %} aria-current="page"{% endif %}>{{ label }}</a>
+            {% endfor %}
+          </div>
+          {% endfor %}
+          <form action="{{ url_for('admin.logout_admin') }}" method="post" class="admin-signout">
+            <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+            <button type="submit">Logga ut</button>
+          </form>
+        </nav>
+      </details>
+    </aside>
+  {% else %}
+  <div class="admin-login-shell">
+  {% endif %}
+    <main id="admin-content" class="admin-content" tabindex="-1">
+      {% for category, message in get_flashed_messages(with_categories=true) %}
+      <p class="admin-feedback{% if category == 'error' %} admin-feedback-error{% endif %}" role="{{ 'alert' if category == 'error' else 'status' }}">{{ message }}</p>
+      {% endfor %}
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+  <p class="admin-feedback admin-loading" data-admin-loading role="status" hidden>Arbetar…</p>
+  <script src="{{ url_for('static', filename='js/admin_navigation.js') }}" defer></script>
+  <script src="{{ url_for('static', filename='js/admin_panel_storage.js') }}" defer></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

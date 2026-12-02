@@ -16,6 +16,7 @@ from sqlalchemy import (
     Column,
     Date,
     DateTime,
+    ForeignKey,
     Index,
     Integer,
     LargeBinary,
@@ -32,6 +33,7 @@ from sqlalchemy import (
     inspect,
     select,
     text,
+    true,
 )
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.engine.url import make_url
@@ -71,6 +73,7 @@ pending_users_table = Table(
     Column("email", String, nullable=False),
     Column("personnummer", String, nullable=False, unique=True),
     Column("orgnr_normalized", String, nullable=False, server_default="", index=True),
+    Column("blocked", Boolean, nullable=False, server_default=false()),
 )
 
 users_table = Table(
@@ -82,6 +85,8 @@ users_table = Table(
     Column("password", String, nullable=False),
     Column("personnummer", String, nullable=False, unique=True),
     Column("orgnr_normalized", String, nullable=False, server_default="", index=True),
+    Column("blocked", Boolean, nullable=False, server_default=false()),
+    Column("session_version", String(32), nullable=False, server_default=""),
 )
 
 user_pdfs_table = Table(
@@ -106,6 +111,37 @@ user_pdfs_table = Table(
     ),
 )
 
+course_categories_table = Table(
+    "course_categories",
+    metadata,
+    Column("slug", String, primary_key=True),
+    Column("label", String, nullable=False),
+    Column("sort_order", Integer, nullable=False),
+    Column("active", Boolean, nullable=False),
+)
+
+
+admin_mail_attempts_table = Table(
+    "admin_mail_attempts",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("kind", String(40), nullable=False, index=True),
+    Column("target", String(60), nullable=False),
+    Column("state", String(24), nullable=False, index=True),
+    Column("error_code", String(40), nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("finished_at", DateTime(timezone=True), nullable=True),
+)
+
+
+business_settings_table = Table(
+    "business_settings",
+    metadata,
+    Column("name", String(40), primary_key=True),
+    Column("value", String(254), nullable=False),
+)
+
+
 certificate_imports_table = Table(
     "internal_certificate_imports",
     metadata,
@@ -125,6 +161,47 @@ certificate_import_operations_table = Table(
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
 )
 
+certificate_import_errors_table = Table(
+    "internal_certificate_import_errors",
+    metadata,
+    Column("hour", DateTime(timezone=True), primary_key=True),
+    Column("operation", String(16), primary_key=True),
+    Column("code", String(36), primary_key=True),
+    Column("status", Integer, nullable=False),
+    Column("count", Integer, nullable=False),
+    Column("last_request_id", String(36), nullable=False),
+)
+
+expiry_reminder_settings_table = Table(
+    "expiry_reminder_settings",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("months", Integer, nullable=False),
+    Column("paused", Boolean, nullable=False, server_default=false()),
+)
+
+expiry_reminder_runs_table = Table(
+    "expiry_reminder_runs",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("pdf_id", Integer, nullable=True),
+    Column("started_at", DateTime(timezone=True), nullable=False),
+    Column("finished_at", DateTime(timezone=True), nullable=True),
+    Column("status", String(24), nullable=False),
+    Column("accepted", Integer, nullable=False, server_default="0"),
+    Column("failed", Integer, nullable=False, server_default="0"),
+    Column("unresolved", Integer, nullable=False, server_default="0"),
+)
+
+expiry_reminder_deliveries_table = Table(
+    "expiry_reminder_deliveries",
+    metadata,
+    Column("pdf_id", Integer, primary_key=True),
+    Column("period", String(7), primary_key=True),
+    Column("recipient", String(64), primary_key=True),
+    Column("accepted_at", DateTime(timezone=True), nullable=False),
+)
+
 pending_supervisors_table = Table(
     "pending_supervisors",
     metadata,
@@ -132,6 +209,7 @@ pending_supervisors_table = Table(
     Column("name", String, nullable=False),
     Column("email", String, nullable=False, unique=True),
     Column("activation_token", String, nullable=True, index=True),
+    Column("blocked", Boolean, nullable=False, server_default=false()),
     Column(
         "created_at",
         DateTime(timezone=True),
@@ -147,6 +225,8 @@ supervisors_table = Table(
     Column("name", String, nullable=False),
     Column("email", String, nullable=False, unique=True),
     Column("password", String, nullable=False),
+    Column("blocked", Boolean, nullable=False, server_default=false()),
+    Column("session_version", String(32), nullable=False, server_default=""),
     Column(
         "created_at",
         DateTime(timezone=True),
@@ -193,6 +273,19 @@ supervisor_link_requests_table = Table(
     ),
 )
 
+supervisor_link_request_history_table = Table(
+    "supervisor_link_request_history",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("request_id", Integer, nullable=False),
+    Column("supervisor_email", String, nullable=False, index=True),
+    Column("user_personnummer", String, nullable=False, index=True),
+    Column("status", String, nullable=False, index=True),
+    Column("handled_by", String, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("handled_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+)
+
 organization_link_requests_table = Table(
     "organization_link_requests",
     metadata,
@@ -203,6 +296,7 @@ organization_link_requests_table = Table(
     Column("user_email", String, nullable=False),
     Column("status", String, nullable=False, server_default="pending", index=True),
     Column("handled_by_supervisor_email", String, index=True),
+    Column("handled_by_admin", String),
     Column(
         "created_at",
         DateTime(timezone=True),
@@ -255,11 +349,47 @@ supervisor_password_resets_table = Table(
     Column("used_at", DateTime(timezone=True)),
 )
 
+admin_accounts_table = Table(
+    "admin_accounts",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("username", String(128), nullable=False),
+    Column("username_key", String(128), nullable=False, unique=True),
+    Column("display_name", String(160), nullable=False),
+    Column("email", String(254), unique=True),
+    Column("password_hash", String, nullable=False),
+    Column("active", Boolean, nullable=False, server_default=true()),
+    Column("session_version", String(32), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+)
+
+
+admin_password_resets_table = Table(
+    "admin_password_resets",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column(
+        "account_id", Integer, ForeignKey("admin_accounts.id", ondelete="CASCADE"),
+        nullable=False, index=True,
+    ),
+    Column("token_hash", String(64), nullable=False, unique=True),
+    Column("session_version", String(32), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
+    Column("used_at", DateTime(timezone=True)),
+)
+
+
 admin_audit_log_table = Table(
     "admin_audit_log",
     metadata,
     Column("id", Integer, primary_key=True),
     Column("admin", String, nullable=False),
+    Column(
+        "admin_account_id", Integer, ForeignKey("admin_accounts.id", ondelete="RESTRICT"), index=True,
+    ),
+    Column("admin_account_username", String(128)),
     Column("action", String, nullable=False),
     Column("details", String, nullable=False),
     Column(
@@ -349,6 +479,7 @@ company_users_table = Table(
     Column("name", String, nullable=False),
     Column("email", String, nullable=False),
     Column("created_via_application_id", Integer, index=True),
+    Column("requires_login_email", Boolean, nullable=False, server_default=false()),
     Column(
         "created_at",
         DateTime(timezone=True),
@@ -1557,6 +1688,73 @@ def _migration_0025_internal_certificate_imports(conn: Connection) -> None:
     internal_activations_table.create(bind=conn, checkfirst=True)
 
 
+def _migration_0026_private_account_status(conn: Connection) -> None:
+    for table in (users_table, pending_users_table):
+        _add_column_if_missing(conn, table.name, "blocked", "BOOLEAN NOT NULL DEFAULT FALSE")
+    _add_column_if_missing(conn, users_table.name, "session_version", "VARCHAR(32) NOT NULL DEFAULT ''")
+
+
+def _migration_0027_course_category_catalog(conn: Connection) -> None:
+    from course_categories import COURSE_CATEGORIES
+
+    course_categories_table.create(bind=conn, checkfirst=True)
+    present = set(conn.scalars(select(course_categories_table.c.slug)))
+    rows = [
+        {"slug": slug, "label": label, "sort_order": order, "active": True}
+        for order, (slug, label) in enumerate(COURSE_CATEGORIES, start=1) if slug not in present
+    ]
+    if rows:
+        conn.execute(course_categories_table.insert(), rows)
+
+
+def _migration_0028_admin_company_lifecycle(conn: Connection) -> None:
+    for table in (supervisors_table, pending_supervisors_table):
+        _add_column_if_missing(conn, table.name, "blocked", "BOOLEAN NOT NULL DEFAULT FALSE")
+    _add_column_if_missing(
+        conn, supervisors_table.name, "session_version", "VARCHAR(32) NOT NULL DEFAULT ''"
+    )
+    _add_column_if_missing(
+        conn, company_users_table.name, "requires_login_email", "BOOLEAN NOT NULL DEFAULT FALSE"
+    )
+    _add_column_if_missing(conn, organization_link_requests_table.name, "handled_by_admin", "TEXT")
+    supervisor_link_request_history_table.create(bind=conn, checkfirst=True)
+
+
+def _migration_0030_admin_mail_attempts(conn: Connection) -> None:
+    from functions.internal_activation import internal_activations_table
+
+    admin_mail_attempts_table.create(bind=conn, checkfirst=True)
+    datetime_sql = _compile_sql_type(conn, DateTime(timezone=True))
+    _add_column_if_missing(conn, internal_activations_table.name, "last_attempt_at", datetime_sql)
+
+
+def _migration_0032_business_settings(conn: Connection) -> None:
+    business_settings_table.create(bind=conn, checkfirst=True)
+
+
+def _migration_0029_expiry_reminder_management(conn: Connection) -> None:
+    for table in (expiry_reminder_settings_table, expiry_reminder_runs_table, expiry_reminder_deliveries_table):
+        table.create(bind=conn, checkfirst=True)
+
+
+def _migration_0031_import_error_history(conn: Connection) -> None:
+    certificate_import_errors_table.create(bind=conn, checkfirst=True)
+
+
+def _migration_0033_individual_admin_accounts(conn: Connection) -> None:
+    admin_accounts_table.create(bind=conn, checkfirst=True)
+    _add_column_if_missing(
+        conn, admin_audit_log_table.name, "admin_account_id",
+        "INTEGER REFERENCES admin_accounts(id) ON DELETE RESTRICT",
+    )
+    _add_column_if_missing(conn, admin_audit_log_table.name, "admin_account_username", "VARCHAR(128)")
+    _ensure_index(conn, admin_audit_log_table.name, "ix_admin_audit_log_admin_account_id", ["admin_account_id"])
+
+
+def _migration_0034_admin_password_recovery(conn: Connection) -> None:
+    admin_password_resets_table.create(bind=conn, checkfirst=True)
+
+
 MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0001_companies", _migration_0001_companies),
     ("0002_remove_phone_columns", _migration_0002_remove_phone_columns),
@@ -1619,6 +1817,15 @@ MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ),
     ("0024_mark_original_pdf_filenames", _migration_0024_mark_original_pdf_filenames),
     ("0025_internal_certificate_imports", _migration_0025_internal_certificate_imports),
+    ("0026_private_account_status", _migration_0026_private_account_status),
+    ("0027_course_category_catalog", _migration_0027_course_category_catalog),
+    ("0028_admin_company_lifecycle", _migration_0028_admin_company_lifecycle),
+    ("0029_expiry_reminder_management", _migration_0029_expiry_reminder_management),
+    ("0030_admin_mail_attempts", _migration_0030_admin_mail_attempts),
+    ("0031_import_error_history", _migration_0031_import_error_history),
+    ("0032_business_settings", _migration_0032_business_settings),
+    ("0033_individual_admin_accounts", _migration_0033_individual_admin_accounts),
+    ("0034_admin_password_recovery", _migration_0034_admin_password_recovery),
 ]
 
 

@@ -149,7 +149,7 @@
 				</p>
 				<p class="error-general__support-copy">
 					Vänligen kontakta webbplatsens administratörer på
-					<a href="mailto:support@utbildningsintyg.se?subject=Fel%20{{ error_code }}">support@utbildningsintyg.se</a>
+					<a href="mailto:{{ support_email() }}?subject=Fel%20{{ error_code }}">{{ support_email() }}</a>
 					och inkludera felkoden {{ error_code }} samt tiden ovan.
 				</p>
 				<a class="btn error-general__home-link" href="/">Till startsidan</a>
