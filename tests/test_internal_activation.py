@@ -1,9 +1,12 @@
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from secrets import token_hex, token_urlsafe
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from sqlalchemy import select, update
+from sqlalchemy.dialects import postgresql
 
 import app
 import functions
@@ -208,17 +211,160 @@ def test_activation_revalidates_invitation_after_locking_account(queued_account,
     assert functions.check_pending_user(PERSONNUMMER)
 
 
-def test_changed_email_invalidates_invitation(queued_account, monkeypatch):
+def test_changed_email_requeues_delivered_invitation(queued_account, monkeypatch):
+    engine, job_id = queued_account
+    new_email = "nyadress@example.com"
     messages = _record_mail(monkeypatch)
     assert internal_activation.dispatch_next_activation(KEY)
     original = _activation_path(messages[0][1])
     with app.app.test_client() as client:
         assert client.get(original).status_code == 200
-        changed, _, _ = functions.admin_update_user_account(
-            PERSONNUMMER, "nyadress@example.com", "Testperson"
+        with client.session_transaction() as browser_session:
+            browser_session["admin_logged_in"] = True
+            browser_session["admin_username"] = "test_admin"
+            csrf_token = browser_session["csrf_token"]
+        response = client.post(
+            "/admin/api/konton/uppdatera",
+            json={
+                "personnummer": PERSONNUMMER,
+                "email": new_email,
+                "username": "Testperson",
+                "csrf_token": csrf_token,
+            },
         )
-        assert changed
+        assert response.status_code == 200
         assert client.get(original).status_code == 404
+        with engine.connect() as conn:
+            assert internal_activation.get_activation_status(conn, job_id) == ("koat", None)
+        assert internal_activation.dispatch_next_activation(KEY)
+        assert messages[1][0] == new_email
+        assert client.get(_activation_path(messages[1][1])).status_code == 200
+    with engine.connect() as conn:
+        assert internal_activation.get_activation_status(conn, job_id) == (
+            "accepterat_av_smtp",
+            None,
+        )
+
+
+def test_name_change_keeps_delivered_invitation(queued_account, monkeypatch):
+    engine, job_id = queued_account
+    messages = _record_mail(monkeypatch)
+    assert internal_activation.dispatch_next_activation(KEY)
+
+    changed, _, _ = functions.admin_update_user_account(PERSONNUMMER, EMAIL, "Nytt namn")
+
+    assert changed
+    assert not internal_activation.dispatch_next_activation(KEY)
+    with engine.connect() as conn:
+        assert internal_activation.get_activation_status(conn, job_id) == (
+            "accepterat_av_smtp",
+            None,
+        )
+    with app.app.test_client() as client:
+        assert client.get(_activation_path(messages[0][1])).status_code == 200
+
+
+def test_email_change_and_requeue_roll_back_together(queued_account, monkeypatch):
+    engine, job_id = queued_account
+    messages = _record_mail(monkeypatch)
+    assert internal_activation.dispatch_next_activation(KEY)
+
+    def fail_contact_update(*_args, **_kwargs):
+        raise RuntimeError("kontaktuppdatering misslyckades")
+
+    monkeypatch.setattr(
+        "functions.users.update_organization_request_contact_details", fail_contact_update
+    )
+    with pytest.raises(RuntimeError, match="kontaktuppdatering misslyckades"):
+        functions.admin_update_user_account(PERSONNUMMER, "nyadress@example.com", "Testperson")
+
+    assert not internal_activation.dispatch_next_activation(KEY)
+    with engine.connect() as conn:
+        assert internal_activation.get_activation_status(conn, job_id) == (
+            "accepterat_av_smtp",
+            None,
+        )
+    with app.app.test_client() as client:
+        assert client.get(_activation_path(messages[0][1])).status_code == 200
+
+
+def test_worker_skips_claim_replaced_by_email_change(queued_account, monkeypatch):
+    _engine, _job_id = queued_account
+    new_email = "nyadress@example.com"
+    messages = _record_mail(monkeypatch)
+    claim_activation = internal_activation._claim_activation
+
+    def claim_then_change_email():
+        claimed = claim_activation()
+        assert claimed is not None
+        changed, _, _ = functions.admin_update_user_account(PERSONNUMMER, new_email, "Testperson")
+        assert changed
+        return claimed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(internal_activation, "_claim_activation", claim_then_change_email)
+        assert internal_activation.dispatch_next_activation(KEY)
+    assert not messages
+    assert internal_activation.dispatch_next_activation(KEY)
+    assert [recipient for recipient, _link in messages] == [new_email]
+
+
+def test_worker_does_not_finish_requeued_job_after_email_changes_during_smtp(
+    queued_account, monkeypatch
+):
+    engine, job_id = queued_account
+    new_email = "nyadress@example.com"
+    messages = _record_mail(monkeypatch)
+    record_mail = email_service.send_creation_email
+
+    def change_email_during_send(recipient, link, *, expires_at):
+        record_mail(recipient, link, expires_at=expires_at)
+        changed, _, _ = functions.admin_update_user_account(PERSONNUMMER, new_email, "Testperson")
+        assert changed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(email_service, "send_creation_email", change_email_during_send)
+        assert internal_activation.dispatch_next_activation(KEY)
+    with engine.connect() as conn:
+        assert internal_activation.get_activation_status(conn, job_id) == ("koat", None)
+    assert internal_activation.dispatch_next_activation(KEY)
+    assert [recipient for recipient, _link in messages] == [EMAIL, new_email]
+    with app.app.test_client() as client:
+        assert client.get(_activation_path(messages[0][1])).status_code == 404
+        assert client.get(_activation_path(messages[1][1])).status_code == 200
+
+
+def test_postgresql_worker_holds_activation_row_lock_during_smtp(queued_account, monkeypatch):
+    row, claim_id = internal_activation._claim_activation()
+    dialect = postgresql.dialect()
+    transaction_open = False
+    messages = []
+
+    def claim_deadline(query):
+        assert transaction_open
+        assert str(query.compile(dialect=dialect)).endswith("FOR UPDATE OF internal_activations")
+        return datetime.now(timezone.utc) + timedelta(minutes=1)
+
+    @contextmanager
+    def read_connection():
+        nonlocal transaction_open
+        transaction_open = True
+        try:
+            yield SimpleNamespace(dialect=dialect, scalar=claim_deadline)
+        finally:
+            transaction_open = False
+
+    def send_mail(recipient, link, *, expires_at):
+        assert transaction_open
+        messages.append(recipient)
+
+    monkeypatch.setattr(internal_activation, "pdf_read_connection", read_connection)
+    monkeypatch.setattr(email_service, "send_creation_email", send_mail)
+
+    assert internal_activation._deliver_activation(row, claim_id, KEY)
+
+    assert messages == [EMAIL]
+    assert not transaction_open
 
 
 def test_worker_recovers_after_claim_expires(queued_account, monkeypatch):

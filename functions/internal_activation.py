@@ -4,6 +4,8 @@ import hmac
 import logging
 import os
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -30,6 +32,7 @@ from functions.database import get_engine, metadata, pending_users_table, users_
 from functions.emails import service as email_service
 from functions.hashing import hash_password
 from functions.logging import configure_module_logger
+from functions.pdf_storage import pdf_read_connection
 from functions.private_account_lock import lock_private_account_writes
 from functions.users import verify_certificate
 
@@ -273,28 +276,62 @@ def _claim_activation() -> tuple[Row, str] | None:
         return row, claim_id
 
 
-def _deliver_activation(row: Row, key: bytes) -> None:
-    expires_at = row.expires_at
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
-    if expires_at <= datetime.now(timezone.utc):
-        raise email_service.EmailDeliveryError(
-            "aktiveringslank_utgangen", "Aktiveringslänken har gått ut."
+@contextmanager
+def _activation_delivery_claim(row: Row, claim_id: str) -> Iterator[datetime | None]:
+    # En adressändring eller omköning kan ha ersatt jobbet sedan det hämtades.
+    query = (
+        select(activation.claimed_until)
+        .join(pending_users_table, pending.id == activation.pending_user_id)
+        .where(
+            activation.id == row.id,
+            activation.invitation_id == row.invitation_id,
+            activation.claim_id == claim_id,
+            pending.email == row.email,
         )
+    )
+    with pdf_read_connection() as conn:
+        if conn.dialect.name == "postgresql":
+            # Håll just jobbets rad låst tills SMTP är klart, så att en
+            # adressändring för kontot inte kan sparas mitt under utskicket.
+            yield conn.scalar(query.with_for_update(of=internal_activations_table))
+            return
+        claimed_until = conn.scalar(query)
+    yield claimed_until
 
-    if email_service.should_disable_email_sending():
-        raise ActivationConfigurationError("E-postutskick är avstängda.")
-    token = f"{row.invitation_id}.{_signature(key, row.invitation_id, row.email)}"
-    link = email_service._build_app_url(f"{ACTIVATION_PATH}?token={token}")
-    try:
-        destination = urlsplit(link)
-    except ValueError:
-        raise ActivationConfigurationError("Webbplatsens publika adress är ogiltig.") from None
-    if (
-        destination.scheme != "https" or not destination.hostname or destination.username is not None
-    ):
-        raise ActivationConfigurationError("Webbplatsens publika adress måste använda HTTPS.")
-    email_service.send_creation_email(row.email, link, expires_at=expires_at)
+
+def _deliver_activation(row: Row, claim_id: str, key: bytes) -> bool:
+    with _activation_delivery_claim(row, claim_id) as claimed_until:
+        now = datetime.now(timezone.utc)
+        if claimed_until is not None and claimed_until.tzinfo is None:
+            claimed_until = claimed_until.replace(tzinfo=timezone.utc)
+        if claimed_until is None or claimed_until <= now:
+            return False
+
+        expires_at = row.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if expires_at <= now:
+            raise email_service.EmailDeliveryError(
+                "aktiveringslank_utgangen", "Aktiveringslänken har gått ut."
+            )
+
+        if email_service.should_disable_email_sending():
+            raise ActivationConfigurationError("E-postutskick är avstängda.")
+        token = f"{row.invitation_id}.{_signature(key, row.invitation_id, row.email)}"
+        link = email_service._build_app_url(f"{ACTIVATION_PATH}?token={token}")
+        try:
+            destination = urlsplit(link)
+        except ValueError:
+            raise ActivationConfigurationError("Webbplatsens publika adress är ogiltig.") from None
+        if (
+            destination.scheme != "https"
+            or not destination.hostname
+            or destination.username is not None
+        ):
+            raise ActivationConfigurationError("Webbplatsens publika adress måste använda HTTPS.")
+
+        email_service.send_creation_email(row.email, link, expires_at=expires_at)
+    return True
 
 
 def dispatch_next_activation(key: bytes) -> bool:
@@ -306,7 +343,8 @@ def dispatch_next_activation(key: bytes) -> bool:
     error_code = None
     next_attempt_at = datetime.now(timezone.utc)
     try:
-        _deliver_activation(row, key)
+        if not _deliver_activation(row, claim_id, key):
+            return True
     except email_service.EmailDeliveryError as exc:
         error_code = exc.code
         if exc.retryable and row.attempts < len(RETRY_DELAYS_MINUTES):

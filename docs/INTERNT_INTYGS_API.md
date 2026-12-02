@@ -233,6 +233,8 @@ Exempel på ett `200`-svar från `GET` för ett sparat intyg där utskicket har 
 
 När problemet har åtgärdats kan admin välja **Skicka skapa-konto-länk** för det väntande kontot. Åtgärden köar ett mejl till kontots sparade e-postadress och gör tidigare länk ogiltig. Den nya länken gäller i 48 timmar från köningen och kan användas en gång. Mejlet visar när länken går ut. [Adminpanelen](ADMIN_PANEL.md#konton)
 
+När admin ändrar e-postadressen för ett väntande konto från integrationen köas en ny aktiveringslänk automatiskt. Den tidigare länken blir ogiltig när ändringen sparas.
+
 ## Drift
 
 Kör klienten i en container på samma Docker-värd. `intyg-api` och klienten delar ett separat internt nät. API:t saknar publicerad värdport och anslutning till `jk_tunnel_net`. E-postjobbet använder `worker_net` för utgående SMTP. Den publika webbappen visar sidan för att välja lösenord och kör databasmigreringarna före uppstarten av API:t och e-postjobbet.

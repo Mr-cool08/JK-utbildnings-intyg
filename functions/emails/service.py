@@ -5,6 +5,7 @@ import logging
 import os
 import ssl
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email import policy
@@ -181,8 +182,18 @@ def send_email_message(
             settings.timeout,
         )
 
-        with _open_smtp_connection_with_retries(settings, context) as smtp:
+        connection = ExitStack()
+        smtp = connection.enter_context(
+            _open_smtp_connection_with_retries(settings, context)
+        )
+        try:
             _send_using_connection(smtp, use_ssl)
+        finally:
+            # A failed QUIT must not replace the message delivery outcome.
+            try:
+                connection.close()
+            except OSError:
+                logger.warning("SMTP-sessionen kunde inte avslutas normalt.")
 
         logger.debug(
             "Meddelande-ID för utskick till %s: %s",

@@ -1,5 +1,6 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
 from email.message import EmailMessage
+from smtplib import SMTP, SMTPDataError, SMTPRecipientsRefused
 
 import pytest
 
@@ -369,3 +370,74 @@ def test_send_email_message_raises_after_exhausted_connection_retries(monkeypatc
     assert "ansluta till e-postservern" in str(exc.value)
     assert len(attempts) == email_service.SMTP_CONNECT_MAX_ATTEMPTS
     assert sleep_calls == [1, 2]
+
+
+@pytest.fixture
+def smtp_quit_failure(monkeypatch):
+    settings = email_service.SMTPSettings(
+        server="smtp.example.com",
+        port=465,
+        user="user@example.com",
+        password="x",
+        timeout=10,
+        from_address="from@example.com",
+    )
+    smtp = SMTP()
+    commands = []
+
+    def reject_quit(command):
+        commands.append(command)
+        return 421, b"Service unavailable"
+
+    monkeypatch.setattr(smtp, "ehlo", lambda: None)
+    monkeypatch.setattr(smtp, "login", lambda _user, _password: None)
+    monkeypatch.setattr(smtp, "docmd", reject_quit)
+    monkeypatch.setattr(
+        email_service, "open_smtp_connection", lambda _settings, _context: smtp
+    )
+    return smtp, settings, commands
+
+
+def test_send_email_message_preserves_smtp_acceptance_after_quit_error(
+    monkeypatch, smtp_quit_failure
+):
+    smtp, settings, commands = smtp_quit_failure
+
+    def accept_message(*_args, **_kwargs):
+        commands.append("DATA")
+        return {}
+
+    monkeypatch.setattr(smtp, "send_message", accept_message)
+
+    email_service.send_email_message(EmailMessage(), "to@example.com", settings)
+
+    assert commands == ["DATA", "QUIT"]
+
+
+@pytest.mark.parametrize(
+    ("send_error", "expected_code", "retryable"),
+    [
+        (SMTPDataError(451, b"Temporary failure"), "smtp_utskicksfel", True),
+        (
+            SMTPRecipientsRefused({"to@example.com": (550, b"No mailbox")}),
+            "smtp_mottagare_avvisad",
+            False,
+        ),
+    ],
+)
+def test_send_email_message_preserves_smtp_rejection_after_quit_error(
+    monkeypatch, smtp_quit_failure, send_error, expected_code, retryable
+):
+    smtp, settings, commands = smtp_quit_failure
+
+    def reject_message(*_args, **_kwargs):
+        raise send_error
+
+    monkeypatch.setattr(smtp, "send_message", reject_message)
+
+    with pytest.raises(email_service.EmailDeliveryError) as exc:
+        email_service.send_email_message(EmailMessage(), "to@example.com", settings)
+
+    assert exc.value.code == expected_code
+    assert exc.value.retryable is retryable
+    assert commands == ["QUIT"]

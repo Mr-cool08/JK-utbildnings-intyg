@@ -905,6 +905,8 @@ def admin_update_user_account(
     personnummer: str, email: str, username: str
 ) -> tuple[bool, dict[str, int] | None, str | None]:
     # Update user or pending user record by personnummer.
+    from functions.internal_activation import has_internal_activation, queue_activation
+
     pnr_hash = _hash_personnummer(personnummer)
     normalized_email = normalize_email(email)
     email_values = email_lookup_values(normalized_email)
@@ -914,7 +916,9 @@ def admin_update_user_account(
             select(users_table.c.email).where(users_table.c.personnummer == pnr_hash)
         ).first()
         pending_row = conn.execute(
-            select(pending_users_table.c.email).where(pending_users_table.c.personnummer == pnr_hash)
+            select(pending_users_table.c.id, pending_users_table.c.email).where(
+                pending_users_table.c.personnummer == pnr_hash
+            )
         ).first()
         if not user_row and not pending_row:
             return False, None, "missing_account"
@@ -956,6 +960,12 @@ def admin_update_user_account(
             ).rowcount
             or 0
         )
+        if (
+            pending_row is not None
+            and pending_row.email != normalized_email
+            and has_internal_activation(conn, pnr_hash)
+        ):
+            queue_activation(conn, pending_row.id)
         summary["organization_link_requests"] = update_organization_request_contact_details(
             pnr_hash,
             username,
