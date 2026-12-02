@@ -15,6 +15,8 @@ def _patch_main_runtime(
     compose_services=None,
     project_name="utbildningsintyg-test",
 ):
+    # Låt testet styra miljön utan att läsa värdens .env-filer.
+    monkeypatch.setattr(ua, "_load_project_environment", lambda _root: None)
     monkeypatch.setenv("DEV_MODE", "false")
     if compose_services is None:
         compose_services = (
