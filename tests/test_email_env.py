@@ -47,6 +47,7 @@ def test_send_creation_email_uses_env_credentials(monkeypatch):
             sent["message"] = msg
             sent["from_addr"] = from_addr
             sent["to_addrs"] = to_addrs
+            return {}
 
         def __enter__(self):
             return self
@@ -111,6 +112,7 @@ def test_send_creation_email_uses_ssl_on_port_465(monkeypatch):
             sent["message"] = msg
             sent["from_addr"] = from_addr
             sent["to_addrs"] = to_addrs
+            return {}
 
         def __enter__(self):
             return self
@@ -172,6 +174,7 @@ def test_send_creation_email_uses_configured_from_address(monkeypatch):
             sent["message"] = msg
             sent["from_addr"] = from_addr
             sent["to_addrs"] = to_addrs
+            return {}
 
         def __enter__(self):
             return self
@@ -206,7 +209,7 @@ def test_send_creation_email_raises_on_refused_recipient(monkeypatch):
         def ehlo(self):
             pass
 
-        def starttls(self, _context=None):
+        def starttls(self, context=None):
             pass
 
         def login(self, _user, _password):
@@ -241,7 +244,7 @@ def test_send_email_message_masks_smtp_user_in_debug_log(monkeypatch):
         def ehlo(self):
             pass
 
-        def starttls(self, _context=None):
+        def starttls(self, context=None):
             pass
 
         def login(self, _user, _password):
@@ -298,7 +301,7 @@ def test_send_email_message_retries_connection_before_success(monkeypatch):
         def ehlo(self):
             pass
 
-        def starttls(self, _context=None):
+        def starttls(self, context=None):
             pass
 
         def login(self, _user, _password):

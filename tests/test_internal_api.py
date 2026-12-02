@@ -201,6 +201,16 @@ def test_existing_identity_and_filename_conflicts_are_distinct(api):
     assert functions.count_user_pdfs(_person_hash(OTHER_PERSONNUMMER)) == 0
 
 
+def test_import_rejects_duplicate_matches_across_active_and_pending_accounts(api, empty_db):
+    account = {"username": "Test Mottagare", "email": EMAIL, "personnummer": _person_hash()}
+    with empty_db.begin() as conn:
+        conn.execute(functions.pending_users_table.insert().values(**account))
+        conn.execute(functions.users_table.insert().values(password=uuid4().hex, **account))
+
+    _assert_error(_post(api.test_client()), 409, "kontokonflikt")
+    assert functions.count_user_pdfs(_person_hash()) == 0
+
+
 def test_import_replay_returns_original_ids_and_rejects_changed_payload(api):
     key = uuid4()
     client = api.test_client()
@@ -264,6 +274,13 @@ def test_missing_and_invalid_idempotency_keys_have_field_errors(api):
 def test_multiple_pdf_uploads_are_rejected(api):
     data = MultiDict(_import_data())
     data.add("intyg", _pdf(filename="Andra.pdf"))
+    response = api.test_client().post(PATH, data=data, headers=_headers(uuid4()))
+    _assert_error(response, 400, "ogiltigt_anrop")
+
+
+def test_repeated_form_fields_are_rejected(api):
+    data = MultiDict(_import_data())
+    data.add("namn", "Annat namn")
     response = api.test_client().post(PATH, data=data, headers=_headers(uuid4()))
     _assert_error(response, 400, "ogiltigt_anrop")
 

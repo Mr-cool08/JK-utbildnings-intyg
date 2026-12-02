@@ -249,12 +249,16 @@ def activate_with_token(token: str, password: str) -> bool:
 
 def _claim_activation() -> tuple[Row, str] | None:
     now = datetime.now(timezone.utc)
+    claimable = (
+        activation.state == "koat",
+        activation.next_attempt_at <= now,
+        or_(activation.claimed_until.is_(None), activation.claimed_until <= now),
+    )
     with get_engine().begin() as conn:
         candidates = (
             select(internal_activations_table, pending.email)
             .join(pending_users_table, pending.id == activation.pending_user_id)
-            .where(activation.state == "koat", activation.next_attempt_at <= now)
-            .where(or_(activation.claimed_until.is_(None), activation.claimed_until <= now))
+            .where(*claimable)
             .order_by(activation.next_attempt_at, activation.id)
             .limit(1)
         )
@@ -267,8 +271,7 @@ def _claim_activation() -> tuple[Row, str] | None:
         claimed = conn.execute(
             update(internal_activations_table)
             .where(activation.id == row.id, activation.invitation_id == row.invitation_id)
-            .where(activation.state == "koat", activation.next_attempt_at <= now)
-            .where(or_(activation.claimed_until.is_(None), activation.claimed_until <= now))
+            .where(*claimable)
             .values(claim_id=claim_id, claimed_until=now + CLAIM_DURATION)
         )
         if claimed.rowcount != 1:
@@ -301,15 +304,15 @@ def _activation_delivery_claim(row: Row, claim_id: str) -> Iterator[datetime | N
 
 def _deliver_activation(row: Row, claim_id: str, key: bytes) -> bool:
     with _activation_delivery_claim(row, claim_id) as claimed_until:
+        if claimed_until is None:
+            return False
+        # SQLite lagrar UTC-tider utan tidszonsinformation.
+        claim_deadline = claimed_until.replace(tzinfo=claimed_until.tzinfo or timezone.utc)
         now = datetime.now(timezone.utc)
-        if claimed_until is not None and claimed_until.tzinfo is None:
-            claimed_until = claimed_until.replace(tzinfo=timezone.utc)
-        if claimed_until is None or claimed_until <= now:
+        if claim_deadline <= now:
             return False
 
-        expires_at = row.expires_at
-        if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        expires_at = row.expires_at.replace(tzinfo=row.expires_at.tzinfo or timezone.utc)
         if expires_at <= now:
             raise email_service.EmailDeliveryError(
                 "aktiveringslank_utgangen", "Aktiveringslänken har gått ut."
@@ -346,14 +349,12 @@ def dispatch_next_activation(key: bytes) -> bool:
         if not _deliver_activation(row, claim_id, key):
             return True
     except email_service.EmailDeliveryError as exc:
-        error_code = exc.code
+        state, error_code = "misslyckat", exc.code
         if exc.retryable and row.attempts < len(RETRY_DELAYS_MINUTES):
             state = "koat"
             next_attempt_at = datetime.now(timezone.utc) + timedelta(
                 minutes=RETRY_DELAYS_MINUTES[row.attempts]
             )
-        else:
-            state = "misslyckat"
     except ActivationConfigurationError:
         state, error_code = "misslyckat", "smtp_konfigurationsfel"
     except ValueError:

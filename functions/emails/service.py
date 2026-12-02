@@ -132,44 +132,23 @@ def send_email_message(
     masked_user = mask_hash(functions.hash_value(settings.user))
 
     def _send_using_connection(smtp: SMTP, use_ssl: bool) -> None:
-        if hasattr(smtp, "ehlo"):
-            smtp.ehlo()
-
+        smtp.ehlo()
         if not use_ssl:
-            try:
-                from inspect import signature
-
-                if "context" in signature(smtp.starttls).parameters:
-                    smtp.starttls(context=context)
-                    logger.debug("SMTP STARTTLS initierad med kontext")
-                else:
-                    smtp.starttls()
-                    logger.debug("SMTP STARTTLS initierad utan kontext")
-            except (TypeError, ValueError):
-                smtp.starttls()
-                logger.debug("SMTP STARTTLS initierad (fallback)")
-
-            if hasattr(smtp, "ehlo"):
-                smtp.ehlo()
+            smtp.starttls(context=context)
+            logger.debug("SMTP STARTTLS initierad med kontext")
+            smtp.ehlo()
 
         smtp.login(settings.user, settings.password)
         logger.debug("SMTP inloggning lyckades för %s", masked_user)
 
-        if hasattr(smtp, "send_message"):
-            refused = smtp.send_message(
-                msg,
-                from_addr=settings.from_address,
-                to_addrs=[normalized_recipient],
-            )
-        else:
-            refused = smtp.sendmail(
-                settings.from_address, [normalized_recipient], msg.as_string()
-            )
-
-        logger.debug("SMTP avvisade %d mottagare", len(refused or {}))
+        refused = smtp.send_message(
+            msg,
+            from_addr=settings.from_address,
+            to_addrs=[normalized_recipient],
+        )
+        logger.debug("SMTP avvisade %d mottagare", len(refused))
         if refused:
-            logger.error("SMTP server refused recipients: %s", recipient_mask)
-            raise _recipient_delivery_error(refused)
+            raise SMTPRecipientsRefused(refused)
 
     try:
         use_ssl = settings.port == 465

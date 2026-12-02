@@ -4,6 +4,7 @@ from datetime import date
 from email.errors import HeaderParseError
 from email.headerregistry import Address
 from hashlib import sha256
+from itertools import chain
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from traceback import extract_tb
 from uuid import UUID, uuid4
 
 from flask import Flask, Request, current_app, g, jsonify, request
-from sqlalchemy import insert, or_, select, update
+from sqlalchemy import and_, insert, or_, select, union_all, update
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
@@ -100,12 +101,11 @@ def _upload(fields: set[str]) -> FileStorage:
     if (
         set(form) - fields
         or set(files) - {"intyg"}
-        or any(len(values) != 1 for _, values in form.lists())
-        or len(files.getlist("intyg")) > 1
+        or any(len(values) != 1 for _, values in chain(form.lists(), files.lists()))
     ):
         raise APIError(400, "ogiltigt_anrop", "Anropet innehåller oväntade eller upprepade delar.")
     file = files.get("intyg")
-    if not file or not file.filename:
+    if not file:
         raise APIError(400, "saknat_falt", "Bifoga en PDF-fil som intyg.", field="intyg")
     try:
         pdf._pdf_upload_name(file.filename, "application/pdf")
@@ -159,22 +159,23 @@ def _result(conn: Connection, row: RowMapping, version: int | None = None) -> di
 
 
 def _get_import(conn: Connection, import_id: str) -> RowMapping:
-    row = conn.execute(select(imports).where(imports.c.id == import_id)).mappings().one_or_none()
+    query = (
+        select(imports, user_pdfs_table.c.personnummer.label("owner"))
+        .outerjoin(
+            user_pdfs_table,
+            and_(
+                user_pdfs_table.c.id == imports.c.pdf_id,
+                user_pdfs_table.c.internal_import_id == imports.c.id,
+            ),
+        )
+        .where(imports.c.id == import_id)
+    )
+    row = conn.execute(query).mappings().one_or_none()
     if row is None:
         raise APIError(404, "import_hittades_inte", "Importen hittades inte.")
-    return row
-
-
-def _get_pdf_owner(conn: Connection, row: RowMapping) -> str:
-    owner = conn.execute(
-        select(user_pdfs_table.c.personnummer).where(
-            user_pdfs_table.c.id == row.pdf_id,
-            user_pdfs_table.c.internal_import_id == row.id,
-        )
-    ).scalar_one_or_none()
-    if owner is None:
+    if row.owner is None:
         raise APIError(404, "intyg_hittades_inte", "Det importerade intyget finns inte kvar.")
-    return owner
+    return row
 
 
 def _replay(conn: Connection, key: str, fingerprint: str) -> dict | None:
@@ -191,7 +192,6 @@ def _replay(conn: Connection, key: str, fingerprint: str) -> dict | None:
             field="Idempotency-Key",
         )
     row = _get_import(conn, prior.import_id)
-    _get_pdf_owner(conn, row)
     return _result(conn, row, prior.version)
 
 
@@ -207,16 +207,15 @@ def _record_operation(
 
 def _ensure_account(conn: Connection, identity: str, email: str, name: str) -> str | None:
     email_values = email_lookup_values(email)
-    matches = [
-        row
-        for table in (users_table, pending_users_table)
-        for row in conn.execute(
-            select(table.c.personnummer, table.c.email).where(
-                or_(table.c.personnummer == identity, table.c.email.in_(email_values))
-            )
+    account_matches = []
+    for table in (users_table, pending_users_table):
+        same_identity = table.c.personnummer == identity
+        same_email = table.c.email.in_(email_values)
+        account_matches.append(
+            select(and_(same_identity, same_email)).where(or_(same_identity, same_email))
         )
-    ]
-    if len(matches) == 1 and matches[0].personnummer == identity and matches[0].email in email_values:
+    matches = conn.scalars(union_all(*account_matches).limit(2)).all()
+    if matches == [True]:
         return None
     if matches:
         raise APIError(
@@ -298,7 +297,7 @@ def _replace_certificate(import_id: UUID):
         prior = _replay(conn, key, fingerprint)
         if prior is not None:
             return jsonify(prior), 200
-        owner = _get_pdf_owner(conn, _get_import(conn, import_id_str))
+        owner = _get_import(conn, import_id_str).owner
     content = _scan(file)
 
     with pdf_write_transaction() as conn:
@@ -308,7 +307,6 @@ def _replace_certificate(import_id: UUID):
             return jsonify(prior), 200
         lock_private_account_writes(conn, owner)
         row = _get_import(conn, import_id_str)
-        _get_pdf_owner(conn, row)
         if row.version != expected_version:
             raise APIError(
                 409,
@@ -451,7 +449,6 @@ def create_app(*, api_key: str | None = None) -> Flask:
     def get_certificate(import_id: UUID):
         with pdf_read_connection() as conn:
             row = _get_import(conn, str(import_id))
-            _get_pdf_owner(conn, row)
             return jsonify(_result(conn, row))
 
     api.post(f"{API_PATH}/intyg")(_import_certificate)

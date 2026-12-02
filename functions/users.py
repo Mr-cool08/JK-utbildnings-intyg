@@ -925,22 +925,16 @@ def admin_update_user_account(
 
         previous_emails = tuple(row.email for row in (user_row, pending_row) if row is not None)
         lock_private_account_writes(conn, emails=(normalized_email, *previous_emails))
-        email_conflict = conn.execute(
-            select(users_table.c.id).where(
-                users_table.c.email.in_(email_values),
-                users_table.c.personnummer != pnr_hash,
-            )
-        ).first()
-        if email_conflict:
-            return False, None, "email_in_use"
-
-        pending_conflict = conn.execute(
+        email_conflicts = select(users_table.c.id).where(
+            users_table.c.email.in_(email_values),
+            users_table.c.personnummer != pnr_hash,
+        ).union_all(
             select(pending_users_table.c.id).where(
                 pending_users_table.c.email.in_(email_values),
                 pending_users_table.c.personnummer != pnr_hash,
             )
-        ).first()
-        if pending_conflict:
+        )
+        if conn.scalar(select(email_conflicts.exists())):
             return False, None, "email_in_use"
 
         summary: dict[str, int] = {}

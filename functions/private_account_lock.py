@@ -12,6 +12,8 @@ _IMPORT_OPERATION_LOCK = 891_124_003
 
 
 def _lock_values(conn: Connection, namespace: int, values: Iterable[str]) -> None:
+    if conn.dialect.name != "postgresql":
+        return
     keys = {
         int.from_bytes(sha256(value.encode()).digest()[:4], "big", signed=True)
         for value in values
@@ -24,8 +26,6 @@ def lock_private_account_writes(
     conn: Connection, *personnummer_hashes: str, emails: Iterable[str] = ()
 ) -> None:
     # Lås alltid personnummer före e-post och lås flera värden i samma ordning.
-    if conn.dialect.name != "postgresql":
-        return
     _lock_values(conn, _PERSONNUMMER_LOCK, personnummer_hashes)
     references = (email.strip().lower() for email in emails)
     _lock_values(
@@ -35,8 +35,7 @@ def lock_private_account_writes(
 
 
 def lock_import_operation(conn: Connection, key: str) -> None:
-    if conn.dialect.name == "postgresql":
-        _lock_values(conn, _IMPORT_OPERATION_LOCK, (key,))
+    _lock_values(conn, _IMPORT_OPERATION_LOCK, (key,))
 
 
 # Copyright (c) Liam Suorsa and Mika Suorsa
