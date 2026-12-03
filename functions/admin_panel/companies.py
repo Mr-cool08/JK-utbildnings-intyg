@@ -501,6 +501,11 @@ def admin_create_supervisor_route():  # pragma: no cover
         registration = register_admin_company_account(
             admin=admin_name, orgnr=payload["orgnr"], name=payload["name"], email=email,
         )
+    except UnicodeError:
+        return jsonify({
+            "status": "error",
+            "message": "Kontouppgifterna innehåller tecken som inte kan behandlas.",
+        }), 400
     except ValueError as exc:
         status = 409 if "redan" in str(exc) else 400
         return jsonify({"status": "error", "message": str(exc)}), status

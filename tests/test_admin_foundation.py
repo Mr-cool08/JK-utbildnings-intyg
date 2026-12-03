@@ -102,4 +102,22 @@ def test_legacy_admin_account_actions_validate_text_fields(empty_db, path, paylo
     assert response.get_json() == {"status": "error", "message": message}
 
 
+def test_legacy_admin_account_removal_uses_safe_error(empty_db, monkeypatch):
+    def fail_service(*args, **kwargs):
+        raise ValueError("Syntetisk intern feldetalj")
+
+    monkeypatch.setattr("functions.admin_delete_user_account_by_hash", fail_service)
+    with app.test_client() as client:
+        with client.session_transaction() as browser_session:
+            bind_test_admin_session(browser_session)
+            browser_session["csrf_token"] = "test-csrf"
+        response = client.post(
+            "/admin/api/radera-konto",
+            json={"bekrafta": True, "personnummer": "19900101-1234"},
+            headers={"X-CSRF-Token": "test-csrf"},
+        )
+    assert response.status_code == 500
+    assert "Syntetisk intern feldetalj" not in response.get_json()["message"]
+
+
 # Copyright (c) Liam Suorsa and Mika Suorsa

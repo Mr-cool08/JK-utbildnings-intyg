@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from .http import _api_error_response
 from .http import _require_admin
+from .http import _safe_user_error
 from .http import blueprint
 from .list_context import list_reference, remember_list, restore_list
 from flask import abort, flash
@@ -38,6 +39,11 @@ from functions.users import update_private_account_by_hash
 
 logger = logging.getLogger(__name__)
 _LIST_SCOPE = "standardkonton"
+_ACTIVATION_INPUT_ERRORS = {
+    "Det väntande kontot är spärrat.",
+    "Ogiltig e-postadress.",
+    "Ange en giltig e-postadress.",
+}
 _LIST_ORIGINS = (
     (_LIST_SCOPE, "admin.admin_accounts", "Tillbaka till standardkonton"),
     ("epost", "admin.admin_mail", "Tillbaka till e-post och aktivering"),
@@ -394,8 +400,6 @@ def admin_delete_account():  # pragma: no cover
             personnummer_hash,
             admin=admin_name,
         )
-    except ValueError as exc:
-        return jsonify({"status": "error", "message": str(exc)}), 409
     except Exception:
         logger.error(
             "Misslyckades att radera konto för %s",
@@ -624,10 +628,13 @@ def admin_send_create_password_link():
         return jsonify({"status": "error", "message": "Ogiltig e-postadress."}), 400
     try:
         state = _deliver_private_activation(dict(account), admin_name, requested_email)
-    except PrivateAccountConflict as exc:
-        return jsonify({"status": "error", "message": str(exc)}), 409
+    except PrivateAccountConflict:
+        return _api_error_response("E-postadressen matchar inte kontot.", 409)
     except ValueError as exc:
-        return jsonify({"status": "error", "message": str(exc)}), 400
+        message = _safe_user_error(str(exc), _ACTIVATION_INPUT_ERRORS, "")
+        if message:
+            return _api_error_response(message, 400)
+        return _api_error_response("Kunde inte köa skapa-konto-länken.", 503, severity="error", error=exc)
     except SQLAlchemyError:
         return jsonify({"status": "error", "message": "Kunde inte köa skapa-konto-länken."}), 503
     if state == "koat":

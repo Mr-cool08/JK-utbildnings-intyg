@@ -207,9 +207,7 @@ def _api_error_response(
 def _safe_user_error(message: str, allowed: set[str], fallback: str) -> str:
     # Returnera bara godkända felmeddelanden till användaren.
     cleaned = (message or "").strip()
-    if cleaned in allowed:
-        return cleaned
-    return fallback
+    return next((approved for approved in allowed if approved == cleaned), fallback)
 
 
 ALLOWED_PDF_UPLOAD_ERRORS = {

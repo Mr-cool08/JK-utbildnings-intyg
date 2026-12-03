@@ -302,8 +302,8 @@ def admin_approve_application(application_id: int):
     _require_admin()
     try:
         payload = _decision_payload()
-    except ValueError as exc:
-        return jsonify({"status": "error", "message": str(exc)}), 400
+    except ValueError:
+        return jsonify({"status": "error", "message": "Ange ett giltigt beslutsunderlag."}), 400
     decision = "rejected" if request.endpoint == "admin.admin_reject_application" else "approved"
     return _json_decision(application_id, decision, payload.get("reason"), payload.get("revision"))
 

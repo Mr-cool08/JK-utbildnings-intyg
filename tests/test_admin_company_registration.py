@@ -2,8 +2,11 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 import pytest
+from conftest import bind_test_admin_session
 from sqlalchemy import select
 
+import app
+from functions.admin_panel import companies as company_routes
 from functions.companies import ensure_company, ensure_company_account
 from functions.database import (
     companies_table,
@@ -18,6 +21,47 @@ from functions.supervisors import get_pending_supervisor_email_by_token
 EMAIL = "nytt.foretag@example.test"
 ORGANIZATION = "0000000018"
 ANOTHER_ORGANIZATION = "0000000026"
+
+
+@pytest.mark.parametrize(
+    ("failure", "status", "message"),
+    [
+        (
+            UnicodeEncodeError("utf-8", "testvärde", 0, 1, "internt testfel"),
+            400,
+            "Kontouppgifterna innehåller tecken som inte kan behandlas.",
+        ),
+        (
+            ValueError("Organisationsnumret måste tillhöra ett registrerat företag."),
+            400,
+            "Organisationsnumret måste tillhöra ett registrerat företag.",
+        ),
+        (
+            ValueError("E-postadressen är redan registrerad."),
+            409,
+            "E-postadressen är redan registrerad.",
+        ),
+    ],
+)
+def test_admin_company_registration_handles_encoding_and_validation_errors(
+    empty_db, monkeypatch, failure, status, message,
+):
+    def reject_registration(**kwargs):
+        raise failure
+
+    monkeypatch.setattr(company_routes, "register_admin_company_account", reject_registration)
+    with app.app.test_client() as client:
+        with client.session_transaction() as state:
+            bind_test_admin_session(state, "test_admin")
+            state["csrf_token"] = "test-token"
+        response = client.post(
+            "/admin/api/foretagskonto/skapa",
+            json={"name": "Ny kontakt", "email": EMAIL, "orgnr": ORGANIZATION},
+            headers={"X-CSRF-Token": "test-token"},
+        )
+
+    assert response.status_code == status
+    assert response.get_json() == {"status": "error", "message": message}
 
 
 def test_company_registration_creates_membership_and_activation_together(empty_db):

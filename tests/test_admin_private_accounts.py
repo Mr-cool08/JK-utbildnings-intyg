@@ -177,4 +177,24 @@ def test_account_list_filters_survive_detail_and_change(empty_db):
     assert 'type="search" value=""' in second_session.get(back_link).get_data(as_text=True)
 
 
+@pytest.mark.parametrize("detail, status, message", [
+    ("Det väntande kontot är spärrat.", 400, "Det väntande kontot är spärrat."),
+    ("Syntetisk intern feldetalj", 503, "Kunde inte köa skapa-konto-länken."),
+])
+def test_activation_exposes_only_approved_error_messages(empty_db, monkeypatch, detail, status, message):
+    create_standard_account(_PERSONNUMMER, "test@example.test", "Testkonto", "test")
+
+    def fail_service(*args, **kwargs):
+        raise ValueError(detail)
+
+    monkeypatch.setattr("functions.admin_panel.accounts._deliver_private_activation", fail_service)
+    response = _client(is_admin=True).post(
+        "/admin/api/konton/skapa-losenordslank",
+        json={"personnummer": _PERSONNUMMER},
+        headers={"X-CSRF-Token": "csrf-test"},
+    )
+    assert response.status_code == status
+    assert response.get_json() == {"status": "error", "message": message}
+
+
 # Copyright (c) Liam Suorsa and Mika Suorsa
