@@ -13,7 +13,7 @@ debug = as_bool(os.getenv("DEV_MODE"))
 if __name__ == "__main__":
     # Local and direct WSGI runs speak HTTP; public HTTPS terminates at Cloudflare.
     application.run(
-        host="0.0.0.0",
+        host="127.0.0.1",
         port=int(os.getenv("PORT", 80)),
         debug=debug,
     )

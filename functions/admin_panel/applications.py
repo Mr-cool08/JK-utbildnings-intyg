@@ -22,7 +22,7 @@ from functions.applications import (
 from functions.emails import service as email_service
 from functions.logging import _resolve_timezone
 
-from .http import _require_admin, blueprint
+from .http import _require_admin, _safe_user_error, blueprint
 from .list_context import list_reference, remember_list, restore_list
 
 logger = logging.getLogger(__name__)
@@ -119,19 +119,38 @@ def _application_decision(
 
 def _error_details(exc: Exception, application_id: int) -> tuple[str, int]:
     if isinstance(exc, ApplicationNotFound):
-        return str(exc), 404
+        return "Ansökan hittades inte.", 404
     if isinstance(exc, ApplicationConflict):
-        return str(exc), 409
+        return _safe_user_error(
+            str(exc), _CONFLICT_MESSAGES, "Ansökan kan inte behandlas i sitt nuvarande läge.",
+        ), 409
     if isinstance(exc, ValueError):
-        # Valideringstexter från verksamhetslagret kan visas. Oväntade bibliotekstexter ersätts.
-        text = str(exc)
-        if text in _VALIDATION_MESSAGES:
-            return text, 400
-        return "Kontrollera ansökans uppgifter och försök igen.", 400
+        return _safe_user_error(
+            str(exc), _VALIDATION_MESSAGES, "Kontrollera ansökans uppgifter och försök igen.",
+        ), 400
     logger.error("Kunde inte behandla ansökan %s (%s).", application_id, type(exc).__name__)
     return "Ansökan kunde inte behandlas. Försök igen.", 500
 
 
+_CONFLICT_MESSAGES = {
+    "Aktiveringsmejl kan skickas när ansökan är godkänd.",
+    "Ansökan har ändrats. Ladda om uppgifterna och granska den igen.",
+    "Ansökan saknar en giltig personnummerreferens.",
+    "Ansökan är redan hanterad.",
+    "Företagskontot för ansökan hittades inte.",
+    "Företagskontot väntar inte på aktivering.",
+    "Standardkontot väntar inte på aktivering.",
+}
+_LIST_VALIDATION_MESSAGES = {
+    "Ange en giltig ansökningsstatus.",
+    "Ange en giltig kontotyp.",
+    "Ange en giltig sida och antal poster.",
+    "Ange en giltig sortering.",
+    "Ange ett giltigt sidnummer.",
+    "Ange giltiga datum för sökningen.",
+    "Från-datum får inte ligga efter till-datum.",
+    "Sökningen får innehålla högst 200 tecken.",
+}
 _VALIDATION_MESSAGES = {
     "Ange den sökandes namn.",
     "Ange en giltig e-postadress.",
@@ -221,7 +240,10 @@ def _application_list():
             page=page,
         )
     except ValueError as exc:
-        error, code = str(exc), 400
+        error = _safe_user_error(
+            str(exc), _LIST_VALIDATION_MESSAGES, "Kontrollera sökfiltren och försök igen.",
+        )
+        code = 400
     for row in rows:
         row["created_label"] = _date_label(row["created_at"])
     list_ref = list_reference("ansokningar") if saved is not None else ""

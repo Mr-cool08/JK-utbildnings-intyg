@@ -1,7 +1,9 @@
 <details class="panel" id="ladda-upp">
   <summary>Ladda upp intyg</summary>
   <p>Ange mottagarens uppgifter. Om standardkontot saknas skapas det tillsammans med intygen.</p>
-  <form id="adminForm" autocomplete="off" enctype="multipart/form-data" method="post" action="{{ url_for('admin.admin_upload_certificates') }}">
+  <form id="adminForm" autocomplete="off" enctype="multipart/form-data" method="post"
+        action="{{ url_for('admin.admin_upload_certificates') }}"
+        data-certificate-list-url="{{ url_for('admin.admin_certificates') }}">
     <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
     <input type="hidden" name="visa_intyg" value="1">
     <div class="certificate-fields">

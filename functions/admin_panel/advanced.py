@@ -6,6 +6,7 @@ from flask import Response, jsonify, redirect, render_template, request, session
 from sqlalchemy.exc import SQLAlchemyError
 
 from functions.table_admin import (
+    ADVANCED_INPUT_MESSAGES,
     AdvancedInputError,
     StaleTableRow,
     UnknownAdvancedTable,
@@ -15,7 +16,7 @@ from functions.table_admin import (
     update_table_row,
 )
 
-from .http import _require_admin, blueprint
+from .http import _require_admin, _safe_user_error, blueprint
 
 logger = logging.getLogger(__name__)
 
@@ -36,8 +37,8 @@ def admin_advanced_schema(table_name: str):
     _require_admin()
     try:
         schema = get_table_schema(table_name)
-    except UnknownAdvancedTable as exc:
-        return _error(str(exc), 404)
+    except UnknownAdvancedTable:
+        return _error("Okänd tabell.", 404)
     return jsonify({"status": "success", "schema": schema})
 
 
@@ -67,10 +68,12 @@ def admin_advanced_rows(table_name: str):
             sort=request.args.get("sort", "id"),
             direction=request.args.get("direction", "asc"),
         )
-    except UnknownAdvancedTable as exc:
-        return _error(str(exc), 404)
+    except UnknownAdvancedTable:
+        return _error("Okänd tabell.", 404)
     except AdvancedInputError as exc:
-        return _error(str(exc), 400)
+        return _error(_safe_user_error(
+            str(exc), ADVANCED_INPUT_MESSAGES, "Kontrollera sökfälten och försök igen.",
+        ), 400)
     except (ValueError, SQLAlchemyError) as exc:
         logger.error("Kunde inte läsa tabellposter i Avancerat (%s).", type(exc).__name__)
         return _error("Kunde inte läsa poster. Försök igen.", 503)
@@ -95,12 +98,14 @@ def admin_advanced_update(table_name: str, row_id: int):
         row = update_table_row(
             table_name, row_id, payload["values"], revision=payload["revision"], admin=admin
         )
-    except UnknownAdvancedTable as exc:
-        return _error(str(exc), 404)
-    except StaleTableRow as exc:
-        return _error(str(exc), 409)
+    except UnknownAdvancedTable:
+        return _error("Okänd tabell.", 404)
+    except StaleTableRow:
+        return _error("Posten har ändrats. Ladda om den innan du sparar.", 409)
     except AdvancedInputError as exc:
-        return _error(str(exc), 400)
+        return _error(_safe_user_error(
+            str(exc), ADVANCED_INPUT_MESSAGES, "Kontrollera uppgifterna och försök igen.",
+        ), 400)
     except (ValueError, SQLAlchemyError) as exc:
         logger.error("Kunde inte spara en tabellpost i Avancerat (%s).", type(exc).__name__)
         return _error("Det gick inte att spara posten. Försök igen.", 503)

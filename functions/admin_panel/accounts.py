@@ -688,7 +688,7 @@ def admin_send_password_reset():
             token = create_private_reset_token(identity, email, admin=admin_name)
         except ValueError as exc:
             if str(exc) == "Kontot är inte aktiverat ännu.":
-                return _api_error_response(str(exc), 409)
+                return _api_error_response("Kontot är inte aktiverat ännu.", 409)
             return _api_error_response("Uppgifterna matchar inget aktivt standardkonto.", 404)
         with get_engine().connect() as conn:
             table = functions.users_table.c

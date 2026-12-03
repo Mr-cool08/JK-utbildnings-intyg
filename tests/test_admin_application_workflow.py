@@ -10,6 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 import app
 import functions
 from functions import applications
+from functions.admin_panel import applications as application_routes
 from functions.database import admin_mail_attempts_table as applications_mail
 
 
@@ -26,6 +27,52 @@ def _standard_application(email="sokande@example.invalid", personnummer="9001011
     return applications.create_application_request(
         "standard", name, email, "", "", "Syntetisk ansökan", personnummer=personnummer
     )
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "message"),
+    [
+        (
+            applications.ApplicationNotFound("Syntetisk intern feldetalj"),
+            404, "Ansökan hittades inte.",
+        ),
+        (
+            applications.ApplicationConflict("Syntetisk intern feldetalj"),
+            409, "Ansökan kan inte behandlas i sitt nuvarande läge.",
+        ),
+        (
+            applications.ApplicationConflict("Ansökan är redan hanterad."),
+            409, "Ansökan är redan hanterad.",
+        ),
+    ],
+)
+def test_application_decision_returns_approved_error_text(
+    admin_client, monkeypatch, error, status, message,
+):
+    def fail_decision(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(functions, "approve_application_request", fail_decision)
+    response = admin_client.post(
+        "/admin/api/ansokningar/1/godkann",
+        headers={"X-CSRF-Token": "test-token"}, json={},
+    )
+
+    assert response.status_code == status
+    assert response.get_json() == {"status": "error", "message": message}
+
+
+def test_application_list_hides_unknown_validation_detail(admin_client, monkeypatch):
+    def fail_search(**kwargs):
+        raise ValueError("Syntetisk intern feldetalj")
+
+    monkeypatch.setattr(application_routes, "search_application_requests", fail_search)
+    response = admin_client.get("/admin/ansokningar")
+    body = response.get_data(as_text=True)
+
+    assert response.status_code == 400
+    assert "Kontrollera sökfiltren och försök igen." in body
+    assert "Syntetisk intern feldetalj" not in body
 
 
 def test_review_application_in_list_detail_and_form(admin_client):
@@ -46,6 +93,7 @@ def test_review_application_in_list_detail_and_form(admin_client):
         "/admin/ansokningar/sok", data={**csrf, "from_date": "2026-02-31"}
     )
     assert invalid.status_code == 400
+    assert "Ange giltiga datum för sökningen." in invalid.get_data(as_text=True)
 
     url = f"/admin/ansokningar/{application_id}"
     detail = admin_client.get(url).get_data(as_text=True)

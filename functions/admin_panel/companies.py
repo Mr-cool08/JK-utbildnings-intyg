@@ -3,8 +3,7 @@ from __future__ import annotations
 import csv
 import io
 
-from .http import _require_admin
-from .http import blueprint
+from .http import _api_error_response, _require_admin, _safe_user_error, blueprint
 from .list_context import list_reference, remember_list, restore_list
 from flask import Response
 from flask import abort
@@ -53,6 +52,37 @@ import logging
 
 logger = logging.getLogger(__name__)
 PAGE_SIZE = 25
+
+_ORGANIZATION_VALIDATION_ERRORS = {
+    "Organisationsnummer saknas.",
+    "Organisationsnumret måste bestå av exakt tio siffror, till exempel 5569668337.",
+    "Ogiltigt organisationsnummer. Kontrollera siffrorna och försök igen.",
+}
+_REGISTRATION_CONFLICTS = {
+    "E-postadressen är redan registrerad.",
+    "Företagskontot finns redan eller väntar på aktivering.",
+}
+_REGISTRATION_ERRORS = _ORGANIZATION_VALIDATION_ERRORS | _REGISTRATION_CONFLICTS | {
+    "Ange ett namn för företagskontot.",
+    "Ange ett namn på högst 200 tecken.",
+    "E-postadressen matchar flera företagskonton.",
+    "Företaget finns inte.",
+    "Ogiltig e-postadress: adressen får inte innehålla radbrytningar.",
+    "Ogiltig e-postadress: ange en adress med @ och domän, till exempel namn@example.com.",
+    "Ogiltig e-postadress: kontrollera stavningen och inkludera domännamn, "
+    "till exempel namn@example.com.",
+    "Organisationsnumret måste tillhöra ett registrerat företag.",
+}
+_CONNECTION_ERRORS = _ORGANIZATION_VALIDATION_ERRORS | {
+    "Bekräfta ändringen och välj en motivering.",
+    "Bekräfta att underlaget om samtycke har kontrollerats.",
+    "Ogiltigt personnummerformat.",
+    "Standardkontots identitet är ogiltig.",
+}
+_DELETION_ERRORS = _ORGANIZATION_VALIDATION_ERRORS | {
+    "E-postreferensen tillhör flera företagskonton och måste utredas först.",
+    "Öppna företaget och välj vilket konto som ska raderas.",
+}
 
 
 def _company_form(company_id: int | None, admin_name: str) -> int:
@@ -507,8 +537,12 @@ def admin_create_supervisor_route():  # pragma: no cover
             "message": "Kontouppgifterna innehåller tecken som inte kan behandlas.",
         }), 400
     except ValueError as exc:
-        status = 409 if "redan" in str(exc) else 400
-        return jsonify({"status": "error", "message": str(exc)}), status
+        message = _safe_user_error(
+            str(exc), _REGISTRATION_ERRORS,
+            "Kontrollera kontouppgifterna och försök igen.",
+        )
+        status = 409 if message in _REGISTRATION_CONFLICTS else 400
+        return _api_error_response(message, status, error=exc)
     state = (
         _send_company_access(registration.account_id, email, registration.activation_token, activation=True)
         if registration.activation_token else "misslyckat"
@@ -536,7 +570,10 @@ def admin_link_supervisor_route():  # pragma: no cover
             payload["orgnr"], payload["personnummer"], admin=admin_name, reason=motive,
         )
     except ValueError as exc:
-        return jsonify({"status": "error", "message": str(exc)}), 400
+        message = _safe_user_error(
+            str(exc), _CONNECTION_ERRORS, "Kontrollera uppgifterna för kopplingen.",
+        )
+        return _api_error_response(message, 400, error=exc)
 
     if not success:
         status_code = 400
@@ -628,7 +665,10 @@ def admin_remove_supervisor_connection():  # pragma: no cover
             identity = functions.hash_value(functions.normalize_personnummer(personnummer))
         status = admin_unlink_supervisor_from_user(orgnr, identity.strip(), admin=admin_name, reason=motive)
     except ValueError as exc:
-        return jsonify({"status": "error", "message": str(exc)}), 400
+        message = _safe_user_error(
+            str(exc), _CONNECTION_ERRORS, "Kontrollera uppgifterna för kopplingen.",
+        )
+        return _api_error_response(message, 400, error=exc)
     if status == "missing_supervisor":
         return jsonify({"status": "error", "message": "Företagskontot hittades inte."}), 404
     if status == "missing_connection":
@@ -662,7 +702,10 @@ def admin_change_supervisor_connection():  # pragma: no cover
         motive = _confirmed_link_reason(payload, consent=True)
         outcome = admin_move_supervisor_connection(from_orgnr, to_orgnr, personnummer, admin=admin_name, reason=motive)
     except ValueError as exc:
-        return jsonify({"status": "error", "message": str(exc)}), 400
+        message = _safe_user_error(
+            str(exc), _CONNECTION_ERRORS, "Kontrollera uppgifterna för kopplingen.",
+        )
+        return _api_error_response(message, 400, error=exc)
     except SQLAlchemyError:
         logger.error("Databasfel vid ändring av företagskoppling", extra={"admin": admin_name})
         return jsonify(
@@ -695,7 +738,10 @@ def admin_delete_supervisor_account_route():  # pragma: no cover
     try:
         deleted, summary, _ = functions.admin_delete_supervisor_account(orgnr, admin=admin_name)
     except ValueError as exc:
-        return jsonify({"status": "error", "message": str(exc)}), 400
+        message = _safe_user_error(
+            str(exc), _DELETION_ERRORS, "Kunde inte radera företagskontot.",
+        )
+        return _api_error_response(message, 400, error=exc)
     except Exception:
         logger.error("Misslyckades att radera företagskonto")
         return jsonify({"status": "error", "message": "Kunde inte radera företagskontot."}), 500

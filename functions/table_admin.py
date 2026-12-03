@@ -85,6 +85,30 @@ _VIEWS = {
 }
 _MAX_ID = 2_147_483_647
 
+_EDITABLE_FIELDS = {
+    field for view in _VIEWS.values() for field in view.fields.values() if field.editable
+}
+ADVANCED_INPUT_MESSAGES = {
+    "Ange mellan 1 och 100 poster per sida.",
+    "Ange ett giltigt sidnummer.",
+    "Ogiltig sortering.",
+    "Sökningen måste vara text med högst 200 tecken.",
+    "Ange minst ett fält att uppdatera.",
+    "Ett eller flera fält får inte ändras här.",
+    "Ange giltighetsdatum som ÅÅÅÅ-MM-DD.",
+    "Välj posten från tabellen innan du sparar.",
+    "Ange endast giltiga intygskategorier.",
+} | {
+    f"Ange text i fältet {field.label.lower()}." for field in _EDITABLE_FIELDS
+} | {
+    f"{field.label} får innehålla högst {field.max_length} tecken."
+    for field in _EDITABLE_FIELDS if field.max_length is not None
+} | {
+    f"Ange {field.label.lower()}."
+    for view in _VIEWS.values() for name, field in view.fields.items()
+    if name in {"name", "username"} and field.editable
+}
+
 
 class UnknownAdvancedTable(ValueError):
     pass

@@ -13,6 +13,7 @@ import app
 import functions
 import internal_api
 from course_categories import COURSE_CATEGORIES
+from functions.admin_panel import certificates as certificate_routes
 from functions.database import (
     admin_audit_log_table,
     certificate_import_errors_table,
@@ -52,6 +53,98 @@ def _pdf_id(filename="Första intyg.pdf", personnummer=PERSONNUMMER):
 
 def _link(pdf_id):
     return f"/admin/intyg/{pdf_id}"
+
+
+def test_certificate_upload_form_uses_list_route_under_application_prefix(empty_db):
+    with _client() as client:
+        response = client.get("/admin/intyg", environ_overrides={"SCRIPT_NAME": "/intern"})
+
+    assert response.status_code == 200
+    body = response.get_data(as_text=True)
+    assert 'action="/intern/admin"' in body
+    assert 'data-certificate-list-url="/intern/admin/intyg"' in body
+
+
+@pytest.mark.parametrize(
+    ("path", "operation", "request_body", "message"),
+    [
+        ("/admin", "upload_certificates", {"data": {}}, "Felaktiga användardata."),
+        (
+            "/admin/api/intyg/verifiera",
+            "hash_value",
+            {"json": {"personnummer": PERSONNUMMER}},
+            "Ange ett svenskt personnummer.",
+        ),
+        (
+            "/admin/api/radera-pdf",
+            "delete_admin_certificate",
+            {"json": {"personnummer": PERSONNUMMER, "pdf_id": 1, "bekrafta": True}},
+            "Kontrollera uppgifterna och försök igen.",
+        ),
+        (
+            "/admin/api/uppdatera-pdf",
+            "update_admin_certificate",
+            {"json": {"personnummer": PERSONNUMMER, "pdf_id": 1, "categories": [CATEGORY]}},
+            "Kontrollera uppgifterna och försök igen.",
+        ),
+    ],
+)
+def test_certificate_api_uses_public_error_messages_for_unexpected_value_errors(
+    empty_db, monkeypatch, caplog, path, operation, request_body, message
+):
+    internal_details = "Syntetisk intern feldetalj"
+
+    def fail(*_args, **_kwargs):
+        raise ValueError(internal_details)
+
+    monkeypatch.setattr(certificate_routes, operation, fail)
+    with _client() as client:
+        response = client.post(path, **request_body)
+
+    assert response.status_code == 400
+    assert response.get_json() == {"status": "error", "message": message}
+    assert "ValueError" in caplog.text
+    assert internal_details not in caplog.text
+
+
+def test_certificate_api_preserves_approved_validation_messages(empty_db):
+    with _client() as client:
+        upload = client.post("/admin", data={})
+        delete = client.post(
+            "/admin/api/radera-pdf",
+            json={"personnummer": PERSONNUMMER, "pdf_id": 0, "bekrafta": True},
+        )
+
+    assert upload.status_code == delete.status_code == 400
+    assert upload.get_json()["message"] == "Ange ett giltigt namn med högst 200 tecken."
+    assert delete.get_json()["message"] == "Ogiltigt intygs- eller konto-ID."
+
+
+@pytest.mark.parametrize(
+    ("details", "message"),
+    [
+        (
+            "Intygets mottagare har ändrats. Ladda om sidan.",
+            "Intygets mottagare har ändrats. Ladda om sidan.",
+        ),
+        ("Syntetisk intern feldetalj", "Intyget har ändrats. Ladda om sidan."),
+    ],
+)
+def test_certificate_api_only_shows_approved_conflict_messages(
+    empty_db, monkeypatch, details, message
+):
+    def fail(*_args, **_kwargs):
+        raise certificate_routes.PdfVersionConflict(details)
+
+    monkeypatch.setattr(certificate_routes, "update_admin_certificate", fail)
+    with _client() as client:
+        response = client.post(
+            "/admin/api/uppdatera-pdf",
+            json={"personnummer": PERSONNUMMER, "pdf_id": 1, "categories": [CATEGORY]},
+        )
+
+    assert response.status_code == 409
+    assert response.get_json() == {"status": "error", "message": message}
 
 
 def test_certificate_list_filters_and_paginates_on_server(empty_db):

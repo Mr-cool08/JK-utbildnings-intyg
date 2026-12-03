@@ -189,6 +189,41 @@ def test_user_upload_explains_note_length_limit(user_db, ajax):
     assert functions.count_user_pdfs(functions.hash_value("9001011234")) == 0
 
 
+@pytest.mark.parametrize("ajax", [True, False])
+def test_user_upload_uses_public_message_for_unexpected_expiry_error(
+    user_db, monkeypatch, caplog, ajax
+):
+    details = "Syntetisk intern feldetalj"
+
+    def fail(*_args, **_kwargs):
+        raise ValueError(details)
+
+    monkeypatch.setattr(app, "_resolve_certificate_expiry", fail)
+    headers = {"X-Requested-With": "XMLHttpRequest"} if ajax else {}
+    with app.app.test_client() as client:
+        csrf_token = _login_user_and_get_csrf(client)
+        response = client.post(
+            "/dashboard/ladda-upp",
+            data={
+                "category": COURSE_CATEGORIES[0][0],
+                "certificate": (io.BytesIO(b"%PDF-1.4 test"), "intyg.pdf"),
+                "csrf_token": csrf_token,
+            },
+            headers=headers,
+            follow_redirects=not ajax,
+        )
+
+    message = "Välj ett giltigt utgångsdatum."
+    if ajax:
+        assert response.status_code == 400
+        assert response.get_json() == {"fel": message}
+    else:
+        assert response.status_code == 200
+        assert message in response.get_data(as_text=True)
+        assert details not in response.get_data(as_text=True)
+    assert details not in caplog.text
+
+
 def test_user_checks_filename_before_upload_and_duplicate_cannot_overwrite(user_db):
     personnummer_hash = functions.hash_value("9001011234")
     other_personnummer_hash = functions.hash_value("0001011234")
@@ -505,6 +540,32 @@ def test_user_update_pdf_rejects_invalid_filename(user_db):
 
     assert response.status_code == 400
     assert response.get_json()["fel"] == "Intygsnamnet innehåller inga tillåtna tecken."
+
+
+def test_user_update_pdf_uses_public_message_for_unexpected_validation_error(
+    user_db, monkeypatch, caplog
+):
+    personnummer_hash = functions.hash_value("9001011234")
+    pdf_id = functions.store_pdf_blob(
+        personnummer_hash, "gammalt.pdf", b"%PDF-1.4 test", [COURSE_CATEGORIES[0][0]]
+    )
+    details = "Syntetisk intern feldetalj"
+
+    def fail(*_args, **_kwargs):
+        raise ValueError(details)
+
+    monkeypatch.setattr(app.pdf, "build_editable_pdf_filename", fail)
+    with app.app.test_client() as client:
+        csrf_token = _login_user_and_get_csrf(client)
+        response = client.post(
+            f"/dashboard/intyg/{pdf_id}/uppdatera",
+            json={"csrf_token": csrf_token, "filename": "nytt.pdf"},
+        )
+
+    assert response.status_code == 400
+    assert response.get_json() == {"fel": "Kontrollera intygets uppgifter."}
+    assert details not in caplog.text
+    assert functions.get_pdf_metadata(personnummer_hash, pdf_id)["filename"] == "gammalt.pdf"
 
 
 def test_user_can_update_note_without_renaming_pdf(user_db):

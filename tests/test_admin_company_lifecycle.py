@@ -3,6 +3,7 @@ import csv
 import io
 import re
 from concurrent.futures import ThreadPoolExecutor
+from secrets import token_urlsafe
 from threading import Barrier
 
 import pytest
@@ -43,6 +44,7 @@ OTHER_ORGNR = "0000000026"
 FIRST_EMAIL = "forsta@example.test"
 SECOND_EMAIL = "andra@example.test"
 PASSWORD = "syntetiskt-lösenord"
+UNUSED_PASSWORD = token_urlsafe(16)
 
 
 def _company(orgnr=ORGNR, name="Exempelbolaget"):
@@ -80,7 +82,10 @@ def _add_standard_user(db):
     identity = hash_value("9999990000")
     with db.begin() as conn:
         result = conn.execute(users_table.insert().values(
-            username="Testanvändare", email="anvandare@example.test", personnummer=identity, password="syntetiskt",
+            username="Testanvändare",
+            email="anvandare@example.test",
+            personnummer=identity,
+            password=UNUSED_PASSWORD,
         ))
         return result.inserted_primary_key[0], identity
 
@@ -322,7 +327,7 @@ def test_company_target_search_bounds_active_results_and_matches_legacy_referenc
             accounts.append(account)
             conn.execute(supervisors_table.insert().values(
                 name=f"Testkonto {index}", email=hash_value(address) if index == 1 else address,
-                password="syntetiskt", blocked=index == 2,
+                password=UNUSED_PASSWORD, blocked=index == 2,
             ))
     results, truncated = search_company_targets(
         "Exempelbolaget", exclude_account_id=accounts[0], limit=2,
@@ -350,10 +355,14 @@ def test_company_pages_keep_status_and_legacy_matches_in_order(company_list_db):
 
     with company_list_db.begin() as conn:
         conn.execute(supervisors_table.insert().values(
-            name="Dold dubblerad referens", email=hash_value(FIRST_EMAIL), password="syntetiskt",
+            name="Dold dubblerad referens",
+            email=hash_value(FIRST_EMAIL),
+            password=UNUSED_PASSWORD,
         ))
         conn.execute(supervisors_table.insert().values(
-            name="Test Aktiv", email="fristaaende-aktiv@example.test", password="syntetiskt",
+            name="Test Aktiv",
+            email="fristaaende-aktiv@example.test",
+            password=UNUSED_PASSWORD,
         ))
         conn.execute(pending_supervisors_table.insert().values(
             name="Test Väntande", email="fristaaende-vantande@example.test",

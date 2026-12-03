@@ -371,6 +371,14 @@ def test_admin_upload_script_enforces_total_upload_limit():
     assert "if (totalBytes > MAX_BYTES)" in admin_js
 
 
+def test_admin_upload_script_uses_certificate_list_url_from_form():
+    admin_js = Path("static/js/admin.js").read_text(encoding="utf-8")
+
+    assert "? form.dataset.certificateListUrl" in admin_js
+    assert "window.location.assign(certificateListUrl);" in admin_js
+    assert "redirect_url" not in admin_js
+
+
 def test_admin_upload_script_focuses_field_after_category_mismatch():
     admin_js = Path("static/js/admin.js").read_text(encoding="utf-8")
 

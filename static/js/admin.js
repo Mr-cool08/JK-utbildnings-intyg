@@ -132,6 +132,9 @@
     }
 
     const fd = new FormData();
+    const certificateListUrl = form.elements.visa_intyg?.value === '1'
+      ? form.dataset.certificateListUrl
+      : null;
     fd.append('email', email);
     fd.append('username', username);
     fd.append('personnummer', pnr);
@@ -155,8 +158,8 @@
       const data = await res.json().catch(() => null);
 
       if (res.ok && data?.status === 'success') {
-        if (data.redirect_url) {
-          window.location.assign(data.redirect_url);
+        if (certificateListUrl) {
+          window.location.assign(certificateListUrl);
           return;
         }
         const message = data.message || 'Intygen har sparats.';

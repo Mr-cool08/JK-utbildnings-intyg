@@ -209,7 +209,7 @@ def reset_password_with_token(token: str, new_password: str) -> bool:
         if created_at and created_at.tzinfo is None:
             created_at = created_at.replace(tzinfo=timezone.utc)
         if created_at and now - created_at > timedelta(days=2):
-            logger.warning("Utgånget återställningstoken för %s", mask_hash(row.personnummer))
+            logger.warning("Återställningslänken för standardkonto har gått ut.")
             return False
 
         updated = conn.execute(

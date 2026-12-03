@@ -41,6 +41,11 @@ ANOTHER_ORGANIZATION = "0000000026"
             409,
             "E-postadressen är redan registrerad.",
         ),
+        (
+            ValueError("Syntetisk intern feldetalj med ordet redan"),
+            400,
+            "Kontrollera kontouppgifterna och försök igen.",
+        ),
     ],
 )
 def test_admin_company_registration_handles_encoding_and_validation_errors(
@@ -62,6 +67,57 @@ def test_admin_company_registration_handles_encoding_and_validation_errors(
 
     assert response.status_code == status
     assert response.get_json() == {"status": "error", "message": message}
+
+
+@pytest.mark.parametrize(
+    ("action", "target", "function", "payload", "message"),
+    [
+        (
+            "koppla", company_routes.functions, "admin_link_supervisor_to_user",
+            {"orgnr": ORGANIZATION, "personnummer": "999999-0000"},
+            "Kontrollera uppgifterna för kopplingen.",
+        ),
+        (
+            "ta-bort", company_routes, "admin_unlink_supervisor_from_user",
+            {"orgnr": ORGANIZATION, "personnummer": "999999-0000"},
+            "Kontrollera uppgifterna för kopplingen.",
+        ),
+        (
+            "uppdatera-koppling", company_routes, "admin_move_supervisor_connection",
+            {
+                "from_orgnr": ORGANIZATION, "to_orgnr": ANOTHER_ORGANIZATION,
+                "personnummer": "999999-0000",
+            },
+            "Kontrollera uppgifterna för kopplingen.",
+        ),
+        (
+            "radera", company_routes.functions, "admin_delete_supervisor_account",
+            {"orgnr": ORGANIZATION}, "Kunde inte radera företagskontot.",
+        ),
+    ],
+)
+def test_company_api_returns_fixed_text_for_unknown_validation_errors(
+    empty_db, monkeypatch, caplog, action, target, function, payload, message,
+):
+    internal_details = "Syntetiska interna uppgifter"
+
+    def unexpected_error(*args, **kwargs):
+        raise ValueError(internal_details)
+
+    monkeypatch.setattr(target, function, unexpected_error)
+    with app.app.test_client() as client:
+        with client.session_transaction() as state:
+            bind_test_admin_session(state, "test_admin")
+            state["csrf_token"] = "test-token"
+        response = client.post(
+            f"/admin/api/foretagskonto/{action}",
+            json={**payload, "confirmed": True, "reason": "bekraftad"},
+            headers={"X-CSRF-Token": "test-token"},
+        )
+
+    assert response.status_code == 400
+    assert response.get_json() == {"status": "error", "message": message}
+    assert internal_details not in caplog.text
 
 
 def test_company_registration_creates_membership_and_activation_together(empty_db):

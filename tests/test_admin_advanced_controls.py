@@ -52,6 +52,30 @@ def test_advanced_hides_unexpected_internal_errors(
     assert response.get_json() == {"status": "error", "message": message}
 
 
+@pytest.mark.parametrize(
+    ("error_text", "expected"),
+    [
+        ("Syntetisk intern feldetalj", "Kontrollera uppgifterna och försök igen."),
+        ("Ange text i fältet företagsnamn.", "Ange text i fältet företagsnamn."),
+    ],
+)
+def test_advanced_update_returns_approved_input_errors(
+    advanced_client, monkeypatch, error_text, expected,
+):
+    def reject_update(*args, **kwargs):
+        raise table_admin.AdvancedInputError(error_text)
+
+    monkeypatch.setattr(advanced, "update_table_row", reject_update)
+    response = advanced_client.put(
+        "/admin/advanced/api/rows/companies/1",
+        json={"revision": "0" * 64, "values": {"name": "Testbolag"}},
+        headers={"X-CSRF-Token": "test-token"},
+    )
+
+    assert response.status_code == 400
+    assert response.get_json() == {"status": "error", "message": expected}
+
+
 def test_advanced_search_and_writes_require_csrf_and_validate_filters(advanced_client, empty_db):
     first = _company(empty_db, "Testexempel A%_", "5561234567")
     second = _company(empty_db, "Testexempel B", "5561234568")

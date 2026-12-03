@@ -45,11 +45,37 @@ from functions.private_accounts import (
 )
 from services.pdf_scanner import PdfScannerUnavailable
 
-from .http import ALLOWED_PDF_UPLOAD_ERRORS, _require_admin, _safe_user_error, blueprint
+from .http import (
+    ALLOWED_PDF_UPLOAD_ERRORS,
+    _api_error_response,
+    _require_admin,
+    _safe_user_error,
+    blueprint,
+)
 from .list_context import list_reference, remember_list, restore_list
 
 
 logger = logging.getLogger(__name__)
+
+_PERSONNUMMER_REQUIRED = "Ange ett svenskt personnummer."
+_INVALID_CERTIFICATE_ID = "Ogiltigt intygs- eller konto-ID."
+_UPLOAD_INPUT_ERRORS = {
+    "Ange ett giltigt namn med högst 200 tecken.",
+    _PERSONNUMMER_REQUIRED,
+    "Ange en giltig e-postadress.",
+    "Välj kategori för varje PDF.",
+    "PDF-fil saknas.",
+    "Välj giltig kategori för varje PDF.",
+}
+_LEGACY_INPUT_ERRORS = {
+    _PERSONNUMMER_REQUIRED,
+    _INVALID_CERTIFICATE_ID,
+    "Välj en giltig intygskategori.",
+}
+_LEGACY_CONFLICT_ERRORS = {
+    "En påminnelsekörning pågår. Försök igen när körningen är klar.",
+    "Intygets mottagare har ändrats. Ladda om sidan.",
+}
 
 
 @blueprint.post("/admin")
@@ -64,17 +90,22 @@ def admin_upload_certificates():
             files=request.files.getlist("pdf"),
             admin=admin,
         )
-    except (PrivateAccountConflict, pdf.DuplicatePdfFilenameError) as exc:
-        return jsonify({"status": "error", "message": str(exc)}), 409
+    except PrivateAccountConflict:
+        return _api_error_response(
+            "Personnummer och e-post matchar inte samma privatkonto.", 409
+        )
+    except pdf.DuplicatePdfFilenameError:
+        return _api_error_response("Det finns redan ett intyg med det här filnamnet.", 409)
     except CertificateUploadInputError as exc:
-        return jsonify({"status": "error", "message": str(exc)}), 400
+        message = _safe_user_error(str(exc), _UPLOAD_INPUT_ERRORS, "Felaktiga användardata.")
+        return _api_error_response(message, 400, error=exc)
     except PdfScannerUnavailable:
         return jsonify(
             {"status": "error", "message": "PDF-skannern är tillfälligt otillgänglig."}
         ), 503
     except ValueError as exc:
         message = _safe_user_error(str(exc), ALLOWED_PDF_UPLOAD_ERRORS, "Felaktiga användardata.")
-        return jsonify({"status": "error", "message": message}), 400
+        return _api_error_response(message, 400, error=exc)
     except RequestEntityTooLarge:
         raise
     except Exception as exc:
@@ -110,11 +141,11 @@ def admin_verify_certificate():
     payload = request.get_json(silent=True) if request.is_json else request.form.to_dict()
     personnummer = payload.get("personnummer") if isinstance(payload, dict) else None
     if not isinstance(personnummer, str):
-        return jsonify({"status": "error", "message": "Ange ett svenskt personnummer."}), 400
+        return _api_error_response(_PERSONNUMMER_REQUIRED, 400)
     try:
         identity = hash_value(normalize_private_personnummer(personnummer.strip()))
     except ValueError as exc:
-        return jsonify({"status": "error", "message": str(exc)}), 400
+        return _api_error_response(_PERSONNUMMER_REQUIRED, 400, error=exc)
     with get_engine().connect() as conn:
         account_id = conn.scalar(
             select(users_table.c.id).where(users_table.c.personnummer == identity)
@@ -128,13 +159,13 @@ def admin_verify_certificate():
 
 def _positive_id(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, (str, int)):
-        raise CertificateInputError("Ogiltigt intygs- eller konto-ID.")
+        raise CertificateInputError(_INVALID_CERTIFICATE_ID)
     try:
         result = int(value)
     except ValueError as exc:
-        raise CertificateInputError("Ogiltigt intygs- eller konto-ID.") from exc
+        raise CertificateInputError(_INVALID_CERTIFICATE_ID) from exc
     if not 1 <= result <= 2_147_483_647:
-        raise CertificateInputError("Ogiltigt intygs- eller konto-ID.")
+        raise CertificateInputError(_INVALID_CERTIFICATE_ID)
     return result
 
 
@@ -386,17 +417,27 @@ def admin_delete_pdf():
         delete_admin_certificate(_positive_id(payload.get("pdf_id")), admin, owner=owner)
     except PdfNotFound:
         return jsonify({"status": "error", "message": "PDF kunde inte hittas."}), 404
-    except PdfVersionConflict as exc:
-        return jsonify({"status": "error", "message": str(exc)}), 409
     except ValueError as exc:
-        return jsonify({"status": "error", "message": str(exc)}), 400
+        return _legacy_certificate_error(exc)
     return jsonify({"status": "success", "message": "PDF borttagen."})
 
 
 def _legacy_owner(personnummer: object) -> str:
     if not isinstance(personnummer, str):
-        raise CertificateInputError("Ange ett svenskt personnummer.")
+        raise CertificateInputError(_PERSONNUMMER_REQUIRED)
     return hash_value(normalize_private_personnummer(personnummer.strip()))
+
+
+def _legacy_certificate_error(exc: ValueError):
+    if isinstance(exc, PdfVersionConflict):
+        message = _safe_user_error(
+            str(exc), _LEGACY_CONFLICT_ERRORS, "Intyget har ändrats. Ladda om sidan."
+        )
+        return _api_error_response(message, 409, error=exc)
+    message = _safe_user_error(
+        str(exc), _LEGACY_INPUT_ERRORS, "Kontrollera uppgifterna och försök igen."
+    )
+    return _api_error_response(message, 400, error=exc)
 
 
 @blueprint.post("/admin/api/uppdatera-pdf")
@@ -418,10 +459,8 @@ def admin_update_pdf():
         )
     except PdfNotFound:
         return jsonify({"status": "error", "message": "PDF kunde inte uppdateras."}), 404
-    except PdfVersionConflict as exc:
-        return jsonify({"status": "error", "message": str(exc)}), 409
     except ValueError as exc:
-        return jsonify({"status": "error", "message": str(exc)}), 400
+        return _legacy_certificate_error(exc)
     return jsonify({"status": "success", "message": "Kategorier uppdaterade."})
 
 

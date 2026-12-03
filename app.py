@@ -125,6 +125,8 @@ ALLOWED_PDF_METADATA_UPDATE_ERRORS = {
     "Ange ett giltigt antal år.",
     "Antal år kan inte vara mindre än 0.",
     "Antal år får vara högst 100.",
+    "Ange hur många månader intyget gäller.",
+    "Ange hur många år intyget gäller.",
     "Ange antal år, månader eller båda.",
     "Välj ett giltigt alternativ för utgångsdatum.",
 }
@@ -134,6 +136,7 @@ ALLOWED_SUPERVISOR_ACTIVATION_ERRORS = {
 UPLOAD_MAX_MB = 50
 PDF_NOTE_MAX_LENGTH = 300
 PDF_NOTE_TOO_LONG_MESSAGE = f"Anteckningen får vara högst {PDF_NOTE_MAX_LENGTH} tecken."
+DUPLICATE_PDF_FILENAME_MESSAGE = "Det finns redan ett intyg med det här filnamnet."
 UPLOAD_MAX_BYTES = 52_428_800
 SUPERVISOR_SHARE_MAX_CERTIFICATES = 20
 SUPERVISOR_SHARE_MAX_TOTAL_BYTES = UPLOAD_MAX_BYTES
@@ -1979,8 +1982,8 @@ def user_upload_filename_check_route() -> ResponseReturnValue:
 
     try:
         pdf.ensure_pdf_upload_filenames_available(personnummer, [(filename, mimetype)])
-    except pdf.DuplicatePdfFilenameError as exc:
-        return jsonify({"fel": str(exc)}), 409
+    except pdf.DuplicatePdfFilenameError:
+        return jsonify({"fel": DUPLICATE_PDF_FILENAME_MESSAGE}), 409
     except ValueError as exc:
         return jsonify({"fel": _pdf_upload_error_message(exc)}), 400
 
@@ -2031,7 +2034,11 @@ def user_upload_pdf_route() -> ResponseReturnValue:
             expiry_years_raw,
         )
     except ValueError as exc:
-        return _user_pdf_upload_error(str(exc))
+        logger.info("Kunde inte tolka intygets utgångsdatum (%s)", type(exc).__name__)
+        message = _safe_user_error(
+            str(exc), ALLOWED_PDF_METADATA_UPDATE_ERRORS, "Välj ett giltigt utgångsdatum."
+        )
+        return _user_pdf_upload_error(message)
 
     try:
         pdf.save_pdf_for_user(
@@ -2042,8 +2049,8 @@ def user_upload_pdf_route() -> ResponseReturnValue:
             expires_on=expires_on,
             logger=logger,
         )
-    except pdf.DuplicatePdfFilenameError as exc:
-        return _user_pdf_upload_error(str(exc), 409)
+    except pdf.DuplicatePdfFilenameError:
+        return _user_pdf_upload_error(DUPLICATE_PDF_FILENAME_MESSAGE, 409)
     except ValueError as exc:
         return _user_pdf_upload_error(_pdf_upload_error_message(exc))
     except Exception:
@@ -2196,7 +2203,7 @@ def user_update_pdf_route(pdf_id: int):
             "Antal år",
         ).strip()
     except ValueError as exc:
-        current_app.logger.info("PDF update payload validation failed: %s", exc)
+        logger.info("Ogiltiga fält vid uppdatering av intyg (%s)", type(exc).__name__)
         return (
             jsonify(
                 {
@@ -2232,8 +2239,11 @@ def user_update_pdf_route(pdf_id: int):
             current_expires_on=current_expires_on,
         )
     except ValueError as exc:
-        current_app.logger.info("PDF metadata update validation failed: %s", exc)
-        return jsonify({"fel": str(exc)}), 400
+        logger.info("Kunde inte validera intygsuppgifterna (%s)", type(exc).__name__)
+        message = _safe_user_error(
+            str(exc), ALLOWED_PDF_METADATA_UPDATE_ERRORS, "Kontrollera intygets uppgifter."
+        )
+        return jsonify({"fel": message}), 400
 
     try:
         updated = functions.update_user_pdf_metadata(
@@ -2243,8 +2253,8 @@ def user_update_pdf_route(pdf_id: int):
             note,
             expires_on,
         )
-    except pdf.DuplicatePdfFilenameError as exc:
-        return jsonify({"fel": str(exc)}), 409
+    except pdf.DuplicatePdfFilenameError:
+        return jsonify({"fel": DUPLICATE_PDF_FILENAME_MESSAGE}), 409
     except Exception:
         logger.exception("Kunde inte uppdatera intyg %s för användare", pdf_id)
         return jsonify({"fel": "Ett fel inträffade när intyget skulle uppdateras."}), 500
@@ -2637,7 +2647,7 @@ if __name__ == "__main__":  # pragma: no cover
     try:
         app.run(
             debug=debug_mode,
-            host="0.0.0.0",
+            host="127.0.0.1",
             port=int(os.getenv("PORT", 8000)),
         )
     except KeyboardInterrupt:

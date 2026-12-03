@@ -1165,7 +1165,7 @@ def test_password_reset_token_lifecycle(empty_db):
     assert functions.reset_password_with_token(token, "AndraLosen1!") is False
 
 
-def test_password_reset_token_expires(empty_db):
+def test_password_reset_token_expires(empty_db, caplog):
     personnummer = "19850505-4321"
     email = "expired@example.com"
     assert functions.admin_create_user(email, "Utgången", personnummer)
@@ -1183,7 +1183,10 @@ def test_password_reset_token_expires(empty_db):
             .values(created_at=expired_time)
         )
 
+    caplog.clear()
     assert functions.reset_password_with_token(token, "NyttLosen1!") is False
+    assert "Återställningslänken för standardkonto har gått ut." in caplog.text
+    assert all(value not in caplog.text for value in (token, pnr_hash[:10]))
 
 
 def test_password_reset_token_requires_matching_user(empty_db):
