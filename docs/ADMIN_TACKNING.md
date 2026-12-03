@@ -43,6 +43,7 @@
 | Visuell avgränsning | Adminstilar laddas från adminens grundmall. | Layoutscenariot kontrollerar att startsida, publik inloggning och företagsansökan saknar adminens stilmall och arbetsyteklass. |
 | Servervalidering och skyddad felåterkoppling | Äldre kontoåtgärder avvisar felaktiga fälttyper. Avancerat ger en generell feltext vid oväntade fel från tjänstelagret och visar vägledande texter vid valideringsfel. | Riktade HTTP-tester kontrollerar JSON-fälttyper, svenska feltexter och att interna feldetaljer stannar på servern. |
 | Återställningar i revisionshistoriken | Både utfärdad och genomförd administratörsåterställning kan sökas fram med målkontots ID. | HTTP-test med utfärdande, användning av engångslänk, namnändring och sökning efter målkontot i revisionshistoriken. |
+| Åtkomst till intygsfiler och fakturaexport | Förhandsgranskning och nedladdning av intyg samt export av fakturaunderlag tillskrivs den inloggade administratören. | HTTP-tester kontrollerar konto-ID, intygsreferens och filter för fakturaexport. HEAD-anrop som bara begär metadata skapar ingen post om överföring. |
 
 ## Historik och driftgränser
 

@@ -163,6 +163,7 @@ def test_certificate_metadata_preview_download_and_confirmed_delete(empty_db):
     pdf_id = _pdf_id()
     link = _link(pdf_id)
     with _client() as client:
+        assert client.head(f"{link}/pdf").status_code == 200
         before = client.get(f"{link}/pdf")
         assert before.mimetype == "application/pdf"
         assert before.data == CONTENT
@@ -225,9 +226,14 @@ def test_certificate_metadata_preview_download_and_confirmed_delete(empty_db):
             select(admin_audit_log_table).order_by(admin_audit_log_table.c.id)
         ).all()
     assert [(row.admin, row.action) for row in rows] == [
+        ("Intygstest", "förhandsgranskade intyg"),
+        ("Intygstest", "laddade ner intyg"),
         ("Intygstest", "uppdaterade intyg"),
         ("Intygstest", "raderade intyg"),
     ]
+    assert rows[0].admin_account_id is not None
+    assert rows[0].admin_account_id == rows[1].admin_account_id
+    assert rows[0].details == rows[1].details == f"intyg={pdf_id}"
     assert app.app.test_client().get(f"{link}/pdf").status_code == 302
 
 

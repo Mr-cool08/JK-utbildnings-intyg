@@ -23,6 +23,7 @@ from functions.company_administration import (
     set_company_account_blocked,
 )
 from functions.database import (
+    admin_audit_log_table,
     admin_mail_attempts_table,
     companies_table,
     company_users_table,
@@ -231,6 +232,7 @@ def test_invoicing_export_counts_users_once_and_prevents_formulas(empty_db, meth
     page = client.get("/admin/fakturering?q=Testbolag")
     assert page.status_code == 200
     assert "Väntar på aktivering (1)" in page.text
+    assert client.head("/admin/fakturering?q=Testbolag&export=csv").status_code == 200
     if method == "POST":
         export = client.post("/admin/fakturering", data={
             "q": "Testbolag", "export": "csv", "csrf_token": "test-token",
@@ -245,6 +247,18 @@ def test_invoicing_export_counts_users_once_and_prevents_formulas(empty_db, meth
     assert rows[0]["Unika kopplade användare"] == "1"
     assert rows[0]["Aktivt"] == "1"
     assert rows[0]["Väntar på aktivering"] == "1"
+    audit = admin_audit_log_table.c
+    with empty_db.connect() as conn:
+        entry = conn.execute(
+            select(audit.admin_account_id, audit.admin_account_username, audit.details)
+            .where(audit.action == "exporterade fakturaunderlag")
+        ).one()
+    assert entry.admin_account_id is not None and entry.admin_account_username == "test_admin"
+    assert entry.details == "antal_företag=1"
+    audit_page = client.post("/admin/revisionshistorik", data={
+        "omrade": "fakturering", "csrf_token": "test-token",
+    })
+    assert "exporterade fakturaunderlag" in audit_page.text
 
 
 def test_move_existing_link_requires_reviewed_consent_and_preserves_service_id(empty_db):

@@ -19,6 +19,7 @@ from sqlalchemy import select
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from course_categories import list_course_categories
+from functions.admin import log_admin_action
 from functions.admin_certificate_uploads import CertificateUploadInputError, upload_certificates
 from functions.admin_certificates import (
     EXPIRING_WITHIN_DAYS,
@@ -285,20 +286,24 @@ def admin_certificate_detail(pdf_id: int):
 
 @blueprint.get("/admin/intyg/<int:pdf_id>/pdf")
 def admin_certificate_pdf(pdf_id: int):
-    _require_admin()
+    admin = _require_admin()
     if not 1 <= pdf_id <= 2_147_483_647:
         abort(404)
     stored = get_admin_certificate_file(pdf_id)
     if stored is None:
         abort(404)
     filename, content = stored
+    download = request.args.get("ladda_ned") == "1"
     response = send_file(
         BytesIO(content),
         mimetype="application/pdf",
-        as_attachment=request.args.get("ladda_ned") == "1",
+        as_attachment=download,
         download_name=filename,
         conditional=False,
     )
+    if request.method == "GET":
+        action = "laddade ner intyg" if download else "förhandsgranskade intyg"
+        log_admin_action(admin, action, f"intyg={pdf_id}")
     response.headers["X-Content-Type-Options"] = "nosniff"
     return response
 

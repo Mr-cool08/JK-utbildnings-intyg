@@ -383,7 +383,12 @@ def admin_invoicing():  # pragma: no cover
             company["status_counts"][account["activation_status"]] += 1
             company["blocked_count"] += int(account["status"] == "sparrat")
     if export:
-        return _invoicing_csv(companies)
+        response = _invoicing_csv(companies)
+        if request.method != "HEAD":
+            functions.log_admin_action(
+                _require_admin(), "exporterade fakturaunderlag", f"antal_företag={len(companies)}",
+            )
+        return response
     state = {
         "q": search, "underlag": "saknas" if only_missing else "",
         "sort": sort, "page": str(page),
