@@ -1,0 +1,136 @@
+{% extends 'admin_base.html' %}
+{% block title %}E-post och aktivering{% endblock %}
+{% block content %}
+<header class="admin-page-header">
+  <h1>E-post och aktivering</h1>
+  <div class="button-row">
+    <a class="btn btn-outline" href="{{ url_for('admin.admin_accounts', status='vantande') }}">Väntande standardkonton</a>
+    {% if admin_has_route('admin.admin_reminders') %}<a class="btn btn-outline" href="{{ url_for('admin.admin_reminders') }}">Repetitionspåminnelser</a>{% endif %}
+  </div>
+</header>
+{% if error %}<p role="alert" class="admin-feedback admin-feedback-error">{{ error }}</p>{% endif %}
+<section class="panel" aria-labelledby="mail-filters-title">
+  <h2 id="mail-filters-title">Filtrera utskick och aktiveringsjobb</h2>
+  <form id="mail-filters" method="post" class="admin-filters">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <div class="admin-field">
+      <label for="mail-search">Konto, postreferens eller jobb-ID</label>
+      <input id="mail-search" type="search" name="sok" maxlength="100" value="{{ search }}">
+    </div>
+    <div class="admin-field">
+      <label for="mail-status">Status</label>
+      <select id="mail-status" name="status">
+        <option value="">Alla statusar</option>
+        {% for key, label in states.items() %}<option value="{{ key }}"{% if key == status %} selected{% endif %}>{{ label }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="admin-field">
+      <label for="mail-date">Datum från</label>
+      <input id="mail-date" type="date" name="fran" value="{{ earliest }}">
+    </div>
+    <div class="admin-field">
+      <label for="mail-order">Sortera efter</label>
+      <select id="mail-order" name="sortering">
+        <option value="nyast">Nyaste först</option>
+        <option value="aldst"{% if order == 'aldst' %} selected{% endif %}>Äldsta först</option>
+      </select>
+    </div>
+    <div class="button-row">
+      <button type="submit" class="btn" name="sida" value="1">Filtrera</button>
+      <a class="btn-link" href="{{ url_for('admin.admin_mail') }}">Rensa filter</a>
+    </div>
+  </form>
+</section>
+<section class="panel" aria-labelledby="mail-attempts">
+  <h2 id="mail-attempts">Administrativa utskick</h2>
+  {% if attempts %}
+  <div class="admin-table-scroll" tabindex="0" role="region" aria-label="Administrativa utskick">
+    <table class="admin-card-table" role="table">
+      <thead role="rowgroup">
+        <tr role="row">
+          <th scope="col" role="columnheader">Utskick</th>
+          <th scope="col" role="columnheader">Referens</th>
+          <th scope="col" role="columnheader">Status</th>
+          <th scope="col" role="columnheader">Tid för utskicksförsök</th>
+        </tr>
+      </thead>
+      <tbody role="rowgroup">{% for row in attempts %}
+        <tr role="row">
+          <th scope="row" role="rowheader">{{ kinds.get(row.kind, 'Administrativt utskick') }}</th>
+          <td role="cell" data-label="Referens">{{ row.target }}</td>
+          <td role="cell" data-label="Status">
+            <span class="admin-status">{{ states.get(row.state, 'Okänd') }}</span>
+            {% if row.error_code %}
+            <details>
+              <summary>Orsak</summary>
+              <p>{{ errors.get(row.error_code, 'Utskicket kunde inte slutföras.') }}</p>
+            </details>
+            {% endif %}
+          </td>
+          <td role="cell" data-label="Tid för utskicksförsök">{{ row.created_at|datetimeformat }}</td>
+        </tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+  {% else %}<p role="status">Inga administrativa utskicksförsök matchar filtret.</p>{% endif %}
+  {% if page > 1 or has_next %}
+  <nav class="admin-pagination" aria-label="Sidor med administrativa utskick">
+    {% if page > 1 %}<a class="btn btn-outline" href="{{ url_for('admin.admin_mail', lista=list_ref, sida=page - 1, _anchor='mail-attempts') }}">Föregående</a>{% endif %}
+    <span aria-current="page">Sida {{ page }}</span>
+    {% if has_next %}<a class="btn btn-outline" href="{{ url_for('admin.admin_mail', lista=list_ref, sida=page + 1, _anchor='mail-attempts') }}">Nästa</a>{% endif %}
+  </nav>
+  {% endif %}
+</section>
+<section class="panel" aria-labelledby="mail-jobs">
+  <h2 id="mail-jobs">Interna aktiveringsjobb</h2>
+  {% if internal %}
+  <div class="admin-table-scroll" tabindex="0" role="region" aria-label="Interna aktiveringsjobb">
+    <table class="admin-card-table" role="table">
+      <thead role="rowgroup">
+        <tr role="row">
+          <th scope="col" role="columnheader">Konto</th>
+          <th scope="col" role="columnheader">Status</th>
+          <th scope="col" role="columnheader">Försök</th>
+          <th scope="col" role="columnheader">Senaste försök</th>
+          <th scope="col" role="columnheader">Åtgärd</th>
+        </tr>
+      </thead>
+      <tbody role="rowgroup">{% for row in internal %}
+        <tr role="row">
+          <th scope="row" role="rowheader">
+            {% if row.pending_user_id %}<a href="{{ url_for('admin.admin_account_detail', status='vantande', account_id=row.pending_user_id, lista=list_ref or none) }}">{{ row.username }}</a>{% else %}Avslutat jobb{% endif %}
+          </th>
+          <td role="cell" data-label="Status">
+            <span class="admin-status">{{ states.get(row.state, 'Okänd') }}</span>
+            <details>
+              <summary>Uppgifter om jobbet</summary>
+              <dl>
+                <div><dt>Jobb-ID</dt><dd>{{ row.id }}</dd></div>
+                {% if row.next_attempt_at %}<div><dt>Nästa försök</dt><dd>{{ row.next_attempt_at|datetimeformat }}</dd></div>{% endif %}
+              </dl>
+              {% if row.error_code %}<p>{{ errors.get(row.error_code, 'Kontrollera kontouppgifterna och utskickstjänsten.') }}</p>{% endif %}
+            </details>
+          </td>
+          <td role="cell" data-label="Försök">{{ row.attempts }}</td>
+          <td role="cell" data-label="Senaste försök">{{ row.last_attempt_at|datetimeformat }}</td>
+          <td role="cell" data-label="Åtgärd">{% if row.pending_user_id and not row.blocked and row.state == 'misslyckat' %}
+            <form method="post" action="{{ url_for('admin.admin_mail_requeue', account_id=row.pending_user_id, lista=list_ref or none) }}">
+              <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+              <button class="btn btn-outline">Köa igen</button>
+            </form>
+          {% endif %}</td>
+        </tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+  {% else %}<p role="status">Inga interna aktiveringsjobb matchar filtret.</p>{% endif %}
+  {% if job_page > 1 or jobs_have_next %}
+  <nav class="admin-pagination" aria-label="Sidor med interna aktiveringsjobb">
+    {% if job_page > 1 %}<a class="btn btn-outline" href="{{ url_for('admin.admin_mail', lista=list_ref, jobb_sida=job_page - 1, _anchor='mail-jobs') }}">Föregående</a>{% endif %}
+    <span aria-current="page">Sida {{ job_page }}</span>
+    {% if jobs_have_next %}<a class="btn btn-outline" href="{{ url_for('admin.admin_mail', lista=list_ref, jobb_sida=job_page + 1, _anchor='mail-jobs') }}">Nästa</a>{% endif %}
+  </nav>
+  {% endif %}
+</section>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

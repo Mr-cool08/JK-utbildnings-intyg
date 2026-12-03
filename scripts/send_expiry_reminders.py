@@ -7,14 +7,31 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from html import escape
 import os
+from typing import TypedDict
 
 from sqlalchemy import select, update
 
 from config_loader import load_environment
 from course_categories import labels_for_slugs
 from functions import company_users_table, companies_table, supervisor_connections_table
-from functions import create_database, get_engine, user_pdfs_table, users_table
+from functions import (
+    create_database,
+    get_engine,
+    pending_supervisors_table,
+    supervisors_table,
+    user_pdfs_table,
+    users_table,
+)
 from functions.emails import service as email_service
+from functions.expiry_reminder_management import (
+    claim_reminder_job,
+    delivery_reference,
+    finish_reminder_run,
+    get_reminder_override,
+    recent_reminder_deliveries,
+    remember_reminder_deliveries,
+    start_reminder_run,
+)
 from functions.hashing import _is_valid_hash, email_lookup_values
 from functions.logging import bootstrap_logging, mask_email, mask_email_reference, mask_hash
 
@@ -34,6 +51,8 @@ class ReminderJobResult:
     unresolved_private_recipients: int
     unresolved_supervisor_recipients: int
     skipped_duplicate_guard: int = 0
+    busy: bool = False
+    paused: bool = False
 
     @property
     def had_failures(self) -> bool:
@@ -53,6 +72,29 @@ class ReminderAdminIssue:
     recipient_type: str
     reason: str
     account_payload: dict[str, object]
+
+
+class _PrivateBatch(TypedDict):
+    owner_hash: str
+    recipient_name: str
+    resolved_email: str
+    recipient: str
+    certificates: list[dict[str, str]]
+    pdf_ids: list[int]
+
+
+class _SupervisorUserGroup(TypedDict):
+    user_name: str
+    certificates: list[dict[str, str]]
+
+
+class _SupervisorBatch(TypedDict):
+    email_reference: str
+    resolved_email: str
+    company_name: str
+    recipient: str
+    users: dict[str, _SupervisorUserGroup]
+    pdf_ids: list[int]
 
 
 def _add_months_to_date(base_date: date, months: int) -> date:
@@ -485,6 +527,7 @@ def _render_admin_certificate_list(certificates: list[dict[str, str]]) -> str:
 
 def _render_private_admin_issue(issue: ReminderAdminIssue) -> str:
     payload = issue.account_payload
+    certificates = payload.get("certificates")
     account_items = [
         ("Problem", issue.reason),
         ("Kontotyp", issue.recipient_type),
@@ -501,7 +544,7 @@ def _render_private_admin_issue(issue: ReminderAdminIssue) -> str:
         "<h2 style='margin:0 0 12px 0;font-size:20px;'>Privatkonto som kraver manuell atgard</h2>"
         f"<ul>{_render_admin_kv_list(account_items)}</ul>"
         "<p><strong>Berorda intyg:</strong></p>"
-        f"{_render_admin_certificate_list(list(payload.get('certificates', [])))}"
+        f"{_render_admin_certificate_list(certificates if isinstance(certificates, list) else [])}"
         "</section>"
     )
 
@@ -640,6 +683,7 @@ def _fetch_expiring_certificate_rows(
     *,
     now: datetime,
     duplicate_guard_window: timedelta,
+    certificate_id: int | None = None,
 ) -> tuple[list, int, int]:
     current_month = _current_reminder_month(today)
     query = (
@@ -667,6 +711,7 @@ def _fetch_expiring_certificate_rows(
             user_pdfs_table.c.expires_on.is_not(None),
             user_pdfs_table.c.expires_on >= today,
             user_pdfs_table.c.expires_on < cutoff_date,
+            users_table.c.blocked.is_(False),
         )
         .order_by(
             user_pdfs_table.c.expires_on.asc(),
@@ -674,6 +719,8 @@ def _fetch_expiring_certificate_rows(
             user_pdfs_table.c.id.asc(),
         )
     )
+    if certificate_id is not None:
+        query = query.where(user_pdfs_table.c.id == certificate_id)
     with get_engine().connect() as conn:
         rows = conn.execute(query).fetchall()
 
@@ -707,7 +754,16 @@ def _fetch_connection_rows(personnummer_hashes: set[str]) -> list:
         supervisor_connections_table.c.user_personnummer,
     ).where(supervisor_connections_table.c.user_personnummer.in_(tuple(personnummer_hashes)))
     with get_engine().connect() as conn:
-        return conn.execute(query).fetchall()
+        return list(conn.execute(query))
+
+
+def _blocked_supervisor_references() -> set[str]:
+    references = set()
+    with get_engine().connect() as conn:
+        for table in (supervisors_table, pending_supervisors_table):
+            for email in conn.scalars(select(table.c.email).where(table.c.blocked.is_(True))):
+                references.update(_iter_reference_lookup_keys(email))
+    return references
 
 
 def _fetch_company_rows(supervisor_references: set[str]) -> list:
@@ -751,7 +807,7 @@ def _fetch_company_rows(supervisor_references: set[str]) -> list:
         )
     )
     with get_engine().connect() as conn:
-        return conn.execute(query).fetchall()
+        return list(conn.execute(query))
 
 
 def _index_company_rows(company_rows: list) -> dict[str, dict[str, str | None]]:
@@ -825,14 +881,14 @@ def _sort_certificates(certificates: list[dict[str, str]]) -> list[dict[str, str
 
 
 def _sort_supervisor_user_groups(
-    users_by_personnummer: dict[str, dict[str, object]],
+    users_by_personnummer: dict[str, _SupervisorUserGroup],
 ) -> list[dict[str, object]]:
     user_groups = []
     for entry in users_by_personnummer.values():
         user_groups.append(
             {
                 "user_name": entry["user_name"],
-                "certificates": _sort_certificates(list(entry["certificates"])),
+                "certificates": _sort_certificates(entry["certificates"]),
             }
         )
     return sorted(user_groups, key=lambda entry: str(entry["user_name"]).casefold())
@@ -869,19 +925,50 @@ def run_expiry_reminder_job(
     reminder_months: int | None = None,
     duplicate_guard_minutes: int | None = None,
     now: datetime | None = None,
+    certificate_id: int | None = None,
+    admin: str | None = None,
 ) -> ReminderJobResult:
     if not _reminders_enabled():
         logger.info("Utgångspåminnelser är avstängda. Avslutar utan utskick.")
         return ReminderJobResult(0, 0, 0, 0, 0, 0, 0, 0)
 
-    today = today or date.today()
-    reminder_months = reminder_months if reminder_months is not None else _get_reminder_months()
-    duplicate_guard_minutes = (
-        duplicate_guard_minutes
-        if duplicate_guard_minutes is not None
-        else _get_duplicate_guard_minutes()
-    )
-    now = now or datetime.now(timezone.utc)
+    with claim_reminder_job() as acquired:
+        if not acquired:
+            return ReminderJobResult(0, 0, 0, 0, 0, 0, 0, 0, busy=True)
+        settings = get_reminder_override()
+        if settings is not None and settings.paused:
+            return ReminderJobResult(0, 0, 0, 0, 0, 0, 0, 0, paused=True)
+        if reminder_months is None:
+            reminder_months = settings.months if settings is not None else _get_reminder_months()
+        if duplicate_guard_minutes is None:
+            duplicate_guard_minutes = _get_duplicate_guard_minutes()
+
+        run_id = start_reminder_run(certificate_id, admin)
+        try:
+            result = _run_expiry_reminder_job(
+                today or date.today(), reminder_months, duplicate_guard_minutes,
+                now or datetime.now(timezone.utc), certificate_id,
+            )
+        except Exception:
+            finish_reminder_run(run_id, "misslyckad")
+            raise
+
+        accepted = result.sent_private_emails + result.sent_supervisor_emails
+        unresolved = result.unresolved_private_recipients + result.unresolved_supervisor_recipients
+        status = "klar"
+        if result.had_failures or unresolved or result.updated_certificates < result.candidate_certificates:
+            status = "delvis"
+        finish_reminder_run(run_id, status, accepted=accepted, failed=result.failed_emails, unresolved=unresolved)
+        return result
+
+
+def _run_expiry_reminder_job(
+    today: date,
+    reminder_months: int,
+    duplicate_guard_minutes: int,
+    now: datetime,
+    certificate_id: int | None,
+) -> ReminderJobResult:
     duplicate_guard_window = timedelta(minutes=duplicate_guard_minutes)
     cutoff_date = _add_months_to_date(today, reminder_months)
     current_month = _current_reminder_month(today)
@@ -893,6 +980,7 @@ def run_expiry_reminder_job(
         cutoff_date,
         now=now,
         duplicate_guard_window=duplicate_guard_window,
+        certificate_id=certificate_id,
     )
     if skipped_current_month:
         logger.info(
@@ -915,6 +1003,7 @@ def run_expiry_reminder_job(
     for row in expiring_rows:
         expiring_rows_by_owner[row.personnummer].append(row)
     connection_rows = _fetch_connection_rows(owner_hashes)
+    blocked_supervisors = _blocked_supervisor_references() if connection_rows else set()
     connections_by_owner: dict[str, set[str]] = defaultdict(set)
     owners_by_supervisor: dict[str, set[str]] = defaultdict(set)
     supervisor_references: set[str] = set()
@@ -931,12 +1020,16 @@ def run_expiry_reminder_job(
     )
 
     intended_tokens_by_pdf: dict[int, set[str]] = defaultdict(set)
-    private_batches: dict[str, dict[str, object]] = {}
-    supervisor_batches: dict[str, dict[str, object]] = {}
+    private_batches: dict[str, _PrivateBatch] = {}
+    supervisor_batches: dict[str, _SupervisorBatch] = {}
     unresolved_private_tokens: set[str] = set()
     unresolved_supervisor_tokens: set[str] = set()
     invalid_email_references: dict[tuple[str, str], InvalidEmailReference] = {}
     admin_issues: list[ReminderAdminIssue] = []
+    delivered = recent_reminder_deliveries(
+        [row.id for row in expiring_rows], current_month, now - duplicate_guard_window,
+    )
+    already_accepted_by_pdf: dict[int, set[str]] = defaultdict(set)
 
     for row in expiring_rows:
         certificate_summary = {
@@ -948,16 +1041,23 @@ def run_expiry_reminder_job(
         intended_tokens_by_pdf[row.id].add(private_token)
         private_email = _normalize_delivery_email(row.email)
         if private_email:
-            batch = private_batches.setdefault(
-                private_token,
-                {
-                    "owner_hash": row.personnummer,
-                    "recipient_name": row.username,
-                    "resolved_email": private_email,
-                    "certificates": [],
-                },
-            )
-            batch["certificates"].append(certificate_summary)
+            recipient = delivery_reference("private", private_email)
+            if (row.id, recipient) in delivered:
+                already_accepted_by_pdf[row.id].add(private_token)
+            else:
+                batch = private_batches.setdefault(
+                    private_token,
+                    {
+                        "owner_hash": row.personnummer,
+                        "recipient_name": row.username,
+                        "resolved_email": private_email,
+                        "recipient": recipient,
+                        "certificates": [],
+                        "pdf_ids": [],
+                    },
+                )
+                batch["certificates"].append(certificate_summary)
+                batch["pdf_ids"].append(row.id)
         else:
             unresolved_private_tokens.add(private_token)
             _record_invalid_email_reference(
@@ -966,14 +1066,17 @@ def run_expiry_reminder_job(
                 row.email,
             )
 
+        seen_addresses: set[str] = set()
         for supervisor_reference in sorted(connections_by_owner.get(row.personnummer, set())):
+            if supervisor_reference in blocked_supervisors:
+                continue
             supervisor_token = f"supervisor:{supervisor_reference}"
-            intended_tokens_by_pdf[row.id].add(supervisor_token)
             company_recipient = _resolve_company_recipient(
                 supervisor_reference,
                 indexed_company_rows,
             )
             if not company_recipient or not company_recipient["resolved_email"]:
+                intended_tokens_by_pdf[row.id].add(supervisor_token)
                 unresolved_supervisor_tokens.add(supervisor_token)
                 _record_invalid_email_reference(
                     invalid_email_references,
@@ -986,13 +1089,26 @@ def run_expiry_reminder_job(
                 )
                 continue
 
+            resolved_email = company_recipient["resolved_email"]
+            reference = _iter_reference_lookup_keys(resolved_email)
+            if resolved_email in seen_addresses or any(value in blocked_supervisors for value in reference):
+                continue
+            seen_addresses.add(resolved_email)
+            intended_tokens_by_pdf[row.id].add(supervisor_token)
+            recipient = delivery_reference("supervisor", resolved_email)
+            if (row.id, recipient) in delivered:
+                already_accepted_by_pdf[row.id].add(supervisor_token)
+                continue
+
             batch = supervisor_batches.setdefault(
                 supervisor_token,
                 {
                     "email_reference": supervisor_reference,
-                    "resolved_email": company_recipient["resolved_email"],
-                    "company_name": company_recipient["company_name"],
+                    "resolved_email": resolved_email,
+                    "company_name": company_recipient["company_name"] or "Företagskonto",
+                    "recipient": recipient,
                     "users": {},
+                    "pdf_ids": [],
                 },
             )
             users = batch["users"]
@@ -1004,6 +1120,7 @@ def run_expiry_reminder_job(
                 },
             )
             user_entry["certificates"].append(certificate_summary)
+            batch["pdf_ids"].append(row.id)
 
     for token in sorted(unresolved_private_tokens):
         owner_hash = token.split(":", 1)[1]
@@ -1054,7 +1171,7 @@ def run_expiry_reminder_job(
 
     _log_invalid_email_references(invalid_email_references)
 
-    if not private_batches and not supervisor_batches:
+    if not private_batches and not supervisor_batches and not already_accepted_by_pdf:
         _send_admin_issue_report(
             admin_issues,
             today=today,
@@ -1081,35 +1198,39 @@ def run_expiry_reminder_job(
 
     for token, batch in private_batches.items():
         try:
-            email_service.send_certificate_expiry_summary_email(
+            accepted = email_service.send_certificate_expiry_summary_email(
                 batch["resolved_email"],
                 batch["recipient_name"],
-                _sort_certificates(list(batch["certificates"])),
+                _sort_certificates(batch["certificates"]),
                 months=reminder_months,
             )
         except Exception as exc:
             failed_emails += 1
-            logger.exception(
-                "Misslyckades att skicka utgångspåminnelse till privatkonto (%s)",
+            logger.error(
+                "Misslyckades att skicka utgångspåminnelse till privatkonto (%s, %s)",
                 mask_hash(str(batch["owner_hash"])),
+                type(exc).__name__,
                 extra={"skip_error_email": True},
             )
             admin_issues.append(
                 _build_private_admin_issue(
                     str(batch["owner_hash"]),
-                    f"Utskick misslyckades: {type(exc).__name__}: {exc}",
+                    "E-postutskicket kunde inte slutföras.",
                     expiring_rows_by_owner,
                 )
             )
             continue
 
+        if accepted is False:
+            continue
+        remember_reminder_deliveries(batch["pdf_ids"], current_month, batch["recipient"], now)
         success_tokens.add(token)
         sent_private_emails += 1
         logger.info("Skickade utgångspåminnelse till privatkonto")
 
     for token, batch in supervisor_batches.items():
         try:
-            email_service.send_supervisor_expiry_summary_email(
+            accepted = email_service.send_supervisor_expiry_summary_email(
                 batch["resolved_email"],
                 str(batch["company_name"]),
                 _sort_supervisor_user_groups(batch["users"]),
@@ -1117,15 +1238,16 @@ def run_expiry_reminder_job(
             )
         except Exception as exc:
             failed_emails += 1
-            logger.exception(
-                "Misslyckades att skicka utgångspåminnelse till företagskonto (%s)",
+            logger.error(
+                "Misslyckades att skicka utgångspåminnelse till företagskonto (%s, %s)",
                 mask_email_reference(str(batch["email_reference"])),
+                type(exc).__name__,
                 extra={"skip_error_email": True},
             )
             admin_issues.append(
                 _build_supervisor_admin_issue(
                     str(batch["email_reference"]),
-                    f"Utskick misslyckades: {type(exc).__name__}: {exc}",
+                    "E-postutskicket kunde inte slutföras.",
                     owners_by_supervisor,
                     expiring_rows_by_owner,
                     company_rows_by_reference,
@@ -1133,6 +1255,9 @@ def run_expiry_reminder_job(
             )
             continue
 
+        if accepted is False:
+            continue
+        remember_reminder_deliveries(batch["pdf_ids"], current_month, batch["recipient"], now)
         success_tokens.add(token)
         sent_supervisor_emails += 1
         logger.info("Skickade utgångspåminnelse till företagskonto")
@@ -1140,7 +1265,7 @@ def run_expiry_reminder_job(
     successful_pdf_ids = [
         pdf_id
         for pdf_id, intended_tokens in intended_tokens_by_pdf.items()
-        if intended_tokens and intended_tokens.issubset(success_tokens)
+        if intended_tokens and intended_tokens.issubset(success_tokens | already_accepted_by_pdf[pdf_id])
     ]
     updated_certificates = _update_last_reminder_month(
         successful_pdf_ids,
@@ -1178,18 +1303,12 @@ def main() -> int:
         logger.info("Utgångspåminnelser är avstängda. Avslutar utan utskick.")
         return 0
 
+    create_database()
     try:
-        reminder_months = _get_reminder_months()
-        duplicate_guard_minutes = _get_duplicate_guard_minutes()
+        result = run_expiry_reminder_job()
     except ValueError as exc:
         logger.error("Ogiltig konfiguration för utgångspåminnelser: %s", str(exc))
         return 1
-
-    create_database()
-    result = run_expiry_reminder_job(
-        reminder_months=reminder_months,
-        duplicate_guard_minutes=duplicate_guard_minutes,
-    )
     return 1 if result.had_failures else 0
 
 

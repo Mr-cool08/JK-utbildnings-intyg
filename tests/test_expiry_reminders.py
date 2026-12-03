@@ -803,7 +803,8 @@ def test_expiry_reminders_send_admin_report_when_private_email_delivery_fails(
     assert result.sent_private_emails == 0
     assert len(admin_calls) == 1
     assert admin_calls[0]["recipient"] == "admin@example.com"
-    assert "RuntimeError: smtp-fel" in admin_calls[0]["body"]
+    assert "E-postutskicket kunde inte slutföras." in admin_calls[0]["body"]
+    assert "smtp-fel" not in admin_calls[0]["body"]
     assert personnummer_hash in admin_calls[0]["body"]
     assert "Nora" in admin_calls[0]["body"]
     assert "nora@example.com" in admin_calls[0]["body"]

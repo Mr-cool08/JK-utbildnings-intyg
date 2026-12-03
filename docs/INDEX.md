@@ -13,6 +13,7 @@ Här hittar du rätt dokument utifrån vad du arbetar med.
 
 - [Adminguide som visas i appen](../admin.md)
 - [Adminpanel för utvecklare och drift](ADMIN_PANEL.md)
+- [Administrativ täckning och verifiering](ADMIN_TACKNING.md)
 
 ## Drift
 

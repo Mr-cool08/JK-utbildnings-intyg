@@ -1,0 +1,263 @@
+{% extends 'admin_base.html' %}
+{% block title %}{{ company.name }}{% endblock %}
+{% block content %}
+{% set company_url = url_for('admin.admin_update_company', company_id=company.id, lista=list_ref or none) %}
+{% set connection_search_url = url_for('admin.admin_find_company_connection_user', company_id=company.id, lista=list_ref or none) %}
+<header class="admin-page-header">
+    <div>
+        <h1>{{ company.name }}</h1>
+        <p>Organisationsnummer {{ company.orgnr }}</p>
+    </div>
+    <a class="btn-link" href="{{ list_url }}">{{ list_label }}</a>
+</header>
+
+<section class="panel" aria-labelledby="company-information">
+    <h2 id="company-information">Företags- och fakturauppgifter</h2>
+    <form class="admin-form" method="post" action="{{ company_url }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="admin-field">
+            <label for="company-name">Företagsnamn</label>
+            <input id="company-name" name="name" maxlength="200" value="{{ company.name }}" required>
+        </div>
+        <div class="admin-field">
+            <label for="invoice-address">Fakturaadress</label>
+            <textarea id="invoice-address" name="invoice_address" maxlength="1000" rows="2">{{ company.invoice_address or '' }}</textarea>
+        </div>
+        <div class="admin-field">
+            <label for="invoice-contact">Fakturakontakt</label>
+            <input id="invoice-contact" name="invoice_contact" maxlength="250" value="{{ company.invoice_contact or '' }}">
+        </div>
+        <div class="admin-field">
+            <label for="invoice-reference">Fakturamärkning</label>
+            <input id="invoice-reference" name="invoice_reference" maxlength="250" value="{{ company.invoice_reference or '' }}">
+        </div>
+        <button class="btn" type="submit" name="action" value="spara">Spara företagsuppgifter</button>
+    </form>
+</section>
+
+<section class="panel" id="foretagskonton" aria-labelledby="company-accounts">
+    <h2 id="company-accounts">Företagskonton</h2>
+    {% for account in company.accounts %}
+    <details class="admin-detail"{% if company.accounts|length == 1 %} open{% endif %}>
+        <summary>{{ account.name }} · {{ account_statuses[account.status] }}</summary>
+        {% set account_url = url_for('admin.admin_update_company_account', company_id=company.id, account_id=account.id, lista=list_ref or none) %}
+        <form class="admin-form" method="post" action="{{ account_url }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <div class="admin-field">
+                <label for="account-name-{{ account.id }}">Namn</label>
+                <input id="account-name-{{ account.id }}" name="name" maxlength="200" value="{{ account.name }}" required>
+            </div>
+            <div class="admin-field">
+                <label for="account-email-{{ account.id }}">E-post</label>
+                <input id="account-email-{{ account.id }}" name="email" type="email" value="{{ account.email }}" maxlength="254" required>
+            </div>
+            {% if not account.email %}<p>Kontot har en äldre e-postreferens. Ange den ursprungliga adressen för att verifiera den.</p>{% endif %}
+            {% if account.requires_login_email %}<p>Kontot använder organisationsnummer och e-post vid inloggning.</p>{% endif %}
+            <button type="submit" name="action" value="spara" class="btn">Spara namn och e-post</button>
+        </form>
+        {% if account.email and account.status in ['aktiv', 'vantande'] %}
+        <details class="admin-detail">
+            <summary>{{ 'Aktivering' if account.status == 'vantande' else 'Lösenordsåterställning' }}</summary>
+            <form class="admin-form" method="post" action="{{ account_url }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                {% if account.status == 'vantande' %}
+                <button class="btn btn-secondary" type="submit" name="action" value="aktivering">Skicka om aktiveringsmejl</button>
+                {% else %}
+                <button class="btn btn-secondary" type="submit" name="action" value="aterstallning">Initiera lösenordsåterställning</button>
+                {% endif %}
+            </form>
+        </details>
+        {% endif %}
+        <details class="admin-detail">
+            <summary>Spärr och radering</summary>
+            <form class="admin-form" method="post" action="{{ account_url }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <label class="admin-check">
+                    <input type="checkbox" name="confirm" value="yes" required>
+                    <span>Jag bekräftar ändringen för {{ account.name }}.</span>
+                </label>
+                <div class="button-row">
+                    {% if account.status == 'sparrat' %}
+                    <button class="btn" type="submit" name="action" value="ateraktivera">Återaktivera konto</button>
+                    {% elif account.status != 'saknas' %}
+                    <button class="btn btn-secondary" type="submit" name="action" value="sparra">Spärra konto</button>
+                    {% endif %}
+                    <button class="btn btn-danger" type="submit" name="action" value="radera">Radera konto och kopplingar</button>
+                </div>
+            </form>
+        </details>
+        <details class="admin-detail">
+            <summary>Rätta kontots organisationskoppling</summary>
+            <p>Kontots användarkopplingar och väntande förfrågningar behöver vara hanterade före flytten.</p>
+            <form class="admin-form" method="post" action="{{ account_url }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="reason" value="rattelse">
+                <div class="admin-field">
+                    <label for="move-company-{{ account.id }}">Nytt organisationsnummer</label>
+                    <input id="move-company-{{ account.id }}" name="target_orgnr" inputmode="numeric" maxlength="13" required>
+                </div>
+                <label class="admin-check">
+                    <input type="checkbox" name="confirm" value="yes" required>
+                    <span>Jag har kontrollerat att kontot tillhör det nya företaget.</span>
+                </label>
+                <button class="btn" type="submit" name="action" value="byt-organisation">Rätta organisationskoppling</button>
+            </form>
+        </details>
+    </details>
+    {% else %}
+    <p role="status">Företaget har inga registrerade företagskonton.</p>
+    {% endfor %}
+
+    <details class="admin-detail"{% if not company.accounts %} open{% endif %}>
+        <summary>Skapa företagskonto</summary>
+        <form class="admin-form" method="post" action="{{ company_url }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <div class="admin-field">
+                <label for="new-account-name">Kontonamn</label>
+                <input id="new-account-name" name="name" maxlength="200" required>
+            </div>
+            <div class="admin-field">
+                <label for="new-account-email">E-post</label>
+                <input id="new-account-email" name="email" type="email" maxlength="254" required>
+            </div>
+            <button class="btn" type="submit" name="action" value="nytt-konto">Skapa konto och skicka aktivering</button>
+        </form>
+    </details>
+</section>
+
+<section class="panel" aria-labelledby="company-connections">
+    <h2 id="company-connections">Kopplade standardkonton</h2>
+    {% set active_accounts = company.accounts | selectattr('status', 'equalto', 'aktiv') | list %}
+    {% if active_accounts %}
+    <form class="admin-filters" method="post" action="{{ connection_search_url }}#company-connections">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="admin-field">
+            <label for="find-standard-account">Namn eller e-post</label>
+            <input id="find-standard-account" name="q" type="search" value="{{ user_search }}" minlength="2" maxlength="200" required>
+        </div>
+        <button class="btn" type="submit">Sök standardkonto</button>
+    </form>
+    {% if matching_users %}
+    <form class="admin-form" method="post" action="{{ company_url }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="admin-field">
+            <label for="connect-user">Standardkonto</label>
+            <select id="connect-user" name="user_id" required>
+                <option value="">Välj standardkonto</option>
+                {% for user in matching_users %}<option value="{{ user.id }}">{{ user.username }}{% if '@' in user.email %} · {{ user.email }}{% endif %}</option>{% endfor %}
+            </select>
+        </div>
+        <div class="admin-field">
+            <label for="connect-account">Företagskonto</label>
+            <select id="connect-account" name="account_id" required>
+                <option value="">Välj företagskonto</option>
+                {% for account in active_accounts %}<option value="{{ account.id }}">{{ account.name }}</option>{% endfor %}
+            </select>
+        </div>
+        <div class="admin-field">
+            <label for="connect-reason">Motivering</label>
+            <select id="connect-reason" name="reason" required>
+                <option value="">Välj motivering</option>
+                <option value="bekraftad">{{ reasons.bekraftad }}</option>
+            </select>
+        </div>
+        <label class="admin-check">
+            <input type="checkbox" name="confirm" value="yes" required>
+            <span>Jag bekräftar att det valda företagskontot får tillgång till användarens intyg.</span>
+        </label>
+        <button class="btn" type="submit" name="action" value="koppla-konto">Skapa koppling</button>
+    </form>
+    {% elif user_search %}
+    <p role="status">Sökningen gav inga aktiva standardkonton.</p>
+    {% endif %}
+    {% else %}
+    <p>Det behövs ett aktivt företagskonto för att skapa en koppling.</p>
+    {% endif %}
+
+    {% for relation in company.connections %}
+    <details class="admin-detail" id="company-connection-{{ relation.id }}"{% if target_connection == relation.id %} open{% endif %}>
+        <summary>{{ relation.username or 'Standardkonto saknas' }}</summary>
+        {% set relation_account = company.accounts | selectattr('id', 'equalto', relation.account_id) | first %}
+        <p>Kopplat till {{ relation_account.name }}</p>
+        {% set relation_url = url_for('admin.admin_update_company_account', company_id=company.id, account_id=relation.account_id, lista=list_ref or none) %}
+        <details class="admin-detail">
+            <summary>Ta bort företagskontots åtkomst</summary>
+            <form class="admin-form" method="post" action="{{ relation_url }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="connection_id" value="{{ relation.id }}">
+                <div class="admin-field">
+                    <label for="connection-reason-{{ relation.id }}">Motivering</label>
+                    <select id="connection-reason-{{ relation.id }}" name="reason" required>
+                        <option value="">Välj motivering</option>
+                        {% for value, label in reasons.items() %}<option value="{{ value }}">{{ label }}</option>{% endfor %}
+                    </select>
+                </div>
+                <label class="admin-check">
+                    <input type="checkbox" name="confirm" value="yes" required>
+                    <span>Jag bekräftar att företagskontots åtkomst ska tas bort.</span>
+                </label>
+                <button class="btn btn-danger" type="submit" name="action" value="ta-bort-koppling">Ta bort koppling</button>
+            </form>
+        </details>
+        <details class="admin-detail"{% if target_connection == relation.id %} open{% endif %}>
+            <summary>Flytta åtkomst till ett annat företagskonto</summary>
+            <form class="admin-filters" method="post" action="{{ connection_search_url }}#company-connection-{{ relation.id }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="target_connection" value="{{ relation.id }}">
+                <div class="admin-field">
+                    <label for="target-search-{{ relation.id }}">Företag, organisationsnummer eller kontonamn</label>
+                    <input id="target-search-{{ relation.id }}" name="target_q" type="search" value="{{ target_search if target_connection == relation.id else '' }}" minlength="2" maxlength="200" required>
+                </div>
+                <button class="btn btn-secondary" type="submit">Sök mottagarkonto</button>
+            </form>
+            {% if target_connection == relation.id %}
+            {% if more_targets %}<p role="status">Visar de första 25 matchningarna. Förfina sökningen för att hitta andra konton.</p>{% endif %}
+            {% if target_accounts %}
+            <form class="admin-form" method="post" action="{{ relation_url }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="connection_id" value="{{ relation.id }}">
+                <div class="admin-field">
+                    <label for="move-target-{{ relation.id }}">Nytt företagskonto</label>
+                    <select id="move-target-{{ relation.id }}" name="target_id" required>
+                        <option value="">Välj företagskonto</option>
+                        {% for account in target_accounts %}<option value="{{ account.id }}">{{ account.company_name }} · {{ account.name }}</option>{% endfor %}
+                    </select>
+                </div>
+                <div class="admin-field">
+                    <label for="move-reason-{{ relation.id }}">Motivering</label>
+                    <select id="move-reason-{{ relation.id }}" name="reason" required>
+                        <option value="">Välj motivering</option>
+                        <option value="bekraftad">{{ reasons.bekraftad }}</option>
+                    </select>
+                </div>
+                <label class="admin-check">
+                    <input type="checkbox" name="confirm" value="yes" required>
+                    <span>Jag bekräftar att åtkomsten flyttas till det valda företagskontot.</span>
+                </label>
+                <button class="btn" type="submit" name="action" value="flytta-koppling">Flytta koppling</button>
+            </form>
+            {% else %}
+            <p role="status">Inga andra aktiva företagskonton matchar sökningen.</p>
+            {% endif %}
+            {% endif %}
+        </details>
+    </details>
+    {% else %}
+    <p role="status">Företagets konton har inga kopplade standardkonton.</p>
+    {% endfor %}
+</section>
+
+<details class="panel" id="company-delete">
+    <summary>Radera företag</summary>
+    <p>Företagskonton och väntande organisationsförfrågningar behöver hanteras innan företaget kan raderas.</p>
+    <form class="admin-form" method="post" action="{{ company_url }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label class="admin-check">
+            <input type="checkbox" name="confirm" value="yes" required>
+            <span>Jag bekräftar att företaget {{ company.name }} ska raderas.</span>
+        </label>
+        <button class="btn btn-danger" type="submit" name="action" value="radera">Radera företag</button>
+    </form>
+</details>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

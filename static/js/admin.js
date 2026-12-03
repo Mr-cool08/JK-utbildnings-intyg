@@ -1,6 +1,8 @@
 // # Copyright (c) Liam Suorsa and Mika Suorsa
 (() => {
   const form = document.getElementById('adminForm');
+  if (!form) return;
+  const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || '';
   const result = document.getElementById('result');
   const submitBtn = document.getElementById('submitBtn');
   const progressContainer = document.getElementById('progressContainer');
@@ -14,15 +16,14 @@
   const fileCategoryList = document.getElementById('fileCategoryList');
   const fileCategoryTemplate = document.getElementById('fileCategoryTemplate');
 
-  const MAX_MB = 100;
+  const MAX_MB = 50;
   const MAX_BYTES = MAX_MB * 1024 * 1024;
   const ALLOWED_MIME = 'application/pdf';
 
-  function showMessage(type, text, isHtml = false) {
+  function showMessage(type, text) {
     result.style.display = 'block';
     result.className = `message ${type}`;
-    if (isHtml) result.innerText = text;
-    else result.textContent = text;
+    result.textContent = text;
   }
   function hideMessage() {
     result.style.display = 'none';
@@ -49,7 +50,7 @@
     return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
   }
   function isValidPersonnummer(v) {
-    return /^(?:\d{6}|\d{8})-?\d{4}$/.test(v);
+    return /^(?:\d{6}|\d{8})[-+]?\d{4}$/.test(v);
   }
   function validatePdf(file) {
     if (!file) return 'PDF-fil saknas.';
@@ -131,36 +132,49 @@
     }
 
     const fd = new FormData();
+    const certificateListUrl = form.elements.visa_intyg?.value === '1'
+      ? form.dataset.certificateListUrl
+      : null;
     fd.append('email', email);
     fd.append('username', username);
     fd.append('personnummer', pnr);
+    if (form.elements.visa_intyg) fd.append('visa_intyg', form.elements.visa_intyg.value);
     files.forEach((file, index) => {
       fd.append('pdf', file);
       fd.append('categories', categories[index]);
     });
 
     submitBtn.disabled = true;
-    submitBtn.textContent = 'Skapar...';
+    const buttonText = submitBtn.textContent;
+    submitBtn.textContent = 'Laddar upp…';
     startProgress();
 
     try {
-      const res = await fetch('/admin', { method: 'POST', body: fd });
+      const res = await fetch(form.action, {
+        method: 'POST',
+        headers: { 'X-CSRF-Token': csrfToken },
+        body: fd,
+      });
       const data = await res.json().catch(() => null);
 
       if (res.ok && data?.status === 'success') {
-        const msg = data.link ? `Användarkonto skapat. Länk: <a href="${data.link}">${data.link}</a>` : 'Användarkonto skapat.';
-        showMessage('success', msg, !!data.link);
+        if (certificateListUrl) {
+          window.location.assign(certificateListUrl);
+          return;
+        }
+        const message = data.message || 'Intygen har sparats.';
+        showMessage('success', [message, data.email_warning].filter(Boolean).join(' '));
         form.reset();
         renderCategorySelectors([]);
       } else {
-        const msg = data?.message || `Kunde inte skapa användarkonto (HTTP ${res.status}).`;
+        const msg = data?.message || `Kunde inte ladda upp intygen (HTTP ${res.status}).`;
         showMessage('error', msg);
       }
     } catch {
       showMessage('error', 'Nätverks- eller serverfel. Försök igen.');
     } finally {
       submitBtn.disabled = false;
-      submitBtn.textContent = 'Skapa användarkonto';
+      submitBtn.textContent = buttonText;
       stopProgress();
     }
   });

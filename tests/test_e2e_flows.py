@@ -13,9 +13,14 @@ def _csrf_token(client) -> str:
 
 
 def _admin_login(client) -> None:
+    assert client.get("/login_admin").status_code == 200
     response = client.post(
         "/login_admin",
-        data={"username": "test_admin", "password": "test_password_123"},
+        data={
+            "username": "test_admin",
+            "password": "test_password_123",
+            "csrf_token": _csrf_token(client),
+        },
         follow_redirects=False,
     )
     assert response.status_code == 302
@@ -176,7 +181,7 @@ def test_e2e_standardkonto_flow_registration_to_upload_and_share(empty_db, monke
 
 
 @pytest.mark.allow_public_rate_limited
-def test_e2e_foretagskonto_flow_application_to_link_request_and_acceptance(empty_db):
+def test_e2e_foretagskonto_flow_application_to_link_request_and_acceptance(empty_db, monkeypatch):
     personnummer = "9112121234"
     personnummer_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
     assert functions.admin_create_user("e2e.user@example.com", "E2E User", personnummer)
@@ -224,6 +229,12 @@ def test_e2e_foretagskonto_flow_application_to_link_request_and_acceptance(empty
     assert admin_get.status_code == 200
     admin_csrf = _csrf_token(admin_client)
 
+    captured_mail = {}
+    monkeypatch.setattr(app.email_service, "send_email", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        app.email_service, "send_creation_email", lambda email, link: captured_mail.update(email=email, link=link)
+    )
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
     approve_response = admin_client.post(
         f"/admin/api/ansokningar/{application_id}/godkann",
         json={"csrf_token": admin_csrf},
@@ -234,9 +245,14 @@ def test_e2e_foretagskonto_flow_application_to_link_request_and_acceptance(empty
     assert approve_payload is not None
     assert approve_payload["status"] == "success"
     assert approve_payload["data"]["account_type"] == "foretagskonto"
-    supervisor_hash = approve_payload["data"]["supervisor_email_hash"]
-    creation_link = approve_payload["creation_link"]
+    assert approve_payload["email_status"] == "accepted"
+    assert "supervisor_email_hash" not in approve_payload["data"]
+    assert "creation_link" not in approve_payload
+    assert captured_mail["email"] == "e2e.foretag@example.com"
+    creation_link = captured_mail["link"]
     activation_path = urlparse(creation_link).path
+    supervisor_hash = functions.get_pending_supervisor_email_by_token(activation_path.rsplit("/", 1)[-1])
+    assert supervisor_hash == "e2e.foretag@example.com"
 
     supervisor_activation_client = app.app.test_client()
     activation_get = supervisor_activation_client.get(activation_path)

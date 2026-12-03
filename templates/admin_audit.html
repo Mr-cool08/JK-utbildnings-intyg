@@ -1,0 +1,118 @@
+{% extends 'admin_base.html' %}
+{% block title %}Revisionshistorik{% endblock %}
+{% block content %}
+<header class="admin-page-header"><h1>Revisionshistorik</h1></header>
+{% if error %}<p role="alert" class="admin-feedback admin-feedback-error">{{ error }}</p>{% endif %}
+<section class="panel" aria-labelledby="audit-filters-title">
+  <h2 id="audit-filters-title">Filtrera åtgärder</h2>
+  <form id="audit-filters" method="post" class="admin-filters">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <div class="admin-field">
+      <label for="audit-area">Område</label>
+      <select id="audit-area" name="omrade">
+        <option value="">Alla områden</option>
+        {% for key, label in areas.items() %}<option value="{{ key }}"{% if key == area %} selected{% endif %}>{{ label }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="admin-field">
+      <label for="audit-admin-account">Administratörskonto</label>
+      <select id="audit-admin-account" name="administratorkonto">
+        <option value="">Alla administratörskonton</option>
+        {% for account in admin_accounts %}
+        <option value="{{ account.id }}"{% if account.id|string == actor_account %} selected{% endif %}>
+          {{ account.display_name }} ({{ account.username }}){% if not account.active %} · Inaktivt{% endif %}
+        </option>
+        {% endfor %}
+        <option value="aldre"{% if actor_account == 'aldre' %} selected{% endif %}>Äldre poster med okänt konto</option>
+      </select>
+    </div>
+    <div class="admin-field">
+      <label for="audit-action">Åtgärd</label>
+      <input id="audit-action" name="atgard" type="search" value="{{ action }}" maxlength="100">
+    </div>
+    <details class="admin-filter-options"{% if actor or target or start or end or order == 'aldst' %} open{% endif %}>
+      <summary>Fler filter och sortering</summary>
+      <div class="admin-filters">
+        <div class="admin-field">
+          <label for="audit-actor">Namn eller användarnamn vid åtgärden</label>
+          <input id="audit-actor" name="administrator" type="search" value="{{ actor }}" maxlength="100">
+        </div>
+        <div class="admin-field">
+          <label for="audit-target">Postreferens</label>
+          <input id="audit-target" name="post" type="search" value="{{ target }}" maxlength="80">
+        </div>
+        <div class="admin-field">
+          <label for="audit-start">Datum från</label>
+          <input id="audit-start" name="fran" type="date" value="{{ start }}">
+        </div>
+        <div class="admin-field">
+          <label for="audit-end">Datum till</label>
+          <input id="audit-end" name="till" type="date" value="{{ end }}">
+        </div>
+        <div class="admin-field">
+          <label for="audit-order">Sortera efter</label>
+          <select id="audit-order" name="sortering">
+            <option value="nyast">Nyaste först</option>
+            <option value="aldst"{% if order == 'aldst' %} selected{% endif %}>Äldsta först</option>
+          </select>
+        </div>
+      </div>
+    </details>
+    <div class="button-row">
+      <button type="submit" class="btn" name="sida" value="1">Filtrera</button>
+      <a class="btn-link" href="{{ url_for('admin.admin_audit') }}">Rensa filter</a>
+    </div>
+  </form>
+</section>
+{% if not error or entries %}
+<section class="panel" aria-labelledby="audit-results-title">
+  <h2 id="audit-results-title">Administrativa åtgärder</h2>
+  {% if entries %}
+    <div tabindex="0" class="admin-table-scroll" role="region" aria-label="Revisionshistorik">
+      <table class="admin-card-table" role="table">
+        <thead role="rowgroup">
+          <tr role="row">
+            <th scope="col" role="columnheader">Åtgärd</th>
+            <th scope="col" role="columnheader">Administratör</th>
+            <th scope="col" role="columnheader">Område</th>
+            <th scope="col" role="columnheader">Tid</th>
+            <th scope="col" role="columnheader">Postreferenser</th>
+          </tr>
+        </thead>
+        <tbody role="rowgroup">{% for entry in entries %}
+        <tr role="row">
+          <th scope="row" role="rowheader">{{ entry.action }}</th>
+          <td role="cell" data-label="Administratör">{{ entry.admin }}<br>
+          {% if entry.admin_account_id %}
+          <small>{{ entry.admin_account_username }} · Konto {{ entry.admin_account_id }}</small>
+          {% else %}
+          <small>Äldre post · Konto okänt</small>
+          {% endif %}
+          </td>
+          <td role="cell" data-label="Område">{{ entry.area }}</td>
+          <td role="cell" data-label="Tid">{{ entry.created_at|datetimeformat }}</td>
+          <td role="cell" data-label="Postreferenser">
+            {% if entry.references|length > 1 %}
+            <details>
+              <summary>{{ entry.references|length }} postreferenser</summary>
+              <ul>{% for reference in entry.references %}<li>{{ reference }}</li>{% endfor %}</ul>
+            </details>
+            {% else %}
+            {{ entry.references|first|default('—') }}
+            {% endif %}
+          </td></tr>
+        {% endfor %}</tbody>
+      </table>
+    </div>
+  {% else %}<p role="status">Inga åtgärder matchar filtret.</p>{% endif %}
+  {% if page > 1 or has_next %}
+  <nav class="admin-pagination" aria-label="Sidindelning">
+    {% if page > 1 %}<button type="submit" class="btn btn-outline" form="audit-filters" name="sida" value="{{ page - 1 }}">Föregående</button>{% endif %}
+    <span aria-current="page">Sida {{ page }}</span>
+    {% if has_next %}<button type="submit" class="btn btn-outline" form="audit-filters" name="sida" value="{{ page + 1 }}">Nästa</button>{% endif %}
+  </nav>
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

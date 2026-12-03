@@ -1,0 +1,59 @@
+{% extends 'admin_base.html' %}
+{% block title %}Standardkonton{% endblock %}
+{% block content %}
+<header class="admin-page-header">
+  <h1>Standardkonton</h1>
+  <a class="btn" href="{{ url_for('admin.admin_create_account', lista=list_reference or none) }}">Skapa standardkonto</a>
+</header>
+<section class="panel" aria-label="Sök och filtrera standardkonton">
+  <form method="post" action="{{ url_for('admin.admin_accounts') }}" class="admin-filters">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <label>Namn eller e-post <input name="sok" type="search" value="{{ search }}" maxlength="100"></label>
+    <label>Status
+      <select name="status">
+        {% for key, label in [('', 'Alla'), ('aktiv', 'Aktiva'), ('vantande', 'Väntar på aktivering'), ('sparrade', 'Spärrade'), ('aldre-epost', 'Äldre e-postreferenser'), ('konflikter', 'Identitetskonflikter')] %}
+        <option value="{{ key }}"{% if key == status %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Sortering
+      <select name="sortering">
+        <option value="namn">Namn A–Ö</option>
+        <option value="namn-fallande"{% if order == 'namn-fallande' %} selected{% endif %}>Namn Ö–A</option>
+      </select>
+    </label>
+    <button class="btn" type="submit" name="sida" value="1">Sök</button>
+    {% if search or status or order == 'namn-fallande' %}<a href="{{ url_for('admin.admin_accounts') }}">Rensa filter</a>{% endif %}
+  </form>
+</section>
+<section class="panel" aria-labelledby="account-list-heading">
+    <h2 id="account-list-heading">Kontolista</h2>
+    {% if accounts %}
+    <div class="admin-table-scroll" tabindex="0" role="region" aria-label="Kontolista">
+      <table class="admin-card-table" role="table">
+        <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Namn</th><th scope="col" role="columnheader">E-post</th><th scope="col" role="columnheader">Status</th></tr></thead>
+        <tbody role="rowgroup">
+          {% for account in accounts %}
+          <tr role="row">
+            <th scope="row" role="rowheader"><a href="{{ url_for('admin.admin_account_detail', status=account.status, account_id=account.id, lista=list_reference or none) }}">{{ account.username }}</a></th>
+            <td role="cell" data-label="E-post">{{ account.email or 'Äldre e-postreferens' }}</td>
+            <td role="cell" data-label="Status"><span class="admin-status">{{ 'Spärrat' if account.blocked else ('Aktivt' if account.status == 'aktiv' else 'Väntar på aktivering') }}</span></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="admin-results">Inga standardkonton matchar sökningen.</p>
+    {% endif %}
+    {% if previous_reference or next_reference %}
+    <nav class="admin-pagination" aria-label="Sidor i kontolistan">
+      {% if previous_reference %}<a class="btn btn-outline" href="{{ url_for('admin.admin_accounts', lista=previous_reference) }}">Föregående</a>{% endif %}
+      <span>Sida {{ page }}</span>
+      {% if next_reference %}<a class="btn btn-outline" href="{{ url_for('admin.admin_accounts', lista=next_reference) }}">Nästa</a>{% endif %}
+    </nav>
+    {% endif %}
+</section>
+<a href="{{ url_for('admin.admin_accounts', verktyg='legacy') }}">Kontoverktyg och äldre e-postreferenser</a>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

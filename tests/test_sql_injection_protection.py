@@ -1,4 +1,5 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
+from conftest import bind_test_admin_session
 import app
 import functions
 
@@ -6,8 +7,8 @@ import functions
 def _admin_client():
     client = app.app.test_client()
     with client.session_transaction() as session:
-        session["admin_logged_in"] = True
-        session["admin_username"] = "säkerhetstest"
+        bind_test_admin_session(session, "säkerhetstest")
+        session["csrf_token"] = "test-token"
     return client
 
 
@@ -40,9 +41,10 @@ def test_wildcard_search_is_escaped(empty_db):
         total = len(all_rows.get_json()["rows"])
         assert total == 2
 
-        response = client.get(
-            "/admin/advanced/api/rows/pending_users",
-            query_string={"sok": "%"},
+        search_url = "/admin/advanced/api/rows/pending_users/sok"
+        headers = {"X-CSRF-Token": "test-token"}
+        response = client.post(
+            search_url, json={"search": "%"}, headers=headers,
         )
         assert response.status_code == 200
         data = response.get_json()
@@ -50,9 +52,8 @@ def test_wildcard_search_is_escaped(empty_db):
         assert data["rows"] == []
 
         # Kontrollera att en vanlig sökning fortfarande fungerar.
-        normal_response = client.get(
-            "/admin/advanced/api/rows/pending_users",
-            query_string={"sok": "anna"},
+        normal_response = client.post(
+            search_url, json={"search": "anna"}, headers=headers,
         )
         assert normal_response.status_code == 200
         rows = normal_response.get_json()["rows"]

@@ -1,0 +1,35 @@
+{% extends 'admin_base.html' %}
+{% block title %}Systemstatus{% endblock %}
+{% block content %}
+<header class="admin-page-header"><h1>Systemstatus</h1></header>
+<section class="panel" aria-labelledby="system-checks">
+  <h2 id="system-checks">Driftkontroller</h2>
+  <div class="admin-table-scroll" tabindex="0" role="region" aria-label="Driftkontroller">
+    <table>
+      <thead><tr><th scope="col">Tjänst</th><th scope="col">Status</th></tr></thead>
+      <tbody>{% for name, state, last in statuses %}
+        <tr><th scope="row">{{ name }}</th><td>{{ state }}</td></tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+</section>
+<section class="panel" aria-labelledby="system-events">
+  <h2 id="system-events">Drifthändelser</h2>
+  <p><strong>{{ failures }}</strong> misslyckade administrativa utskick under det senaste dygnet.</p>
+  <a href="{{ url_for('admin.admin_mail', status='misslyckat') }}">Öppna misslyckade utskick</a>
+  <details>
+    <summary>Senast observerade aktivitet</summary>
+    <div class="admin-table-scroll" tabindex="0" role="region" aria-label="Senast observerade aktivitet">
+      <table>
+        <thead><tr><th scope="col">Tjänst</th><th scope="col">Tid</th></tr></thead>
+        <tbody>{% for name, state, last in statuses if last %}
+          <tr><th scope="row">{{ name }}</th><td>{{ last|datetimeformat }}</td></tr>
+        {% else %}
+          <tr><td colspan="2">Inga tidpunkter har registrerats.</td></tr>
+        {% endfor %}</tbody>
+      </table>
+    </div>
+  </details>
+</section>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

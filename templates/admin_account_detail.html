@@ -1,0 +1,107 @@
+{% extends 'admin_base.html' %}
+{% block title %}{{ account.username }} · Standardkonto{% endblock %}
+{% block content %}
+<a class="admin-back" href="{{ return_url }}">{{ return_label }}</a>
+<header class="admin-page-header">
+  <h1>{{ account.username }}</h1>
+  <span class="admin-status">{{ 'Spärrat' if account.blocked else ('Aktivt' if status == 'aktiv' else 'Väntar på aktivering') }}</span>
+</header>
+{% if error %}<p role="alert" class="admin-feedback admin-feedback-error">{{ error }}</p>{% endif %}
+<section class="panel" aria-labelledby="account-information">
+  <h2 id="account-information">Kontouppgifter</h2>
+  {% if account.legacy_email %}<p>Kontot har en äldre e-postreferens. Ange den aktuella e-postadressen för att kunna skicka mejl.</p>{% endif %}
+  <form method="post" class="admin-form">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <label>Namn <input name="namn" value="{{ account.username }}" maxlength="160" required></label>
+    <label>E-post <input name="epost" value="{{ account.email }}" type="email" maxlength="254" required></label>
+    <button class="btn" name="atgard" value="uppdatera">Spara kontouppgifter</button>
+  </form>
+  {% if not account.blocked and not account.legacy_email %}
+  <form method="post" class="admin-form">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    {% if status == 'vantande' %}
+    <button class="btn btn-outline" name="atgard" value="aktivering">Skicka aktiveringsmejl</button>
+    {% else %}
+    <button class="btn btn-outline" name="atgard" value="aterstallning">Skicka lösenordsåterställning</button>
+    {% endif %}
+  </form>
+  {% endif %}
+</section>
+<section class="panel" aria-labelledby="account-certificates">
+  <h2 id="account-certificates">Intyg</h2>
+  {% if account.pdfs %}
+  <a href="{{ url_for('admin.admin_certificates', konto=account.id, kontostatus=status) }}">Öppna kontots intyg</a>
+  <details>
+    <summary>Senaste intyg</summary>
+    <ul>{% for intyg in account.pdfs %}<li><a href="{{ url_for('admin.admin_certificate_detail', pdf_id=intyg.id) }}">{{ intyg.filename }}</a></li>{% endfor %}</ul>
+  </details>
+  {% else %}<p>Kontot har inga intyg.</p>{% endif %}
+</section>
+<section class="panel" aria-labelledby="account-links">
+  <h2 id="account-links">Kopplingar</h2>
+  <dl class="admin-facts">
+    <dt>Organisationsnummer</dt><dd>{{ account.orgnr_normalized or 'Saknas' }}</dd>
+    {% for label, amount in account.relationships.items() %}<dt>{{ label }}</dt><dd>{{ amount }}</dd>{% endfor %}
+  </dl>
+  {% if account.connected %}
+  <details>
+    <summary>Företag med åtkomst</summary>
+    <ul>{% for name in account.connected %}<li>{{ name }}</li>{% endfor %}</ul>
+  </details>
+  {% endif %}
+  {% if account.requested %}
+  <details>
+    <summary>Väntande företagsförfrågningar</summary>
+    <ul>{% for name in account.requested %}<li>{{ name }}</li>{% endfor %}</ul>
+  </details>
+  {% endif %}
+  {% if account.org_requests %}
+  <details>
+    <summary>Senaste organisationsförfrågningar</summary>
+    <ul>{% for row in account.org_requests %}
+      <li>{{ row.orgnr_normalized }} · {{ {'pending': 'Väntar', 'approved': 'Godkänd', 'rejected': 'Avslagen', 'cancelled': 'Avbruten'}.get(row.status, 'Status saknas') }}</li>
+    {% endfor %}</ul>
+  </details>
+  {% endif %}
+  <a href="{{ url_for('admin.admin_audit', konto=status ~ ':' ~ account.id) }}">Öppna kontots revisionshistorik</a>
+</section>
+<section class="panel" aria-labelledby="account-access">
+  <h2 id="account-access">Åtkomst och radering</h2>
+  <form method="post" class="admin-form">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    {% if account.blocked %}
+    <label class="admin-check"><input type="checkbox" name="bekrafta" value="ja" required> Jag vill ge kontot åtkomst igen.</label>
+    <button class="btn btn-outline" name="atgard" value="ateraktivera">Återaktivera kontot</button>
+    {% else %}
+    <label class="admin-check"><input type="checkbox" name="bekrafta" value="ja" required> Jag förstår att kontot loggas ut och spärras för inloggning och aktivering.</label>
+    <button class="btn btn-outline" name="atgard" value="sparra">Spärra kontot</button>
+    {% endif %}
+  </form>
+  {% if status == 'aktiv' %}
+  <details{% if failed_action == 'ratta-identitet' %} open{% endif %}>
+    <summary>Rätta personnummer</summary>
+    <p>Rättelsen gäller samma person. Intyg och kopplingar följer kontot. Pågående sessioner och återställningslänkar upphör att gälla.</p>
+    <form method="post" class="admin-form" autocomplete="off">
+      <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+      <label>Nytt personnummer <input name="personnummer" inputmode="numeric" maxlength="13" required></label>
+      <label>Motivering <select name="orsak" required>
+        <option value="">Välj motivering</option><option value="felskrivning">Felskrivet personnummer</option>
+        <option value="identitetsandring">Dokumenterad identitetsändring</option>
+      </select></label>
+      <label class="admin-check"><input type="checkbox" name="bekrafta" value="ja" required> Jag har kontrollerat att uppgifterna gäller samma person.</label>
+      <button class="btn btn-outline" name="atgard" value="ratta-identitet">Spara rättelse</button>
+    </form>
+  </details>
+  {% endif %}
+  <details{% if failed_action == 'radera' %} open{% endif %}>
+    <summary>Radera konto</summary>
+    <p>Kontots intyg, kopplingar och ansökningar raderas. Import-ID:n sparas för spårbarhet. Åtgärden går inte att ångra.</p>
+    <form method="post" class="admin-form">
+      <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+      <label class="admin-check"><input type="checkbox" name="bekrafta" value="ja" required> Jag bekräftar att kontot ska raderas.</label>
+      <button class="btn btn-danger" name="atgard" value="radera">Radera kontot</button>
+    </form>
+  </details>
+</section>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

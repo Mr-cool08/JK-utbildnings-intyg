@@ -161,6 +161,7 @@ python scripts/manage_compose.py --action <stop|pull|up|cycle|git-pull|pytest|pr
 - Cloudflare: [docs/PUBLIC_DEPLOYMENT_CLOUDFLARE.md](docs/PUBLIC_DEPLOYMENT_CLOUDFLARE.md)
 - Adminguide i appen: [admin.md](admin.md)
 - Adminpanel för utvecklare: [docs/ADMIN_PANEL.md](docs/ADMIN_PANEL.md)
+- Administrativa arbetsområden och verifiering: [docs/ADMIN_TACKNING.md](docs/ADMIN_TACKNING.md)
 - Säkerhet: [docs/SECURITY.md](docs/SECURITY.md)
 - Testinventering: [tests.md](tests.md)
 

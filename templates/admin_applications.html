@@ -1,359 +1,106 @@
-<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->
-{% extends 'base.html' %}
-{% block title %}Admin — Ansökningar{% endblock %}
+{% extends 'admin_base.html' %}
+{% block title %}Ansökningar{% endblock %}
 {% block content %}
-<h1>Admin — Ansökningar</h1>
-<p>Hantera inkomna kontoansökningar med ett klick. Alla ändringar loggas automatiskt och rätt mejl skickas ut.</p>
+<header class="admin-page-header"><h1>Ansökningar</h1></header>
 
-<nav class="admin-nav" aria-label="Administrationsnavigering">
-    <a class="btn" href="{{ url_for('admin') }}">Start</a>
-    <a class="btn" href="{{ url_for('admin_accounts') }}">Konton &amp; återställning</a>
-    <a class="btn" href="{{ url_for('admin_certificates') }}">Intyg &amp; verifiering</a>
-    <a class="btn" href="{{ url_for('admin_company_accounts') }}">Företagskonton</a>
-    <a class="btn" href="{{ url_for('admin_applications') }}">Ansökningar</a>
-    <a class="btn" href="{{ url_for('admin_invoicing') }}">Fakturering</a>
-    <a class="btn" href="{{ url_for('admin_advanced') }}">Avancerade verktyg</a>
-    <a class="btn" href="{{ url_for('admin_guide') }}">Guide</a>
-</nav>
-
-<section class="panel admin-applications" data-csrf-token="{{ csrf_token }}">
-    <header class="panel-header">
-        <div class="panel-title">
-            <h2>Inkomna ansökningar</h2>
-            <p class="panel-subtitle">Välj ett filter och godkänn eller avslå direkt utan att lämna sidan.</p>
+<section class="panel" aria-labelledby="application-search-title">
+    <h2 id="application-search-title">Sök ansökningar</h2>
+    <form class="admin-filters" method="post" action="{{ url_for('admin.admin_search_applications') }}">
+        <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+        <div class="admin-field">
+            <label for="applicationSearch">Namn, e-post, företag eller ansökningsnummer</label>
+            <input id="applicationSearch" type="search" name="search" maxlength="200" autocomplete="off" value="{{ filters.search }}">
         </div>
-        <div class="filter-group">
-            <label for="statusFilter">Visa status</label>
-            <select id="statusFilter">
-                <option value="pending">Väntar på granskning</option>
-                <option value="approved">Godkända</option>
-                <option value="rejected">Avslagna</option>
-                <option value="alla">Alla</option>
+        <div class="admin-field">
+            <label for="applicationStatus">Status</label>
+            <select id="applicationStatus" name="status">
+                <option value="">Alla statusar</option>
+                {% for value, label in status_labels.items() %}
+                <option value="{{ value }}"{% if value == filters.status %} selected{% endif %}>{{ label }}</option>
+                {% endfor %}
             </select>
-            <button type="button" class="btn" id="refreshApplications">Uppdatera lista</button>
         </div>
-    </header>
-
-    <div id="applicationsMessage" class="message" role="status" aria-live="polite" hidden></div>
-
-    <div id="applicationsList" class="applications-list" role="list">
-        <p class="empty-state">Laddar ansökningar …</p>
-    </div>
-</section>
-<a class="btn-link" href="{{ url_for('admin') }}">Tillbaka till adminpanelen</a>
-
-<script>
-(() => {
-    const csrfToken = document.querySelector('.admin-applications')?.dataset.csrfToken || '';
-    const list = document.getElementById('applicationsList');
-    const message = document.getElementById('applicationsMessage');
-    const statusFilter = document.getElementById('statusFilter');
-    const refreshButton = document.getElementById('refreshApplications');
-
-    const statusLabels = {
-        pending: 'Väntar på granskning',
-        approved: 'Godkänd',
-        rejected: 'Avslagen',
-    };
-
-    async function sendClientLog(payload) {
-        if (!payload) return;
-        if (payload.url && payload.url.includes('/admin/api/klientlogg')) return;
-        try {
-            await fetch('/admin/api/klientlogg', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
-            });
-        } catch (error) {
-            return;
-        }
-    }
-
-    async function parseJsonResponse(response, context) {
-        const contentType = response.headers.get('content-type') || '';
-        if (!contentType.includes('application/json')) {
-            sendClientLog({
-                message: 'Svarade inte med JSON.',
-                context,
-                url: response.url,
-                status: response.status,
-                details: { contentType }
-            });
-            return null;
-        }
-        try {
-            return await response.json();
-        } catch (error) {
-            sendClientLog({
-                message: 'Kunde inte tolka JSON.',
-                context,
-                url: response.url,
-                status: response.status,
-                details: { contentType }
-            });
-            return null;
-        }
-    }
-
-    function buildUnexpectedFormatError() {
-        return new Error('Servern svarade med ett oväntat format. Logga in igen och försök på nytt.');
-    }
-
-    function formatDate(value) {
-        if (!value) return '—';
-        const date = new Date(value);
-        if (Number.isNaN(date.getTime())) return value;
-        return date.toLocaleString('sv-SE', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-    }
-
-    function setMessage(text, variant = 'info', extraNode = null) {
-        message.textContent = text;
-        if (extraNode) {
-            message.appendChild(document.createTextNode(' '));
-            message.appendChild(extraNode);
-        }
-        message.className = `message ${variant}`;
-        message.hidden = false;
-    }
-
-    function clearMessage() {
-        message.hidden = true;
-        message.textContent = '';
-    }
-
-    function toggleLoading(isLoading) {
-        refreshButton.disabled = isLoading;
-        statusFilter.disabled = isLoading;
-        list.classList.toggle('is-loading', isLoading);
-    }
-
-    function updateStatusBadge(card, status) {
-        const badge = card.querySelector('.status-badge');
-        card.dataset.status = status;
-        badge.textContent = statusLabels[status] || status;
-        badge.className = `status-badge badge-${status}`;
-    }
-
-    function buildDetailList(application) {
-        return `
-            <dl class="application-detail">
-                <div>
-                    <dt>Organisationsnummer</dt>
-                    <dd>${application.orgnr_normalized || '—'}</dd>
+        <div class="admin-field">
+            <label for="applicationType">Kontotyp</label>
+            <select id="applicationType" name="account_type">
+                <option value="">Alla kontotyper</option>
+                {% for value, label in account_type_labels.items() %}
+                <option value="{{ value }}"{% if value == filters.account_type %} selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <details class="admin-filter-options"{% if filters.from_date or filters.through_date or filters.sort != 'newest' %} open{% endif %}>
+            <summary>Datum och sortering</summary>
+            <div class="admin-filters">
+                <div class="admin-field">
+                    <label for="applicationFrom">Inskickad från</label>
+                    <input id="applicationFrom" type="date" name="from_date" value="{{ filters.from_date }}">
                 </div>
-                <div>
-                    <dt>Företagsnamn</dt>
-                    <dd>${application.company_name || '—'}</dd>
+                <div class="admin-field">
+                    <label for="applicationThrough">Inskickad till</label>
+                    <input id="applicationThrough" type="date" name="through_date" value="{{ filters.through_date }}">
                 </div>
-                <div>
-                    <dt>Fakturaadress</dt>
-                    <dd>${application.invoice_address || '—'}</dd>
-                </div>
-                <div>
-                    <dt>Kontaktperson</dt>
-                    <dd>${application.invoice_contact || '—'}</dd>
-                </div>
-                <div>
-                    <dt>Kommentar</dt>
-                    <dd>${application.comment || '—'}</dd>
-                </div>
-                <div>
-                    <dt>Inskickad</dt>
-                    <dd>${formatDate(application.created_at)}</dd>
-                </div>
-            </dl>
-        `;
-    }
-
-    function buildCard(application) {
-        const card = document.createElement('article');
-        card.className = 'application-item';
-        card.dataset.status = application.status;
-        card.dataset.appId = application.id;
-
-        card.innerHTML = `
-            <div class="application-card">
-                <div class="application-summary">
-                    <div class="application-info">
-                        <span class="application-name">${application.name}</span>
-                        <span class="application-email">${application.email}</span>
-                        <span class="application-type">${application.account_type === 'foretagskonto' ? 'Företagskonto' : 'Standardkonto'}</span>
-                    </div>
-                    <span class="status-badge badge-${application.status}">${statusLabels[application.status] || application.status}</span>
-                </div>
-                <div class="application-meta">
-                    <span class="meta-chip">${application.account_type === 'foretagskonto' ? 'Företag' : 'Standard'}</span>
-                    <span class="meta-chip">${formatDate(application.created_at)}</span>
-                </div>
-                <details class="application-detail-toggle">
-                    <summary>Visa detaljer</summary>
-                    ${buildDetailList(application)}
-                </details>
-                <div class="application-actions">
-                    <button type="button" class="btn btn-small btn-approve" data-action="approve">Godkänn direkt</button>
-                    <button type="button" class="btn btn-small btn-deny" data-action="reject">Avslå</button>
-                </div>
-                <div class="reject-panel" hidden>
-                    <label for="reject-reason-${application.id}">Motivering (valfritt)</label>
-                    <textarea id="reject-reason-${application.id}" rows="2" placeholder="Kort motivering till avslaget"></textarea>
-                    <div class="reject-actions">
-                        <button type="button" class="btn btn-small btn-deny" data-action="confirm-reject">Skicka avslag</button>
-                        <button type="button" class="btn btn-small btn-secondary" data-action="cancel-reject">Avbryt</button>
-                    </div>
+                <div class="admin-field">
+                    <label for="applicationSort">Sortera efter</label>
+                    <select id="applicationSort" name="sort">
+                        {% for value, label in [('newest', 'Nyaste först'), ('oldest', 'Äldsta först'), ('name', 'Namn')] %}
+                        <option value="{{ value }}"{% if value == filters.sort %} selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
                 </div>
             </div>
-        `;
+        </details>
+        <div class="button-row">
+            <button type="submit" class="btn">Visa ansökningar</button>
+            <a class="btn-link" href="{{ url_for('admin.admin_applications') }}">Rensa sökningen</a>
+        </div>
+    </form>
+</section>
 
-        hookCardActions(card, application.id);
-        return card;
-    }
-
-    function setButtonsDisabled(card, disabled) {
-        card.querySelectorAll('button').forEach((btn) => {
-            btn.disabled = disabled;
-        });
-    }
-
-    async function approveApplication(card, applicationId) {
-        setButtonsDisabled(card, true);
-        setMessage('Godkänner ansökan …');
-        try {
-            const response = await fetch(`/admin/api/ansokningar/${applicationId}/godkann`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-CSRF-Token': csrfToken,
-                },
-                body: JSON.stringify({ csrf_token: csrfToken }),
-            });
-
-            const data = await parseJsonResponse(response, 'Godkände ansökan');
-            if (!data) {
-                throw buildUnexpectedFormatError();
-            }
-            if (!response.ok || data.status !== 'success') {
-                throw new Error(data.message || 'Kunde inte godkänna ansökan.');
-            }
-
-            updateStatusBadge(card, 'approved');
-            const accessLink = data.access_link || data.creation_link;
-            const accessLabel = data.access_link_label || 'Aktiveringslänk';
-            const accessText = accessLink
-                ? document.createTextNode(`${accessLabel}: ${accessLink}`)
-                : null;
-            const successText = data.email_warning
-                ? `${data.message || 'Ansökan godkänd.'} ${data.email_warning}`
-                : (data.message || 'Ansökan godkänd.');
-            setMessage(
-                successText,
-                data.email_warning ? 'warning' : 'success',
-                accessText
-            );
-        } catch (error) {
-            console.error(error);
-            setMessage(error.message || 'Ett fel uppstod vid godkännande.', 'error');
-        } finally {
-            setButtonsDisabled(card, false);
-        }
-    }
-
-    async function rejectApplication(card, applicationId, reason) {
-        setButtonsDisabled(card, true);
-        setMessage('Avslår ansökan …');
-        try {
-            const response = await fetch(`/admin/api/ansokningar/${applicationId}/avslag`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-CSRF-Token': csrfToken,
-                },
-                body: JSON.stringify({ csrf_token: csrfToken, reason }),
-            });
-
-            const data = await parseJsonResponse(response, 'Avslog ansökan');
-            if (!data) {
-                throw buildUnexpectedFormatError();
-            }
-            if (!response.ok || data.status !== 'success') {
-                throw new Error(data.message || 'Kunde inte avslå ansökan.');
-            }
-
-            updateStatusBadge(card, 'rejected');
-            setMessage('Ansökan avslogs.', 'success');
-            card.querySelector('.reject-panel').hidden = true;
-        } catch (error) {
-            console.error(error);
-            setMessage(error.message || 'Ett fel uppstod vid avslag.', 'error');
-        } finally {
-            setButtonsDisabled(card, false);
-        }
-    }
-
-    function hookCardActions(card, applicationId) {
-        const approveButton = card.querySelector('[data-action="approve"]');
-        const rejectButton = card.querySelector('[data-action="reject"]');
-        const rejectPanel = card.querySelector('.reject-panel');
-        const confirmReject = card.querySelector('[data-action="confirm-reject"]');
-        const cancelReject = card.querySelector('[data-action="cancel-reject"]');
-        const reasonField = card.querySelector('textarea');
-
-        approveButton?.addEventListener('click', () => approveApplication(card, applicationId));
-        rejectButton?.addEventListener('click', () => {
-            rejectPanel.hidden = false;
-            reasonField.focus();
-        });
-        cancelReject?.addEventListener('click', () => {
-            rejectPanel.hidden = true;
-            reasonField.value = '';
-        });
-        confirmReject?.addEventListener('click', () => {
-            rejectApplication(card, applicationId, reasonField.value.trim());
-        });
-    }
-
-    function renderApplications(applications) {
-        list.innerHTML = '';
-        if (!applications.length) {
-            list.innerHTML = '<p class="empty-state">Inga ansökningar hittades för det här filtret.</p>';
-            return;
-        }
-
-        applications.forEach((application) => {
-            list.appendChild(buildCard(application));
-        });
-    }
-
-    async function fetchApplications() {
-        toggleLoading(true);
-        clearMessage();
-        const status = statusFilter.value;
-        const query = status === 'alla' ? '' : `?status=${encodeURIComponent(status)}`;
-        try {
-            const response = await fetch(`/admin/api/ansokningar${query}`);
-            const data = await parseJsonResponse(response, 'Läste ansökningar');
-            if (!data) {
-                throw buildUnexpectedFormatError();
-            }
-            if (!response.ok || data.status !== 'success') {
-                throw new Error(data.message || 'Kunde inte läsa ansökningarna.');
-            }
-            renderApplications(data.data || []);
-        } catch (error) {
-            console.error(error);
-            setMessage(error.message || 'Ett fel uppstod när ansökningarna skulle hämtas.', 'error');
-        } finally {
-            toggleLoading(false);
-        }
-    }
-
-    statusFilter.addEventListener('change', fetchApplications);
-    refreshButton.addEventListener('click', fetchApplications);
-
-    fetchApplications();
-})();
-</script>
-
+<section class="panel" aria-labelledby="applications-title">
+    <h2 id="applications-title">Resultat</h2>
+    {% if error %}
+    <p class="admin-feedback admin-feedback-error" role="alert">{{ error }}</p>
+    {% elif not applications %}
+    <p class="empty-state">Inga ansökningar matchar sökningen.</p>
+    {% else %}
+    <div class="admin-table-scroll" tabindex="0" role="region" aria-label="Ansökningar">
+        <table class="admin-card-table" role="table">
+            <thead role="rowgroup"><tr role="row">
+                <th scope="col" role="columnheader">Namn och kontakt</th>
+                <th scope="col" role="columnheader">Kontotyp</th>
+                <th scope="col" role="columnheader">Företag</th>
+                <th scope="col" role="columnheader">Inskickad</th>
+                <th scope="col" role="columnheader">Status</th>
+            </tr></thead>
+            <tbody role="rowgroup">
+                {% for application in applications %}
+                <tr role="row">
+                    <th scope="row" role="rowheader">
+                        <a href="{{ url_for('admin.admin_application_detail', application_id=application.id, lista=list_ref or none) }}">{{ application.name }}</a>
+                        <br>{{ application.email }}
+                    </th>
+                    <td role="cell" data-label="Kontotyp">{{ account_type_labels.get(application.account_type, 'Okänd') }}</td>
+                    <td role="cell" data-label="Företag">{{ application.company_name or '–' }}</td>
+                    <td role="cell" data-label="Inskickad">{{ application.created_label }}</td>
+                    <td role="cell" data-label="Status"><span class="status-badge badge-{{ application.status }}">{{ status_labels.get(application.status, 'Okänd') }}</span></td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+    {% if not error and (page > 1 or has_next) %}
+    <form class="admin-pagination" action="{{ url_for('admin.admin_search_applications') }}" method="post" aria-label="Sidindelning">
+        <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+        {% for name, value in filters.items() if name != 'page' %}
+        <input type="hidden" name="{{ name }}" value="{{ value }}">
+        {% endfor %}
+        {% if page > 1 %}<button type="submit" class="btn btn-outline" name="page" value="{{ page - 1 }}">Föregående sida</button>{% endif %}
+        <span aria-current="page">Sida {{ page }}</span>
+        {% if has_next %}<button type="submit" class="btn btn-outline" name="page" value="{{ page + 1 }}">Nästa sida</button>{% endif %}
+    </form>
+    {% endif %}
+</section>
 {% endblock %}
-{% block head %}{{ super() }}<meta name="robots" content="noindex">{% endblock %}
-{% block footer %}{{ super() }}{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

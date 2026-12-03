@@ -59,6 +59,7 @@ internal_activations_table = Table(
     Column("state", String(32), nullable=False),
     Column("error_code", String(32)),
     Column("attempts", Integer, nullable=False),
+    Column("last_attempt_at", DateTime(timezone=True), nullable=True),
     Column("next_attempt_at", DateTime(timezone=True), nullable=False, index=True),
     Column("claim_id", String(32)),
     Column("claimed_until", DateTime(timezone=True)),
@@ -174,6 +175,8 @@ def requeue_internal_activation(personnummer_hash: str, admin_name: str) -> bool
         pending_user_id = _pending_activation_id(conn, personnummer_hash)
         if pending_user_id is None:
             return False
+        if conn.scalar(select(pending.blocked).where(pending.id == pending_user_id)):
+            raise ValueError("Det väntande kontot är spärrat.")
         job_id = queue_activation(conn, pending_user_id)
         log_admin_action(admin_name, "köade en ny skapa-konto-länk", f"jobb={job_id}", conn=conn)
     return True
@@ -200,6 +203,7 @@ def _active_invitation(conn: Connection, token: str) -> Row | None:
         .join(internal_activations_table, activation.pending_user_id == pending.id)
         .where(activation.invitation_id == invitation_id)
         .where(activation.expires_at > datetime.now(timezone.utc))
+        .where(pending.blocked.is_(False))
     ).first()
     if row is not None and hmac.compare_digest(
         _signature(key, invitation_id, row.email), signature
@@ -238,6 +242,7 @@ def activate_with_token(token: str, password: str) -> bool:
                     password=password_hash,
                     username=row.username,
                     personnummer=row.personnummer,
+                    session_version=uuid4().hex,
                 )
             )
     except IntegrityError:
@@ -259,6 +264,7 @@ def _claim_activation() -> tuple[Row, str] | None:
             select(internal_activations_table, pending.email)
             .join(pending_users_table, pending.id == activation.pending_user_id)
             .where(*claimable)
+            .where(pending.blocked.is_(False))
             .order_by(activation.next_attempt_at, activation.id)
             .limit(1)
         )
@@ -290,6 +296,7 @@ def _activation_delivery_claim(row: Row, claim_id: str) -> Iterator[datetime | N
             activation.invitation_id == row.invitation_id,
             activation.claim_id == claim_id,
             pending.email == row.email,
+            pending.blocked.is_(False),
         )
     )
     with pdf_read_connection() as conn:
@@ -368,6 +375,7 @@ def dispatch_next_activation(key: bytes) -> bool:
                 state=state,
                 error_code=error_code if state == "misslyckat" else None,
                 attempts=row.attempts + 1,
+                last_attempt_at=datetime.now(timezone.utc),
                 next_attempt_at=next_attempt_at,
                 claim_id=None,
                 claimed_until=None,

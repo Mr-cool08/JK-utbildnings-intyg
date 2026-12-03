@@ -1,0 +1,64 @@
+.certificate-fields,
+.certificate-metadata {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+    gap: .85rem 1rem;
+    align-items: start;
+}
+
+.certificate-file-field {
+    grid-column: 1 / -1;
+}
+
+.certificate-fieldset {
+    min-width: 0;
+    margin: 0;
+    padding: .75rem;
+    border: 1px solid var(--admin-line);
+    border-radius: .45rem;
+}
+
+.certificate-fieldset legend {
+    padding-inline: .25rem;
+    font-weight: 650;
+}
+
+.file-category-item {
+    overflow-wrap: anywhere;
+}
+
+.certificate-table {
+    width: 100%;
+    border-collapse: collapse;
+    text-align: left;
+}
+
+.certificate-file-name,
+.certificate-table th,
+.certificate-table td,
+.certificate-metadata dd {
+    overflow-wrap: anywhere;
+}
+
+.certificate-badge,
+.certificate-table td small {
+    display: block;
+    color: var(--admin-muted);
+    font-size: .82rem;
+    margin-top: .2rem;
+}
+
+.certificate-badge-expiry {
+    color: #842735;
+    font-weight: 650;
+}
+
+.certificate-metadata dt {
+    font-weight: 650;
+}
+
+.certificate-metadata dd {
+    margin-inline-start: 0;
+}
+
+/* Copyright (c) Liam Suorsa and Mika Suorsa */

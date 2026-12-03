@@ -1,0 +1,41 @@
+{% extends 'admin_base.html' %}
+{% block title %}Skapa administratörskonto{% endblock %}
+{% block content %}
+<a class="admin-back" href="{{ url_for('admin.admin_administrators', lista=list_reference) }}">Tillbaka till administratörer</a>
+<header class="admin-page-header">
+  <h1 id="administrator-create-heading">Skapa administratörskonto</h1>
+</header>
+<section class="panel" aria-labelledby="administrator-create-heading">
+  <p>Skapa ett konto per person. Kontot kan logga in och använda hela adminpanelen direkt.</p>
+  <form method="post" class="admin-form">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    {% if error %}<p role="alert" class="admin-feedback admin-feedback-error">{{ error }}</p>{% endif %}
+    <label>Användarnamn
+      <input name="anvandarnamn" type="text" value="{{ profile.username or '' }}" maxlength="128" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+    </label>
+    <div class="admin-field">
+      <label>Visningsnamn
+        <input name="visningsnamn" type="text" value="{{ profile.display_name or '' }}" maxlength="160" aria-describedby="new-admin-name-hint" required>
+      </label>
+      <small id="new-admin-name-hint" class="hint">Visas i adminpanelen och revisionshistoriken.</small>
+    </div>
+    <div class="admin-field">
+      <label>E-post
+        <input name="epost" type="email" value="{{ profile.email or '' }}" maxlength="254" autocomplete="off" aria-describedby="new-admin-email-hint" required>
+      </label>
+      <small id="new-admin-email-hint" class="hint">Hit skickas länken för återställning av lösenord.</small>
+    </div>
+    <div class="admin-field">
+      <label>Lösenord
+        <input name="losenord" type="password" minlength="{{ password_min }}" maxlength="{{ password_max }}" autocomplete="new-password" aria-describedby="new-admin-password-hint" required>
+      </label>
+      <small id="new-admin-password-hint" class="hint">Ange mellan {{ password_min }} och {{ password_max }} tecken.</small>
+    </div>
+    <label>Bekräfta lösenord
+      <input name="bekrafta_losenord" type="password" minlength="{{ password_min }}" maxlength="{{ password_max }}" autocomplete="new-password" required>
+    </label>
+    <button class="btn" type="submit">Skapa administratörskonto</button>
+  </form>
+</section>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

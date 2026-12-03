@@ -1,9 +1,10 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
+from conftest import bind_test_admin_session
 import os
 import sys
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 
@@ -15,8 +16,8 @@ from course_categories import COURSE_CATEGORIES  # noqa: E402
 def _admin_client():
     client = app.app.test_client()
     with client.session_transaction() as sess:
-        sess["admin_logged_in"] = True
-        sess["admin_username"] = "admin"
+        bind_test_admin_session(sess, "admin")
+        sess["csrf_token"] = "test-token"
     return client
 
 
@@ -106,10 +107,15 @@ def _supervisor_client(email_hash, name, orgnr=None, csrf_token=None):
 
 def _user_client(personnummer_hash, username):
     client = app.app.test_client()
+    with functions.get_engine().connect() as conn:
+        version = conn.scalar(select(functions.users_table.c.session_version).where(
+            functions.users_table.c.personnummer == personnummer_hash
+        ))
     with client.session_transaction() as sess:
         sess["user_logged_in"] = True
         sess["personnummer"] = personnummer_hash
         sess["username"] = username
+        sess["user_session_version"] = version
     return client
 
 
@@ -157,6 +163,8 @@ def test_supervisor_activation_handles_legacy_supervisors_table_without_defaults
                     name VARCHAR NOT NULL,
                     email VARCHAR NOT NULL UNIQUE,
                     password VARCHAR NOT NULL,
+                    blocked BOOLEAN NOT NULL DEFAULT FALSE,
+                    session_version VARCHAR(32) NOT NULL DEFAULT '',
                     created_at DATETIME NOT NULL
                 )
                 """
@@ -1356,22 +1364,32 @@ def test_admin_create_supervisor_api(empty_db, monkeypatch):
         sent["link"] = link
 
     monkeypatch.setattr(app.email_service, "send_creation_email", fake_send)
+    monkeypatch.setattr(app.email_service, "should_disable_email_sending", lambda: False)
+    with empty_db.begin() as conn:
+        company_id = conn.execute(functions.companies_table.insert().values(
+            name="Testbolaget", orgnr="0000000018"
+        )).inserted_primary_key[0]
 
     client = _admin_client()
     response = client.post(
         "/admin/api/foretagskonto/skapa",
-        json={"name": "Chef", "email": "chef@example.com"},
+        json={"name": "Chef", "email": "chef@example.com", "orgnr": "0000000018"},
+        headers={"X-CSRF-Token": "test-token"},
     )
     assert response.status_code == 200
     data = response.get_json()
     assert data["status"] == "success"
-    assert "link" in data
+    assert "link" not in data
+    assert data["email_status"] == "accepterat_av_smtp"
     assert sent["email"] == "chef@example.com"
-    assert sent["link"] == data["link"]
     assert "/foretagskonto/skapa/" in sent["link"]
     assert "chef@example.com" not in sent["link"]
     activation_token = sent["link"].rstrip("/").split("/")[-1]
     assert functions.get_pending_supervisor_email_by_token(activation_token) == "chef@example.com"
+    with empty_db.connect() as conn:
+        assert conn.scalar(select(functions.company_users_table.c.company_id).where(
+            functions.company_users_table.c.id == data["account_id"]
+        )) == company_id
 
 
 def test_admin_link_supervisor_api(supervisor_setup):
@@ -1384,7 +1402,10 @@ def test_admin_link_supervisor_api(supervisor_setup):
         json={
             "orgnr": supervisor_setup["orgnr"],
             "personnummer": supervisor_setup["personnummer"],
+            "confirmed": True,
+            "reason": "bekraftad",
         },
+        headers={"X-CSRF-Token": "test-token"},
     )
     assert response.status_code == 200
     payload = response.get_json()
@@ -1399,6 +1420,7 @@ def test_admin_supervisor_overview_api(supervisor_setup):
     response = client.post(
         "/admin/api/foretagskonto/oversikt",
         json={"orgnr": supervisor_setup["orgnr"]},
+        headers={"X-CSRF-Token": "test-token"},
     )
     assert response.status_code == 200
     payload = response.get_json()

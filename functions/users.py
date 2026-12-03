@@ -5,10 +5,12 @@ import logging
 from functools import lru_cache
 import os
 from typing import Any, Optional
+from uuid import uuid4
 
 from sqlalchemy import delete, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
+from functions.admin import log_admin_action
 from functions.database import (
     application_requests_table,
     company_users_table,
@@ -34,6 +36,7 @@ from functions.hashing import (
 )
 from functions.logging import configure_module_logger, mask_hash
 from functions.organization_links import update_organization_request_contact_details
+from functions.pdf_storage import lock_pdf_writes, pdf_write_transaction
 from functions.private_account_lock import lock_private_account_writes
 from functions.requests import as_bool
 
@@ -53,19 +56,35 @@ def check_password_user(email: str, password: str) -> bool:
     email_values = email_lookup_values(email)
     with get_engine().connect() as conn:
         row = conn.execute(
-            select(users_table.c.password).where(users_table.c.email.in_(email_values))
+            select(users_table.c.password).where(
+                users_table.c.email.in_(email_values), users_table.c.blocked.is_(False)
+            )
         ).first()
     return bool(row and verify_password(row.password, password))
 
 
 def check_personnummer_password(personnummer: str, password: str) -> bool:
-    # Return True if the hashed personnummer and password match a user.
-    personnummer_hash = _hash_personnummer(personnummer)
+    return authenticate_private_user(_hash_personnummer(personnummer), password) is not None
+
+
+def authenticate_private_user(personnummer_hash: str, password: str) -> tuple[str, str] | None:
     with get_engine().connect() as conn:
         row = conn.execute(
-            select(users_table.c.password).where(users_table.c.personnummer == personnummer_hash)
+            select(users_table.c.password, users_table.c.username, users_table.c.session_version)
+            .where(users_table.c.personnummer == personnummer_hash, users_table.c.blocked.is_(False))
         ).first()
-    return bool(row and verify_password(row.password, password))
+    if row and verify_password(row.password, password):
+        return row.username, row.session_version
+    return None
+
+
+def private_user_session_is_current(personnummer_hash: str, session_version: str) -> bool:
+    with get_engine().connect() as conn:
+        return conn.scalar(select(users_table.c.id).where(
+            users_table.c.personnummer == personnummer_hash,
+            users_table.c.session_version == session_version,
+            users_table.c.blocked.is_(False),
+        )) is not None
 
 
 def check_user_exists(email: str) -> bool:
@@ -106,7 +125,8 @@ def check_pending_user_hash(personnummer_hash: str) -> bool:
     with get_engine().connect() as conn:
         row = conn.execute(
             select(pending_users_table.c.id).where(
-                pending_users_table.c.personnummer == personnummer_hash
+                pending_users_table.c.personnummer == personnummer_hash,
+                pending_users_table.c.blocked.is_(False),
             )
         ).first()
     return row is not None
@@ -198,7 +218,10 @@ def user_create_user(password: str, personnummer_hash: str) -> bool:
                     pending_users_table.c.orgnr_normalized,
                     pending_users_table.c.username,
                     pending_users_table.c.personnummer,
-                ).where(pending_users_table.c.personnummer == personnummer_hash)
+                ).where(
+                    pending_users_table.c.personnummer == personnummer_hash,
+                    pending_users_table.c.blocked.is_(False),
+                )
             ).first()
             if not row:
                 logger.warning("Pending user %s not found", mask_hash(personnummer_hash))
@@ -216,6 +239,7 @@ def user_create_user(password: str, personnummer_hash: str) -> bool:
                     password=hash_password(password),
                     username=row.username,
                     personnummer=row.personnummer,
+                    session_version=uuid4().hex,
                 )
             )
     except IntegrityError:
@@ -225,7 +249,7 @@ def user_create_user(password: str, personnummer_hash: str) -> bool:
         )
         return False
     verify_certificate.cache_clear()
-    logger.info("User %s created", row.username)
+    logger.info("User created for %s", mask_hash(personnummer_hash))
     return True
 
 
@@ -265,21 +289,25 @@ def admin_delete_user_account(personnummer: str) -> tuple[bool, dict[str, int]]:
 
 def admin_delete_user_account_by_hash(
     personnummer_hash: str,
+    *,
+    admin: str | None = None,
 ) -> tuple[bool, dict[str, int], Optional[str]]:
     # Remove a user and all related records based on hashed personnummer.
     if not _is_valid_hash(personnummer_hash):
         logger.warning("Avvisade ogiltig hash för personnummer")
         return False, {}, None
-    return _admin_delete_user_account_by_hash(personnummer_hash)
+    return _admin_delete_user_account_by_hash(personnummer_hash, admin=admin)
 
 
 def _admin_delete_user_account_by_hash(
     personnummer_hash: str,
+    *,
+    admin: str | None = None,
 ) -> tuple[bool, dict[str, int], Optional[str]]:
     from functions.internal_activation import discard_internal_activation
 
     username = None
-    with get_engine().begin() as conn:
+    with pdf_write_transaction() as conn:
         lock_private_account_writes(conn, personnummer_hash)
         user_row = conn.execute(
             select(users_table.c.id, users_table.c.username).where(
@@ -298,6 +326,7 @@ def _admin_delete_user_account_by_hash(
         elif pending_row and pending_row.username:
             username = pending_row.username
 
+        lock_pdf_writes(conn, personnummer_hash)
         summary: dict[str, int] = {}
         summary["pdfs"] = (
             conn.execute(
@@ -379,6 +408,10 @@ def _admin_delete_user_account_by_hash(
             ).rowcount
             or 0
         )
+        if admin:
+            record = user_row or pending_row
+            state = "aktiv" if user_row else "vantande"
+            log_admin_action(admin, "raderade standardkonto", f"konto={state}:{record.id}", conn=conn)
 
     verify_certificate.cache_clear()
     logger.info("Admin raderade konto för %s", mask_hash(personnummer_hash))
@@ -593,6 +626,8 @@ def complete_legacy_email_reference(
     email_hash: str,
     email: str,
     personnummer_hash: str | None = None,
+    *,
+    admin: str | None = None,
 ) -> tuple[bool, dict[str, int] | None, str | None]:
     # Replace a legacy e-mail hash with a verified normalized plaintext address.
     if not _is_valid_hash(email_hash):
@@ -607,9 +642,13 @@ def complete_legacy_email_reference(
             email_hash,
             normalized_email,
             personnummer_hash,
+            admin,
         )
     if reference_type == "foretagskonto":
-        return _complete_supervisor_legacy_email(email_hash, normalized_email)
+        try:
+            return _complete_supervisor_legacy_email(email_hash, normalized_email, admin)
+        except IntegrityError:
+            return False, None, "email_in_use"
     return False, None, "invalid_type"
 
 
@@ -617,6 +656,7 @@ def _complete_standard_legacy_email(
     email_hash: str,
     normalized_email: str,
     personnummer_hash: str | None,
+    admin: str | None,
 ) -> tuple[bool, dict[str, int] | None, str | None]:
     if personnummer_hash and not _is_valid_hash(personnummer_hash):
         return False, None, "invalid_personnummer"
@@ -659,6 +699,16 @@ def _complete_standard_legacy_email(
         ).first()
         if active_conflict or pending_conflict:
             return False, None, "email_in_use"
+
+        if admin is not None:
+            audit_targets = [
+                f"konto={status}:{account_id}"
+                for status, table, conditions in (
+                    ("aktiv", users_table, user_conditions),
+                    ("vantande", pending_users_table, pending_conditions),
+                )
+                for account_id in conn.scalars(select(table.c.id).where(*conditions))
+            ]
 
         summary: dict[str, int] = {}
         summary["users"] = (
@@ -713,6 +763,10 @@ def _complete_standard_legacy_email(
             or 0
         )
 
+        if admin is not None:
+            details = ", ".join(["typ=standardkonto", f"antal={sum(summary.values())}", *audit_targets])
+            log_admin_action(admin, "kompletterade e-posthash", details, conn=conn)
+
     logger.info("Admin kompletterade e-posthash för standardkonto")
     return True, summary, None
 
@@ -720,6 +774,7 @@ def _complete_standard_legacy_email(
 def _complete_supervisor_legacy_email(
     email_hash: str,
     normalized_email: str,
+    admin: str | None,
 ) -> tuple[bool, dict[str, int] | None, str | None]:
     email_values = email_lookup_values(normalized_email)
     with get_engine().begin() as conn:
@@ -770,68 +825,76 @@ def _complete_supervisor_legacy_email(
         if active_conflict or pending_conflict:
             return False, None, "email_in_use"
 
-        try:
-            summary = {
-                "supervisors": conn.execute(
-                    update(supervisors_table)
-                    .where(supervisors_table.c.email == email_hash)
-                    .values(email=normalized_email)
-                ).rowcount
-                or 0,
-                "pending_supervisors": conn.execute(
-                    update(pending_supervisors_table)
-                    .where(pending_supervisors_table.c.email == email_hash)
-                    .values(email=normalized_email)
-                ).rowcount
-                or 0,
-                "application_requests": conn.execute(
-                    update(application_requests_table)
-                    .where(
-                        application_requests_table.c.account_type == "foretagskonto",
-                        application_requests_table.c.email == email_hash,
-                    )
-                    .values(email=normalized_email)
-                ).rowcount
-                or 0,
-                "company_users": conn.execute(
-                    update(company_users_table)
-                    .where(
-                        company_users_table.c.role == "foretagskonto",
-                        company_users_table.c.email == email_hash,
-                    )
-                    .values(email=normalized_email)
-                ).rowcount
-                or 0,
-                "supervisor_connections": _replace_supervisor_pair_reference(
-                    conn,
-                    supervisor_connections_table,
-                    email_hash,
-                    normalized_email,
-                ),
-                "supervisor_link_requests": _replace_supervisor_pair_reference(
-                    conn,
-                    supervisor_link_requests_table,
-                    email_hash,
-                    normalized_email,
-                ),
-                "supervisor_password_resets": conn.execute(
-                    update(supervisor_password_resets_table)
-                    .where(supervisor_password_resets_table.c.email == email_hash)
-                    .values(email=normalized_email)
-                ).rowcount
-                or 0,
-                "organization_link_requests": conn.execute(
-                    update(organization_link_requests_table)
-                    .where(
-                        organization_link_requests_table.c.handled_by_supervisor_email
-                        == email_hash
-                    )
-                    .values(handled_by_supervisor_email=normalized_email)
-                ).rowcount
-                or 0,
-            }
-        except IntegrityError:
-            return False, None, "email_in_use"
+        if admin is not None:
+            audit_targets = [
+                f"företagskonto_id={account_id}"
+                for account_id in conn.scalars(select(company_users_table.c.id).where(
+                    company_users_table.c.role == "foretagskonto",
+                    company_users_table.c.email == email_hash,
+                ))
+            ]
+        summary = {
+            "supervisors": conn.execute(
+                update(supervisors_table)
+                .where(supervisors_table.c.email == email_hash)
+                .values(email=normalized_email)
+            ).rowcount
+            or 0,
+            "pending_supervisors": conn.execute(
+                update(pending_supervisors_table)
+                .where(pending_supervisors_table.c.email == email_hash)
+                .values(email=normalized_email)
+            ).rowcount
+            or 0,
+            "application_requests": conn.execute(
+                update(application_requests_table)
+                .where(
+                    application_requests_table.c.account_type == "foretagskonto",
+                    application_requests_table.c.email == email_hash,
+                )
+                .values(email=normalized_email)
+            ).rowcount
+            or 0,
+            "company_users": conn.execute(
+                update(company_users_table)
+                .where(
+                    company_users_table.c.role == "foretagskonto",
+                    company_users_table.c.email == email_hash,
+                )
+                .values(email=normalized_email)
+            ).rowcount
+            or 0,
+            "supervisor_connections": _replace_supervisor_pair_reference(
+                conn,
+                supervisor_connections_table,
+                email_hash,
+                normalized_email,
+            ),
+            "supervisor_link_requests": _replace_supervisor_pair_reference(
+                conn,
+                supervisor_link_requests_table,
+                email_hash,
+                normalized_email,
+            ),
+            "supervisor_password_resets": conn.execute(
+                update(supervisor_password_resets_table)
+                .where(supervisor_password_resets_table.c.email == email_hash)
+                .values(email=normalized_email)
+            ).rowcount
+            or 0,
+            "organization_link_requests": conn.execute(
+                update(organization_link_requests_table)
+                .where(
+                    organization_link_requests_table.c.handled_by_supervisor_email
+                    == email_hash
+                )
+                .values(handled_by_supervisor_email=normalized_email)
+            ).rowcount
+            or 0,
+        }
+        if admin is not None:
+            details = ", ".join(["typ=foretagskonto", f"antal={sum(summary.values())}", *audit_targets])
+            log_admin_action(admin, "kompletterade e-posthash", details, conn=conn)
 
     logger.info("Admin kompletterade e-posthash för företagskonto")
     return True, summary, None
@@ -904,16 +967,20 @@ def get_pending_user_personnummer_hash(
 def admin_update_user_account(
     personnummer: str, email: str, username: str
 ) -> tuple[bool, dict[str, int] | None, str | None]:
-    # Update user or pending user record by personnummer.
+    return update_private_account_by_hash(_hash_personnummer(personnummer), email, username)
+
+
+def update_private_account_by_hash(
+    pnr_hash: str, email: str, username: str, *, admin: str | None = None,
+) -> tuple[bool, dict[str, int] | None, str | None]:
     from functions.internal_activation import has_internal_activation, queue_activation
 
-    pnr_hash = _hash_personnummer(personnummer)
     normalized_email = normalize_email(email)
     email_values = email_lookup_values(normalized_email)
-    with get_engine().begin() as conn:
+    with pdf_write_transaction() as conn:
         lock_private_account_writes(conn, pnr_hash)
         user_row = conn.execute(
-            select(users_table.c.email).where(users_table.c.personnummer == pnr_hash)
+            select(users_table.c.id, users_table.c.email).where(users_table.c.personnummer == pnr_hash)
         ).first()
         pending_row = conn.execute(
             select(pending_users_table.c.id, pending_users_table.c.email).where(
@@ -966,6 +1033,10 @@ def admin_update_user_account(
             normalized_email,
             conn=conn,
         )
+        if admin:
+            record = user_row or pending_row
+            state = "aktiv" if user_row else "vantande"
+            log_admin_action(admin, "uppdaterade standardkonto", f"konto={state}:{record.id}", conn=conn)
 
     logger.info(
         "Admin uppdaterade konto för %s",

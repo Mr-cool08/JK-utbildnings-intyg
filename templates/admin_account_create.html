@@ -1,0 +1,17 @@
+{% extends 'admin_base.html' %}
+{% block title %}Skapa standardkonto{% endblock %}
+{% block content %}
+<a class="admin-back" href="{{ url_for('admin.admin_accounts', lista=list_reference) }}">Tillbaka till standardkonton</a>
+<h1>Skapa standardkonto</h1>
+<form method="post" class="panel admin-form" autocomplete="off">
+  <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+  {% if error %}<p role="alert" class="admin-feedback admin-feedback-error">{{ error }}</p>{% endif %}
+  <label>Namn <input name="namn" value="{{ name or '' }}" maxlength="160" required></label>
+  <label>E-post <input name="epost" type="email" value="{{ email or '' }}" maxlength="254" required></label>
+  <label>Personnummer <input name="personnummer" inputmode="numeric" maxlength="13" spellcheck="false" required aria-describedby="new-account-number-format"></label>
+  <small id="new-account-number-format">Ange personnumret med fyra siffror för födelseåret.</small>
+  <label class="admin-check"><input type="checkbox" name="skicka" value="ja" checked> Skicka aktiveringsmejl</label>
+  <button class="btn" type="submit">Skapa konto</button>
+</form>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

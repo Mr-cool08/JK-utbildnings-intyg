@@ -1,0 +1,24 @@
+{% extends 'admin_base.html' %}
+{% block title %}Inställningar{% endblock %}
+{% block content %}
+<header class="admin-page-header"><h1>Inställningar</h1></header>
+<section class="panel" aria-labelledby="support-settings">
+  <h2 id="support-settings">Supportadress</h2>
+  <p>Adressen används som kontaktväg på webbplatsen och i relevanta e-postmeddelanden.</p>
+  {% if error %}<p role="alert" class="admin-feedback admin-feedback-error">{{ error }}</p>{% endif %}
+  <form method="post" class="admin-form">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <label>E-postadress <input name="support_email" type="email" value="{{ address }}" maxlength="254" required></label>
+    <button class="btn">Spara supportadress</button>
+  </form>
+</section>
+<section class="panel" aria-labelledby="other-settings">
+  <h2 id="other-settings">Verksamhetsinställningar</h2>
+  <ul>
+    {% if admin_has_route('admin.admin_administrators') %}<li><a href="{{ url_for('admin.admin_administrators') }}">Hantera administratörskonton</a></li>{% endif %}
+    <li><a href="{{ url_for('admin.admin_categories') }}">Intygskategorier</a></li>
+    {% if admin_has_route('admin.admin_reminders') %}<li><a href="{{ url_for('admin.admin_reminders') }}">Giltighetspåminnelser</a></li>{% endif %}
+  </ul>
+</section>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

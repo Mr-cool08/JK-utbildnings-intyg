@@ -15,7 +15,7 @@
   const supervisorOverviewCard = document.getElementById('supervisorOverviewCard');
   const supervisorOverviewBody = document.getElementById('supervisorOverviewBody');
   const supervisorOverviewTitle = document.getElementById('supervisorOverviewTitle');
-  const csrfToken = document.querySelector('[data-csrf-token]')?.dataset.csrfToken || '';
+  const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || '';
   let currentOverviewOrgnr = '';
 
   function setMessageElement(element, text, isError) {
@@ -31,7 +31,7 @@
     try {
       await fetch('/admin/api/klientlogg', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
         body: JSON.stringify(payload)
       });
     } catch {
@@ -83,7 +83,7 @@
       try {
         const res = await fetch('/admin/api/foretagskonto/skapa', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
           body: JSON.stringify(payload),
         });
         const data = await parseJsonResponse(res, 'Skapade företagskonto');
@@ -119,7 +119,7 @@
       try {
         const res = await fetch('/admin/api/foretagskonto/koppla', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
           body: JSON.stringify(payload),
         });
         const data = await parseJsonResponse(res, 'Skapade koppling');
@@ -358,7 +358,7 @@
       try {
         const res = await fetch('/admin/api/foretagskonto/oversikt', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
           body: JSON.stringify({ orgnr }),
         });
         const data = await parseJsonResponse(res, 'Hämtade kopplingar');

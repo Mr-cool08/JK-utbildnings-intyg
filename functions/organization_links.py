@@ -7,6 +7,7 @@ from typing import Any, Callable
 from sqlalchemy import Connection, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
+from functions.companies import lock_supervisor_account_writes
 from functions.database import (
     companies_table,
     company_users_table,
@@ -14,6 +15,7 @@ from functions.database import (
     organization_link_requests_table,
     pending_users_table,
     supervisor_connections_table,
+    supervisors_table,
     users_table,
 )
 from functions.hashing import (
@@ -41,6 +43,27 @@ def _email_reference_values(value: str) -> tuple[str, ...]:
     if _is_valid_hash(reference):
         return (reference,)
     return email_lookup_values(reference)
+
+
+def _supervisor_can_handle_organization(conn: Connection, email: str, orgnr: str) -> bool:
+    lock_supervisor_account_writes(conn, email)
+    references = set(_email_reference_values(email))
+    active = conn.scalar(select(supervisors_table.c.id).where(
+        supervisors_table.c.email.in_(references), supervisors_table.c.blocked.is_(False),
+    ))
+    if active is None:
+        return False
+    company_emails = conn.scalars(select(company_users_table.c.email).join(
+        companies_table, company_users_table.c.company_id == companies_table.c.id,
+    ).where(companies_table.c.orgnr == orgnr, company_users_table.c.role == "foretagskonto"))
+    for company_email in company_emails:
+        try:
+            aliases = _email_reference_values(company_email)
+        except ValueError:
+            continue
+        if references.intersection(aliases):
+            return True
+    return False
 
 
 def register_standard_account(
@@ -108,6 +131,7 @@ def register_standard_account(
                 "user_email": normalized_email,
                 "status": "pending",
                 "handled_by_supervisor_email": None,
+                "handled_by_admin": None,
                 "handled_at": None,
             }
             organization_request_insert_values = {
@@ -235,6 +259,8 @@ def approve_organization_link_request(
     request_id: int,
     supervisor_email_hash: str,
     orgnr: str,
+    *,
+    require_current_membership: bool = False,
 ) -> tuple[bool, dict[str, str] | None, str]:
     # Godkänn en org-förfrågan och skapa kopplingen direkt.
     try:
@@ -262,6 +288,11 @@ def approve_organization_link_request(
             return False, None, "missing_request"
         if request_row.status != "pending":
             return False, None, "handled_request"
+        lock_private_account_writes(conn, request_row.user_personnummer)
+        if require_current_membership and not _supervisor_can_handle_organization(
+            conn, supervisor_email_reference, normalized_orgnr
+        ):
+            return False, None, "invalid_supervisor"
         account_exists = conn.execute(
             select(users_table.c.id)
             .where(users_table.c.personnummer == request_row.user_personnummer)
@@ -274,6 +305,20 @@ def approve_organization_link_request(
         if not account_exists:
             return False, None, "missing_user"
 
+        decision = conn.execute(
+            update(organization_link_requests_table)
+            .where(
+                organization_link_requests_table.c.id == request_row.id,
+                organization_link_requests_table.c.status == "pending",
+            )
+            .values(
+                status="approved",
+                handled_by_supervisor_email=supervisor_email_reference,
+                handled_at=func.now(),
+            )
+        )
+        if not decision.rowcount:
+            return False, None, "handled_request"
         existing_connection = conn.execute(
             select(supervisor_connections_table.c.id).where(
                 supervisor_connections_table.c.supervisor_email.in_(supervisor_email_values),
@@ -288,16 +333,6 @@ def approve_organization_link_request(
                     created_at=func.now(),
                 )
             )
-
-        conn.execute(
-            update(organization_link_requests_table)
-            .where(organization_link_requests_table.c.id == request_row.id)
-            .values(
-                status="approved",
-                handled_by_supervisor_email=supervisor_email_reference,
-                handled_at=func.now(),
-            )
-        )
 
     return (
         True,
@@ -316,6 +351,8 @@ def reject_organization_link_request(
     request_id: int,
     supervisor_email_hash: str,
     orgnr: str,
+    *,
+    require_current_membership: bool = False,
 ) -> tuple[bool, dict[str, str] | None, str]:
     # Avslå en org-förfrågan.
     try:
@@ -343,15 +380,25 @@ def reject_organization_link_request(
         if request_row.status != "pending":
             return False, None, "handled_request"
 
-        conn.execute(
+        lock_private_account_writes(conn, request_row.user_personnummer)
+        if require_current_membership and not _supervisor_can_handle_organization(
+            conn, supervisor_email_reference, normalized_orgnr
+        ):
+            return False, None, "invalid_supervisor"
+        decision = conn.execute(
             update(organization_link_requests_table)
-            .where(organization_link_requests_table.c.id == request_row.id)
+            .where(
+                organization_link_requests_table.c.id == request_row.id,
+                organization_link_requests_table.c.status == "pending",
+            )
             .values(
                 status="rejected",
                 handled_by_supervisor_email=supervisor_email_reference,
                 handled_at=func.now(),
             )
         )
+        if not decision.rowcount:
+            return False, None, "handled_request"
 
     return (
         True,
@@ -382,20 +429,22 @@ def delete_organization_link_requests_for_user(personnummer_hash: str) -> int:
 def update_organization_request_contact_details(
     personnummer_hash: str,
     user_name: str,
-    user_email: str,
+    user_email: str | None,
     conn: Connection | None = None,
 ) -> int:
     # Uppdatera namn och e-post i öppna org-förfrågningar för användaren.
     if not _is_valid_hash(personnummer_hash):
         return 0
-    normalized_email = normalize_email(user_email)
+    fields = {"user_name": user_name}
+    if user_email is not None:
+        fields["user_email"] = normalize_email(user_email)
     statement = (
         update(organization_link_requests_table)
         .where(
             organization_link_requests_table.c.user_personnummer == personnummer_hash,
             organization_link_requests_table.c.status == "pending",
         )
-        .values(user_name=user_name, user_email=normalized_email)
+        .values(**fields)
     )
     if conn is not None:
         result = conn.execute(statement)

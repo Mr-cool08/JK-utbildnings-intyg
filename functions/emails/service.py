@@ -26,6 +26,7 @@ from typing import Any, Mapping, Sequence
 from urllib.parse import urljoin
 
 from config_loader import load_environment
+from functions.business_settings import DEFAULT_SUPPORT_EMAIL, get_support_email
 from functions.logging import configure_module_logger, mask_hash
 
 import functions
@@ -36,7 +37,7 @@ logger.setLevel(logging.INFO)
 
 load_environment()
 
-SUPPORT_EMAIL = "support@utbildningsintyg.se"
+SUPPORT_EMAIL = DEFAULT_SUPPORT_EMAIL
 SMTP_CONNECT_MAX_ATTEMPTS = 3
 
 
@@ -272,7 +273,7 @@ def send_email(
     html_body: str,
     attachments: Sequence[tuple[str, bytes]] | None = None,
     attachment_content_ids: Sequence[str] | None = None,
-) -> None:
+) -> bool:
     """Create an ``EmailMessage`` and send it to ``recipient_email``."""
 
     normalized_email = normalize_valid_email(recipient_email)
@@ -291,7 +292,7 @@ def send_email(
 
     if should_disable_email_sending():
         logger.info("E-postutskick är avstängt i aktuell miljö; hoppar över sändning")
-        return
+        return False
 
     settings = load_smtp_settings()
     logger.debug(
@@ -328,6 +329,7 @@ def send_email(
 
     send_email_message(msg, normalized_email, settings)
     logger.info("E-post med ämne '%s' skickad till %s", subject, recipient_mask)
+    return True
 
 
 def format_email_html(
@@ -446,7 +448,7 @@ def send_account_deletion_email(to_email: str, username: str | None = None) -> N
         "<p>Hej,</p>"
         f"<p>Vi vill informera dig om att {display_name} hos utbildningsintyg.se har raderats.</p>"
         "<p>Om detta inte stämmer, kontakta vår support på "
-        f"<a href='mailto:{SUPPORT_EMAIL}'>{SUPPORT_EMAIL}</a>.</p>"
+        f"<a href='mailto:{escape(get_support_email(), quote=True)}'>{escape(get_support_email())}</a>.</p>"
         "<p>Tack för att du har använt utbildningsintyg.se.</p>"
     )
 
@@ -499,7 +501,7 @@ def send_certificate_expiry_summary_email(
     expiring_certificates: Sequence[dict[str, str]],
     *,
     months: int = 6,
-) -> None:
+) -> bool:
     """Skicka samlingsmejl om intyg som snart går ut till ett privatkonto."""
 
     safe_name = escape((recipient_name or "").strip() or "där")
@@ -525,7 +527,7 @@ def send_certificate_expiry_summary_email(
         content,
         accent_color="#b45309",
     )
-    send_email(to_email, "Intyg som snart går ut", body)
+    return send_email(to_email, "Intyg som snart går ut", body)
 
 
 def send_supervisor_expiry_summary_email(
@@ -534,7 +536,7 @@ def send_supervisor_expiry_summary_email(
     expiring_by_user: Sequence[dict[str, Any]],
     *,
     months: int = 6,
-) -> None:
+) -> bool:
     """Skicka samlingsmejl om intyg som snart går ut till ett företagskonto."""
 
     safe_company = escape((company_name or "").strip() or "företagskontot")
@@ -568,7 +570,7 @@ def send_supervisor_expiry_summary_email(
         content,
         accent_color="#0f766e",
     )
-    send_email(
+    return send_email(
         to_email,
         "Intyg för anslutna konton som snart går ut",
         body,
@@ -678,7 +680,7 @@ def send_application_rejection_email(to_email: str, company_name: str, reason: s
         "<p><strong>Motivering:</strong></p>"
         f"<p style='background-color:#fef2f2;border-left:4px solid #ef4444;padding:12px 14px;border-radius:6px;margin-top:6px;'>"
         f"{safe_reason}</p>"
-        f"<p>Har du frågor är du välkommen att kontakta oss på {SUPPORT_EMAIL}.</p>"
+        f"<p>Har du frågor är du välkommen att kontakta oss på {escape(get_support_email())}.</p>"
         "<p>Vänliga hälsningar<br>utbildningsintyg.se</p>"
     )
     body = format_email_html("Din ansökan blev avslagen", content, accent_color="#ff0000")
@@ -696,6 +698,6 @@ def new_application_email_to_support(account_type) -> None:
         "<p>Vänliga hälsningar<br>utbildningsintyg.se</p>"
     )
     body = format_email_html("Ny ansökan om konto", content, accent_color="#2563eb")
-    send_email(SUPPORT_EMAIL, subject, body)
+    send_email(get_support_email(), subject, body)
     logger.info("Support har informerats om en ny ansökan för %s", account_type)
 # © 2026 Liam Suorsa. All rights reserved.

@@ -119,8 +119,6 @@ from functions.supervisors import (
     verify_supervisor_credentials,
 )
 from functions.table_admin import (
-    create_table_row,
-    delete_table_row,
     fetch_table_rows,
     get_table_schema,
     update_table_row,
@@ -183,9 +181,7 @@ __all__ = [
     "create_supervisor_password_reset_token",
     "create_engine",
     "create_supervisor_link_request",
-    "create_table_row",
     "count_user_pdfs",
-    "delete_table_row",
     "delete_user_pdf",
     "DEMO_PDF_DEFINITIONS",
     "email_lookup_values",
