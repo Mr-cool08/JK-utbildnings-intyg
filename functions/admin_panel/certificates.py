@@ -165,6 +165,8 @@ def admin_certificates():
             "sortering",
             "uppladdat_fran",
             "uppladdat_till",
+            "giltighet_fran",
+            "giltighet_till",
             "konto",
             "kontostatus",
             "kalla",
@@ -186,6 +188,10 @@ def admin_certificates():
         upper = _date(filters["uppladdat_till"])
         if lower and upper and lower > upper:
             raise CertificateInputError("Från-datum får inte vara senare än till-datum.")
+        expiry_from = _date(filters["giltighet_fran"])
+        expiry_through = _date(filters["giltighet_till"])
+        if expiry_from and expiry_through and expiry_from > expiry_through:
+            raise CertificateInputError("Slutdatum från får inte vara senare än slutdatum till.")
         if filters["konto"]:
             _positive_id(filters["konto"])
             if filters["kontostatus"] not in {"aktiv", "vantande"}:

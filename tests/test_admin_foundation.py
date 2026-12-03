@@ -82,4 +82,24 @@ def test_admin_rejects_non_object_json(empty_db, body):
         assert response.get_json()["message"] == "Ogiltig begäran."
 
 
+@pytest.mark.parametrize("path, payload, message", [
+    ("/admin/api/oversikt", {"personnummer": 42}, "Ange personnummer som text."),
+    ("/admin/api/radera-konto", {"bekrafta": True, "email": ["test@example.test"]},
+     "Ange kontouppgifterna som text."),
+    ("/admin/api/epost-hashar/komplettera", {"reference_type": {"type": "test"}},
+     "Ange referensen och e-postadressen som text."),
+    ("/admin/api/konton/uppdatera", {"username": True}, "Ange kontouppgifterna som text."),
+    ("/admin/api/konton/losenord-status", {"email": 42},
+     "Ange personnummer och e-postadress som text."),
+])
+def test_legacy_admin_account_actions_validate_text_fields(empty_db, path, payload, message):
+    with app.test_client() as client:
+        with client.session_transaction() as browser_session:
+            bind_test_admin_session(browser_session)
+            browser_session["csrf_token"] = "test-csrf"
+        response = client.post(path, json=payload, headers={"X-CSRF-Token": "test-csrf"})
+    assert response.status_code == 400
+    assert response.get_json() == {"status": "error", "message": message}
+
+
 # Copyright (c) Liam Suorsa and Mika Suorsa

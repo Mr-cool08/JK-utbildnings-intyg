@@ -38,7 +38,7 @@ _RECOVERY_FORM = "/login_admin/aterstallning"
 _CHOOSE_PASSWORD = "/login_admin/aterstallning/valj-losenord"
 
 
-def _insert_account(conn, username, email):
+def _insert_account(conn, username, email, *, active=True):
     display = f"Testadministratör {username}"
     version = new_admin_session_version()
     result = conn.execute(
@@ -47,6 +47,7 @@ def _insert_account(conn, username, email):
             display_name=display,
             username_key=normalize_admin_username(username),
             email=email,
+            active=active,
             session_version=version,
             password_hash=hash_password(_OLD_PASSWORD),
         )
@@ -127,6 +128,7 @@ def test_admin_issued_reset_is_csrf_protected_and_redemption_is_audited(empty_db
         assert stored.token_hash == digest and stored.session_version == target.session_version
         assert conn.scalar(select(admin_mail_attempts_table.c.state)) == "accepterat_av_smtp"
 
+    original_csrf = _csrf(issuer_client)
     opened = issuer_client.get(urlsplit(link).path)
     assert opened.status_code == 303 and opened.headers["Location"] == _CHOOSE_PASSWORD
     assert opened.headers["Referrer-Policy"] == "no-referrer"
@@ -137,6 +139,24 @@ def test_admin_issued_reset_is_csrf_protected_and_redemption_is_audited(empty_db
     assert "no-store" in form.headers["Cache-Control"]
     passwords = {"password": _NEW_PASSWORD, "confirm_password": _NEW_PASSWORD}
     assert issuer_client.post(_CHOOSE_PASSWORD, data=passwords).status_code == 400
+    assert _csrf(issuer_client) != original_csrf
+    assert issuer_client.post(
+        _CHOOSE_PASSWORD, headers=original_csrf, data=passwords,
+    ).status_code == 400
+
+    for invalid, message in (
+        ({**passwords, "confirm_password": _OLD_PASSWORD}, "Lösenorden måste vara lika"),
+        ({"password": "för kort", "confirm_password": "för kort"}, "Lösenordet ska vara mellan"),
+    ):
+        rejected = issuer_client.post(_CHOOSE_PASSWORD, headers=_csrf(issuer_client), data=invalid)
+        assert rejected.status_code == 400 and message in rejected.text
+        assert issuer_client.get(_CHOOSE_PASSWORD).status_code == 200
+    with empty_db.connect() as conn:
+        assert conn.scalar(select(admin_password_resets_table.c.used_at)) is None
+        assert conn.scalar(select(admin_accounts_table.c.session_version).where(
+            admin_accounts_table.c.id == target.id,
+        )) == target.session_version
+
     result = issuer_client.post(_CHOOSE_PASSWORD, headers=_csrf(issuer_client), data=passwords)
     assert result.status_code == 303 and result.headers["Location"] == "/login_admin"
     assert owner_client.get("/admin").headers["Location"] == "/login_admin"
@@ -156,6 +176,59 @@ def test_admin_issued_reset_is_csrf_protected_and_redemption_is_audited(empty_db
     another_browser = _client()
     another_browser.get(urlsplit(link).path)
     assert another_browser.get(_CHOOSE_PASSWORD).status_code == 400
+
+
+@pytest.mark.parametrize(("email", "active", "message"), [
+    (None, True, "Kontot behöver en giltig e-postadress för återställning."),
+    ("mottagare@example.invalid", False,
+     "Återställning kan bara skickas till ett aktivt administratörskonto."),
+])
+def test_recovery_requires_an_active_account_with_email(empty_db, monkeypatch, email, active, message):
+    sent = _fake_mail(monkeypatch)
+    with empty_db.begin() as conn:
+        issuer = _insert_account(conn, "utfärdare", "utfardare@example.invalid")
+        target = _insert_account(conn, "mottagare", email, active=active)
+    client = _client(issuer)
+    response = client.post(
+        _reset_for(target), headers=_csrf(client), data={"bekrafta": "ja"}, follow_redirects=True,
+    )
+
+    assert response.status_code == 200 and message in response.text
+    assert not sent
+    with empty_db.connect() as conn:
+        assert not conn.execute(select(admin_password_resets_table.c.id)).all()
+        assert not conn.execute(select(admin_mail_attempts_table.c.id)).all()
+        assert not conn.execute(select(admin_audit_log_table.c.id)).all()
+
+
+def test_audit_filters_recovery_by_its_target_after_profile_change(empty_db, monkeypatch):
+    sent = _fake_mail(monkeypatch)
+    with empty_db.begin() as conn:
+        issuer = _insert_account(conn, "utfärdare", "utfardare@example.invalid")
+        target = _insert_account(conn, "mottagare", "mottagare@example.invalid")
+    recovery.request_admin_password_recovery(target.id, issuer)
+    token = _recovery_link(sent).rsplit("/", 1)[-1]
+    proof = recovery.open_admin_recovery_link(token)
+    assert proof is not None and recovery.redeem_admin_password_recovery(proof, _NEW_PASSWORD)
+    profile = get_administrator(target.id)
+    assert profile is not None
+    update_administrator(
+        target.id, expected_revision=profile.revision, username="nytt-kontonamn",
+        display_name="Nytt visningsnamn", email=profile.email, actor=issuer,
+    )
+
+    client = _client(issuer)
+    filtered = client.post(
+        "/admin/revisionshistorik", headers=_csrf(client), data={"post": str(target.id)},
+    )
+    assert filtered.status_code == 200 and token not in filtered.text
+    for action, actor in (
+        ("begärde återställning av administratörslösenord", issuer),
+        ("återställde administratörslösenord", target),
+    ):
+        row = next((row for row in filtered.text.split("</tr>") if action in row), "")
+        assert actor.display_name in row
+        assert re.search(rf"<td\b[^>]*>\s*{target.id}\s*</td>", row)
 
 
 def test_public_recovery_responses_do_not_wait_for_smtp_or_reveal_account(empty_db, monkeypatch):

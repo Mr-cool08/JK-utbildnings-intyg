@@ -1,11 +1,14 @@
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import delete, func, select, update
 
 from app import app
+from functions import requests as request_limits
 from functions.admin_authentication import authenticate_admin_account, record_admin_login
+from functions.admin_panel import http as admin_http
 from functions.database import admin_accounts_table, admin_audit_log_table
 from functions.hashing import verify_password
 
@@ -53,6 +56,68 @@ def test_existing_credentials_migrate_once_and_identify_its_actor(empty_db, monk
     assert _login(app.test_client()).status_code == 302
     with empty_db.connect() as conn:
         assert conn.scalar(select(func.count()).select_from(admin_accounts_table)) == 1
+
+
+def test_missing_bootstrap_configuration_leaves_database_ready_for_setup(empty_db, monkeypatch):
+    client = app.test_client()
+    with monkeypatch.context() as environment:
+        environment.delenv("admin_password")
+        response = _login(client)
+
+    assert response.status_code == 503
+    assert "Administratörsinloggningen är inte tillgänglig." in response.text
+    assert client.get("/admin").headers["Location"] == "/login_admin"
+    with empty_db.connect() as conn:
+        assert conn.scalar(select(func.count()).select_from(admin_accounts_table)) == 0
+        assert conn.scalar(select(func.count()).select_from(admin_audit_log_table)) == 0
+
+    assert _login(client).status_code == 302
+    assert client.get("/admin").status_code == 200
+
+
+def test_admin_login_limit_precedes_bootstrap_and_recovers_after_window(empty_db, monkeypatch):
+    clock = SimpleNamespace(now=1_000.0)
+    monkeypatch.setattr(request_limits, "time", SimpleNamespace(time=lambda: clock.now))
+    monkeypatch.setattr(request_limits, "_public_form_attempts", {})
+    monkeypatch.setattr(request_limits, "_last_cleanup", 0.0)
+    client = app.test_client()
+
+    for _ in range(request_limits._PUBLIC_FORM_LIMIT):
+        assert _login(client, password="syntetiskt-fel").status_code == 401
+    limited = _login(client)
+    assert limited.status_code == 429
+    assert "För många inloggningsförsök" in limited.text
+    assert client.get("/admin").headers["Location"] == "/login_admin"
+    with empty_db.connect() as conn:
+        assert conn.scalar(select(func.count()).select_from(admin_accounts_table)) == 0
+        assert conn.scalar(select(func.count()).select_from(admin_audit_log_table)) == 0
+
+    clock.now += request_limits._PUBLIC_FORM_WINDOW + 1
+    assert _login(client).status_code == 302
+    assert client.get("/admin").status_code == 200
+
+
+def test_admin_session_expiry_revokes_access_to_audit_even_after_read(empty_db, monkeypatch):
+    client = app.test_client()
+    assert _login(client).status_code == 302
+    with client.session_transaction() as browser:
+        issued = browser["admin_login_time"]
+        csrf = browser["csrf_token"]
+    clock = SimpleNamespace(now=issued + 12 * 60 * 60)
+    monkeypatch.setattr(admin_http, "time", SimpleNamespace(time=lambda: clock.now))
+
+    audit_path = "/admin/revisionshistorik"
+    audit = client.get(audit_path)
+    assert audit.status_code == 200 and "loggade in som administratör" in audit.text
+    with client.session_transaction() as browser:
+        assert browser["admin_login_time"] == issued
+
+    clock.now += 1
+    expired = client.post(audit_path, data={"csrf_token": csrf})
+    assert expired.status_code == 302 and expired.headers["Location"] == "/login_admin"
+    assert "loggade in som administratör" not in expired.text
+    with client.session_transaction() as browser:
+        assert not {"admin_id", "admin_session_version", "admin_login_time"} & browser.keys()
 
 
 @pytest.mark.parametrize("database_fixture", ["empty_db", "postgres_admin_db"])

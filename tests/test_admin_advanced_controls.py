@@ -11,6 +11,7 @@ import functions
 from app import app
 from course_categories import COURSE_CATEGORIES
 from functions import table_admin
+from functions.admin_panel import advanced
 from functions.database import organization_link_requests_table
 
 
@@ -28,6 +29,27 @@ def _company(engine, name="Exempelbolaget", orgnr="5561234567"):
         return conn.execute(
             functions.companies_table.insert().values(name=name, orgnr=orgnr)
         ).inserted_primary_key[0]
+
+
+@pytest.mark.parametrize("operation, method, suffix, message", [
+    ("fetch_table_rows", "GET", "", "Kunde inte läsa poster. Försök igen."),
+    ("update_table_row", "PUT", "/1", "Det gick inte att spara posten. Försök igen."),
+])
+def test_advanced_hides_unexpected_internal_errors(
+    advanced_client, monkeypatch, operation, method, suffix, message,
+):
+    def fail_service(*args, **kwargs):
+        raise ValueError("Syntetisk intern feldetalj")
+
+    monkeypatch.setattr(advanced, operation, fail_service)
+    response = advanced_client.open(
+        f"/admin/advanced/api/rows/companies{suffix}",
+        method=method,
+        json={"revision": "0" * 64, "values": {"name": "Testbolag"}},
+        headers={"X-CSRF-Token": "test-token"},
+    )
+    assert response.status_code == 503
+    assert response.get_json() == {"status": "error", "message": message}
 
 
 def test_advanced_search_and_writes_require_csrf_and_validate_filters(advanced_client, empty_db):

@@ -6,6 +6,7 @@ from flask import Response, jsonify, redirect, render_template, request, session
 from sqlalchemy.exc import SQLAlchemyError
 
 from functions.table_admin import (
+    AdvancedInputError,
     StaleTableRow,
     UnknownAdvancedTable,
     fetch_table_rows,
@@ -68,9 +69,9 @@ def admin_advanced_rows(table_name: str):
         )
     except UnknownAdvancedTable as exc:
         return _error(str(exc), 404)
-    except ValueError as exc:
+    except AdvancedInputError as exc:
         return _error(str(exc), 400)
-    except SQLAlchemyError as exc:
+    except (ValueError, SQLAlchemyError) as exc:
         logger.error("Kunde inte läsa tabellposter i Avancerat (%s).", type(exc).__name__)
         return _error("Kunde inte läsa poster. Försök igen.", 503)
     return jsonify(
@@ -98,9 +99,9 @@ def admin_advanced_update(table_name: str, row_id: int):
         return _error(str(exc), 404)
     except StaleTableRow as exc:
         return _error(str(exc), 409)
-    except ValueError as exc:
+    except AdvancedInputError as exc:
         return _error(str(exc), 400)
-    except SQLAlchemyError as exc:
+    except (ValueError, SQLAlchemyError) as exc:
         logger.error("Kunde inte spara en tabellpost i Avancerat (%s).", type(exc).__name__)
         return _error("Det gick inte att spara posten. Försök igen.", 503)
     if row is None:

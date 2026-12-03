@@ -405,7 +405,8 @@ _INVOICING_ACTIVATION_STATUSES = {
 
 def _csv_text(value: str | None) -> str:
     text = value or ""
-    if text.startswith(("\t", "\r", "\n")) or text.lstrip().startswith(("=", "+", "-", "@")):
+    formula_starters = ("=", "+", "-", "@", "＝", "＋", "－", "＠")
+    if text.startswith(("\t", "\r", "\n")) or text.lstrip().startswith(formula_starters):
         return "'" + text
     return text
 

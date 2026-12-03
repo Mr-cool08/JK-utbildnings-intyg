@@ -217,8 +217,9 @@ def test_company_membership_repair_requires_remediating_existing_data_access(emp
 
 
 @pytest.mark.parametrize("method", ["GET", "POST"])
-def test_invoicing_export_counts_users_once_and_prevents_formulas(empty_db, method):
-    company_id = _company(name="=Testbolag")
+@pytest.mark.parametrize("company_name", ["=Testbolag", "＝Testbolag"])
+def test_invoicing_export_counts_users_once_and_prevents_formulas(empty_db, method, company_name):
+    company_id = _company(name=company_name)
     first = _account(company_id)
     _account(company_id, SECOND_EMAIL, activate=False)
     user_id, identity = _add_standard_user(empty_db)
@@ -239,7 +240,7 @@ def test_invoicing_export_counts_users_once_and_prevents_formulas(empty_db, meth
     assert export.status_code == 200
     assert export.mimetype == "text/csv"
     rows = list(csv.DictReader(io.StringIO(export.data.decode("utf-8-sig")), delimiter=";"))
-    assert rows[0]["Företag"] == "'=Testbolag"
+    assert rows[0]["Företag"] == "'" + company_name
     assert rows[0]["Företagskonton"] == "2"
     assert rows[0]["Unika kopplade användare"] == "1"
     assert rows[0]["Aktivt"] == "1"

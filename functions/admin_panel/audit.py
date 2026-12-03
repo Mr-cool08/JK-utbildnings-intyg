@@ -27,6 +27,7 @@ _REF_FIELDS = (
     "id",
     "admin_account_id",
     "administratorskonto",
+    "administratörskonto",
     "administratör_id",
     "ansokan",
     "application_id",

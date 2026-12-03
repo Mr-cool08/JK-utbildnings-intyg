@@ -94,6 +94,10 @@ class StaleTableRow(ValueError):
     pass
 
 
+class AdvancedInputError(ValueError):
+    pass
+
+
 def list_advanced_tables() -> dict[str, str]:
     return {name: view.label for name, view in _VIEWS.items()}
 
@@ -154,13 +158,13 @@ def fetch_table_rows(
 ) -> tuple[list[dict[str, Any]], bool]:
     view = _get_view(table_name)
     if type(limit) is not int or not 1 <= limit <= 100:
-        raise ValueError("Ange mellan 1 och 100 poster per sida.")
+        raise AdvancedInputError("Ange mellan 1 och 100 poster per sida.")
     if type(page) is not int or not 1 <= page <= _MAX_ID:
-        raise ValueError("Ange ett giltigt sidnummer.")
+        raise AdvancedInputError("Ange ett giltigt sidnummer.")
     if not isinstance(sort, str) or sort not in view.fields or direction not in ("asc", "desc"):
-        raise ValueError("Ogiltig sortering.")
+        raise AdvancedInputError("Ogiltig sortering.")
     if not isinstance(search, str) or len(search) > 200 or "\0" in search:
-        raise ValueError("Sökningen måste vara text med högst 200 tecken.")
+        raise AdvancedInputError("Sökningen måste vara text med högst 200 tecken.")
 
     columns = [view.table.c[name] for name in view.fields]
     stmt = select(*columns)
@@ -190,9 +194,9 @@ def fetch_table_rows(
 
 def _prepare_values(view: _TableView, values: object) -> dict[str, Any]:
     if not isinstance(values, dict) or not values:
-        raise ValueError("Ange minst ett fält att uppdatera.")
+        raise AdvancedInputError("Ange minst ett fält att uppdatera.")
     if any(name not in view.fields or not view.fields[name].editable for name in values):
-        raise ValueError("Ett eller flera fält får inte ändras här.")
+        raise AdvancedInputError("Ett eller flera fält får inte ändras här.")
 
     prepared: dict[str, Any] = {}
     for name, value in values.items():
@@ -202,7 +206,7 @@ def _prepare_values(view: _TableView, values: object) -> dict[str, Any]:
             prepared[name] = None
             continue
         if not isinstance(value, str) or "\0" in value:
-            raise ValueError(f"Ange text i fältet {field.label.lower()}.")
+            raise AdvancedInputError(f"Ange text i fältet {field.label.lower()}.")
         cleaned = value.strip()
         if isinstance(column.type, Date):
             try:
@@ -210,13 +214,13 @@ def _prepare_values(view: _TableView, values: object) -> dict[str, Any]:
                 if parsed_date.isoformat() != cleaned:
                     raise ValueError
             except ValueError:
-                raise ValueError("Ange giltighetsdatum som ÅÅÅÅ-MM-DD.") from None
+                raise AdvancedInputError("Ange giltighetsdatum som ÅÅÅÅ-MM-DD.") from None
             prepared[name] = parsed_date
             continue
         if field.max_length is not None and len(cleaned) > field.max_length:
-            raise ValueError(f"{field.label} får innehålla högst {field.max_length} tecken.")
+            raise AdvancedInputError(f"{field.label} får innehålla högst {field.max_length} tecken.")
         if name in ("name", "username") and not cleaned:
-            raise ValueError(f"Ange {field.label.lower()}.")
+            raise AdvancedInputError(f"Ange {field.label.lower()}.")
         prepared[name] = None if column.nullable and not cleaned else cleaned
     return prepared
 
@@ -231,7 +235,7 @@ def update_table_row(
 ) -> dict[str, Any] | None:
     view = _get_view(table_name)
     if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision):
-        raise ValueError("Välj posten från tabellen innan du sparar.")
+        raise AdvancedInputError("Välj posten från tabellen innan du sparar.")
     assignments = _prepare_values(view, values)
     if not 1 <= row_id <= _MAX_ID:
         return None
@@ -257,7 +261,7 @@ def update_table_row(
         previous = set(current["categories"].split(","))
         available = set(normalize_category_slugs(requested))
         if any(slug not in previous and slug not in available for slug in requested):
-            raise ValueError("Ange endast giltiga intygskategorier.")
+            raise AdvancedInputError("Ange endast giltiga intygskategorier.")
         assignments["categories"] = ",".join(dict.fromkeys(requested))
 
     changes = {name: value for name, value in assignments.items() if current[name] != value}

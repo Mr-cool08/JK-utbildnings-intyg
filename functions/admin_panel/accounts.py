@@ -45,6 +45,16 @@ _LIST_ORIGINS = (
 )
 
 
+def _account_text_fields(payload: dict, *names: str) -> tuple[str, ...] | None:
+    fields = []
+    for name in names:
+        value = payload.get(name)
+        if value is not None and not isinstance(value, str):
+            return None
+        fields.append((value or "").strip())
+    return tuple(fields)
+
+
 @blueprint.route("/admin/konton", methods=["GET", "POST"])
 def admin_accounts():  # pragma: no cover
     if request.args.get("verktyg") == "legacy":
@@ -262,7 +272,10 @@ def _send_private_reset(account: dict, admin_name: str) -> None:
 def admin_user_overview():  # pragma: no cover
     admin_name = _require_admin()
     payload = request.get_json(silent=True) or {}
-    personnummer = (payload.get("personnummer") or "").strip()
+    fields = _account_text_fields(payload, "personnummer")
+    if fields is None:
+        return _api_error_response("Ange personnummer som text.", 400)
+    (personnummer,) = fields
     if not personnummer:
         logger.debug("Admin overview without personnummer", extra={"admin": admin_name})
         return jsonify({"status": "error", "message": "Ange personnummer."}), 400
@@ -341,9 +354,10 @@ def admin_delete_account():  # pragma: no cover
     payload = request.get_json(silent=True) or {}
     if payload.get("bekrafta") is not True:
         return jsonify({"status": "error", "message": "Bekräfta att kontot ska raderas."}), 400
-    personnummer = (payload.get("personnummer") or "").strip()
-    personnummer_hash = (payload.get("personnummer_hash") or "").strip()
-    notify_email = (payload.get("email") or "").strip()
+    fields = _account_text_fields(payload, "personnummer", "personnummer_hash", "email")
+    if fields is None:
+        return _api_error_response("Ange kontouppgifterna som text.", 400)
+    personnummer, personnummer_hash, notify_email = fields
     if not personnummer:
         if not personnummer_hash:
             logger.debug(
@@ -439,10 +453,11 @@ def admin_complete_legacy_email_hash():  # pragma: no cover
         return jsonify({"status": "error", "message": "Ogiltig begäran."}), 400
     if not validate_csrf_token():
         return jsonify({"status": "error", "message": "Ogiltig CSRF-token."}), 400
-    reference_type = (payload.get("reference_type") or "").strip()
-    email_hash = (payload.get("email_hash") or "").strip()
-    email = (payload.get("email") or "").strip()
-    personnummer_hash = (payload.get("personnummer_hash") or "").strip() or None
+    fields = _account_text_fields(payload, "reference_type", "email_hash", "email", "personnummer_hash")
+    if fields is None:
+        return _api_error_response("Ange referensen och e-postadressen som text.", 400)
+    reference_type, email_hash, email, reference_identity = fields
+    personnummer_hash = reference_identity or None
     if not reference_type or not email_hash or not email:
         return jsonify({"status": "error", "message": "Välj referens och ange e-post."}), 400
 
@@ -493,9 +508,10 @@ def admin_update_account():  # pragma: no cover
     if not validate_csrf_token():
         return jsonify({"status": "error", "message": "Ogiltig CSRF-token."}), 400
     payload = request.get_json(silent=True) or {}
-    personnummer = (payload.get("personnummer") or "").strip()
-    email = (payload.get("email") or "").strip()
-    username = (payload.get("username") or "").strip()
+    fields = _account_text_fields(payload, "personnummer", "email", "username")
+    if fields is None:
+        return _api_error_response("Ange kontouppgifterna som text.", 400)
+    personnummer, email, username = fields
     if not personnummer or not email or not username:
         return jsonify({"status": "error", "message": "Fyll i personnummer, namn och e-post."}), 400
 
@@ -535,8 +551,10 @@ def admin_password_status():  # pragma: no cover
     if not validate_csrf_token():
         return jsonify({"status": "error", "message": "Ogiltig CSRF-token."}), 400
     payload = request.get_json(silent=True) or {}
-    personnummer = (payload.get("personnummer") or "").strip()
-    email = (payload.get("email") or "").strip()
+    fields = _account_text_fields(payload, "personnummer", "email")
+    if fields is None:
+        return _api_error_response("Ange personnummer och e-postadress som text.", 400)
+    personnummer, email = fields
 
     if not personnummer:
         logger.debug(

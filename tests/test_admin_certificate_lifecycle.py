@@ -90,6 +90,46 @@ def test_certificate_list_filters_and_paginates_on_server(empty_db):
     assert b"Gemensam kurs 00.pdf" not in direct.data
 
 
+def test_certificate_list_filters_by_inclusive_expiry_and_restores_range(empty_db):
+    certificate_ids = {}
+    for day in (4, 5, 6, 7):
+        certificate_ids[day] = functions.store_pdf_blob(
+            _owner(), f"Syntetisk giltighet {day}.pdf", CONTENT, [CATEGORY],
+            expires_on=date(2031, 12, day),
+        )
+    _pdf_id("Syntetisk giltighet utan slutdatum.pdf")
+    filters = {
+        "sok": "Syntetisk giltighet",
+        "giltighet_fran": "2031-12-05",
+        "giltighet_till": "2031-12-06",
+    }
+
+    with _client() as client:
+        listing = client.post("/admin/intyg", data=filters)
+        assert listing.status_code == 200
+        certificate_url = _link(certificate_ids[5])
+        target = re.search(
+            rf'href="({certificate_url}\?lista=([^"]+))"', listing.get_data(as_text=True)
+        )
+        assert target is not None
+        return_url = f"/admin/intyg?lista={target[2]}"
+        assert f'href="{return_url}"' in client.get(target[1]).get_data(as_text=True)
+        returned = client.get(return_url)
+        inverted = client.post("/admin/intyg", data={**filters, "giltighet_fran": "2031-12-07"})
+
+    assert returned.status_code == 200
+    html = returned.get_data(as_text=True)
+    assert 'name="giltighet_fran" value="2031-12-05"' in html
+    assert 'name="giltighet_till" value="2031-12-06"' in html
+    assert "Syntetisk giltighet 5.pdf" in html
+    assert "Syntetisk giltighet 6.pdf" in html
+    assert "Syntetisk giltighet 4.pdf" not in html
+    assert "Syntetisk giltighet 7.pdf" not in html
+    assert "Syntetisk giltighet utan slutdatum.pdf" not in html
+    assert inverted.status_code == 400
+    assert "Slutdatum från får inte vara senare än slutdatum till." in inverted.get_data(as_text=True)
+
+
 def test_certificate_list_filters_by_links_with_legacy_hashed_email(empty_db):
     matching = _pdf_id("Företagets intyg.pdf")
     other = _pdf_id("Annan mottagare.pdf", OTHER_PERSONNUMMER)

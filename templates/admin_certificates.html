@@ -43,7 +43,7 @@
         </select>
       </label>
     </div>
-    <details class="admin-detail"{% if filters.uppladdat_fran or filters.uppladdat_till or filters.kalla or filters.sortering %} open{% endif %}>
+    <details class="admin-detail"{% if filters.uppladdat_fran or filters.uppladdat_till or filters.giltighet_fran or filters.giltighet_till or filters.kalla or filters.sortering %} open{% endif %}>
       <summary>Datum, källa och sortering</summary>
       <div class="certificate-fields">
         <label class="admin-field">Uppladdat från
@@ -51,6 +51,12 @@
         </label>
         <label class="admin-field">Uppladdat till
           <input type="date" name="uppladdat_till" value="{{ filters.uppladdat_till }}">
+        </label>
+        <label class="admin-field">Slutdatum från
+          <input type="date" name="giltighet_fran" value="{{ filters.giltighet_fran }}">
+        </label>
+        <label class="admin-field">Slutdatum till
+          <input type="date" name="giltighet_till" value="{{ filters.giltighet_till }}">
         </label>
         <label class="admin-field">Källa
           <select name="kalla">
