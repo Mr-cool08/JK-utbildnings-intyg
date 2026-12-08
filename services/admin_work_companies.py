@@ -739,9 +739,10 @@ def _preserve_contact_access(
             company_email_reference_matches(conn, membership.email, refs),
         )
     )
-    portal_member = (
-        member_email is not None
-        and current_reference in _available_references(member_email.strip())
+    # En väntande inloggning behåller kontoreferensen vid aktivering.
+    # Aktiva äldre konton kan redan ha relationer knutna till sin referensfamilj.
+    portal_member = member_email is not None and (
+        active or current_reference in _available_references(member_email.strip())
     )
     effective_refs = _email_reference_values(current_reference) if portal_member else ()
     if all(ref in effective_refs for ref in (*refs, *request_refs)):
@@ -776,12 +777,18 @@ def _preserve_contact_access(
         .order_by(requests.id)
         .with_for_update()
     ).all()
-    if not active and portal_member:
-        # Godkännandeflödet kan använda en klartextförfrågan för att hitta
-        # det entydiga hashkontot när det har aktiverats.
+    if aliases and not active and portal_member:
+        # Kundens ägaruppslag väljer en exakt aktiv referens före ett verifierat alias.
+        active_email = supervisors_table.c.email
+        exact_active_refs = set(conn.scalars(
+            select(active_email).where(
+                active_email.in_({request.supervisor_email for request in aliases})
+            )
+        ))
         aliases = [
             request for request in aliases
             if not _is_valid_hash(request.user_personnummer)
+            or request.supervisor_email in exact_active_refs
             or current_reference not in _available_references(request.supervisor_email)
         ]
     for request in aliases:

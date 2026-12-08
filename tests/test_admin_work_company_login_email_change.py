@@ -10,11 +10,13 @@ from functions.database import (
     pending_supervisors_table,
     supervisor_connections_table,
     supervisor_link_requests_table,
+    supervisors_table,
     user_pdfs_table,
     users_table,
 )
 from functions.hashing import hash_value
 from functions.supervisors import (
+    get_company_portal_logins,
     list_user_link_requests,
     supervisor_activate_account,
     supervisor_has_access,
@@ -286,6 +288,60 @@ def test_address_update_preserves_approval_of_legacy_request(company_db, person_
     assert supervisor_has_access(_NEW, person_reference, _ORG)
     with company_db.connect() as conn:
         assert conn.scalars(select(requests.c.id)).all() == [unrelated_id]
+
+
+def test_address_update_refuses_alias_owned_by_exact_legacy_credential(
+    company_db, person_reference,
+):
+    old_hash = hash_value(_OLD)
+    company_id, login_id = _pending_login(company_db, _OLD, credential_address=old_hash)
+    activation_token = token_urlsafe(24)
+    requests = supervisor_link_requests_table
+    with company_db.begin() as conn:
+        pending = pending_supervisors_table.c
+        pending_id = conn.scalar(
+            pending_supervisors_table.update()
+            .where(pending.email == old_hash)
+            .values(activation_token=activation_token)
+            .returning(pending.id)
+        )
+        conn.execute(supervisors_table.insert().values(
+            email=_TAB_MEMBER, name="Äldre inloggning", password=token_urlsafe(24),
+        ))
+        conn.execute(users_table.insert().values(
+            username="Syntetisk privatkund", email="privat@example.test",
+            password=token_urlsafe(24), personnummer=person_reference,
+        ))
+        request_id = conn.execute(requests.insert().values(
+            supervisor_email=_TAB_MEMBER, user_personnummer=person_reference,
+        )).inserted_primary_key[0]
+    tables = (
+        company_users_table, pending_supervisors_table, supervisors_table,
+        requests, supervisor_connections_table, admin_audit_log_table,
+    )
+    before = _read_rows(company_db, *tables)
+
+    with pytest.raises(companies.CompanyError, match="återaktivera en äldre förfrågan") as error:
+        _change_address(company_id, login_id, _NEW)
+
+    assert error.value.status == 409
+    assert error.value.field == "email"
+    assert _read_rows(company_db, *tables) == before
+
+    assert supervisor_activate_account(
+        old_hash, token_urlsafe(24), account_id=pending_id, activation_token=activation_token,
+    )
+    with company_db.connect() as conn:
+        portal = get_company_portal_logins(conn, (company_id,))[company_id]
+        assert (portal.login_id, portal.email_reference) == (login_id, old_hash)
+    request = next(
+        item for item in list_user_link_requests(
+            person_reference, sign_approval=lambda *_: pytest.fail("Förfrågan fick en godkännandeväg."),
+        )
+        if item["request_id"] == request_id
+    )
+    assert request["approval_company_id"] is None
+    assert not supervisor_has_access(old_hash, person_reference, _ORG)
 
 
 # Copyright (c) Liam Suorsa and Mika Suorsa
