@@ -76,4 +76,11 @@ kräver åtkomst till de tidigare bootstrapuppgifterna. Om databasåterställnin
 behövs används en kontrollerad backup med plan för verksamhetsdata som
 har tillkommit sedan backupen skapades.
 
+Personer med aktiva företagssessioner behöver logga in igen efter införandet.
+Inloggningen knyts då till kontots aktuella
+lösenordsversion. Ett borttaget företagskonto förlorar åtkomst även om
+samma adress senare används i en ny inloggning. Åtkomstloggarna i Gunicorn
+och vid lokal serverstart innehåller metod, status och tid. Flask utelämnar aktiverings- och
+återställningslänkarnas hemliga värden även vid fel.
+
 <!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

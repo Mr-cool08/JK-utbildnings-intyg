@@ -154,8 +154,9 @@ def test_workspace_status_and_linked_import(empty_db, operator, monkeypatch):
     assert "internt testfel" not in response.get_data(as_text=True)
 
 
+@pytest.mark.parametrize("fail_queue_first", [False, True])
 def test_public_application_keeps_confirmation_and_tracks_support_delivery(
-    empty_db, operator, monkeypatch,
+    empty_db, operator, monkeypatch, fail_queue_first,
 ):
     admin, _ = operator
     monkeypatch.setattr(outbound_mail.email_service, "should_disable_email_sending", lambda: False)
@@ -174,12 +175,28 @@ def test_public_application_keeps_confirmation_and_tracks_support_delivery(
     assert public.get(url).status_code == 200
     with public.session_transaction() as state:
         token = state["csrf_token"]
-    response = public.post(url, data={
+    form = {
         "csrf_token": token, "name": "Testkontakt", "email": "ansokan@example.test",
         "orgnr": "556966-8337", "company_name": "Testföretag",
         "invoice_address": "Testgatan 1", "invoice_contact": "Testkontakt",
         "invoice_reference": "Prov", "terms_confirmed": "1",
-    }, follow_redirects=True)
+    }
+    if fail_queue_first:
+        enqueue = outbound_mail.queue_application_received_mail
+
+        def unavailable_queue(conn, application_id):
+            enqueue(conn, application_id)
+            raise RuntimeError("Lokalt köfel")
+
+        with monkeypatch.context() as failed_queue:
+            failed_queue.setattr(outbound_mail, "queue_application_received_mail", unavailable_queue)
+            failure = public.post(url, data=form, follow_redirects=True)
+            assert "Det gick inte att skicka ansökan just nu" in failure.get_data(as_text=True)
+        with empty_db.connect() as conn:
+            assert conn.scalar(select(application_requests_table.c.id)) is None
+            assert conn.scalar(select(outbound_mail.mail_deliveries_table.c.id)) is None
+
+    response = public.post(url, data=form, follow_redirects=True)
     assert response.status_code == 200
     assert "Tack! Vi hör av oss så snart vi granskat ansökan." in response.get_data(as_text=True)
     with empty_db.connect() as conn:

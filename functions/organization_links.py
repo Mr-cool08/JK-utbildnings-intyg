@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Callable
+from typing import Any, Callable, TypedDict
 
 from sqlalchemy import Connection, func, insert, select, update
+from sqlalchemy.engine import Row
 from sqlalchemy.exc import IntegrityError
 
 from functions.database import (
@@ -14,6 +15,7 @@ from functions.database import (
     organization_link_requests_table,
     pending_users_table,
     supervisor_connections_table,
+    supervisors_table,
     users_table,
 )
 from functions.hashing import (
@@ -36,11 +38,89 @@ if DEV_MODE:
     logger.setLevel(logging.DEBUG)
 
 
+class _OrganizationLinkDecisionFields(TypedDict):
+    id: str
+    orgnr_normalized: str
+    user_personnummer: str
+    user_name: str
+    user_email: str
+
+
+class OrganizationLinkDecision(_OrganizationLinkDecisionFields, total=False):
+    mail_id: int
+
+
 def _email_reference_values(value: str) -> tuple[str, ...]:
     reference = normalize_email_reference(value)
     if _is_valid_hash(reference):
         return (reference,)
     return email_lookup_values(reference)
+
+
+def _lock_organization(conn: Connection, orgnr: str) -> int | None:
+    if conn.dialect.name == "sqlite":
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+    return conn.scalar(
+        select(companies_table.c.id)
+        .where(companies_table.c.orgnr == orgnr)
+        .with_for_update()
+    )
+
+
+def _lock_organization_supervisor(
+    conn: Connection,
+    company_id: int,
+    references: tuple[str, ...],
+    supervisor_id: int | None,
+    supervisor_password_hash: str | None,
+) -> set[str]:
+    logins = conn.scalars(
+        select(company_users_table.c.email).where(
+            company_users_table.c.company_id == company_id,
+            company_users_table.c.role == "foretagskonto",
+        )
+    )
+    possible_references = set(references)
+    aliases: set[str] = set()
+    for login in logins:
+        try:
+            login_references = _email_reference_values(login)
+        except ValueError:
+            continue
+        if not possible_references.isdisjoint(login_references):
+            aliases.update(login_references)
+    if not aliases:
+        return set()
+    aliases.update(references)
+
+    active = select(supervisors_table.c.id).where(supervisors_table.c.email.in_(aliases))
+    if supervisor_id is not None:
+        active = active.where(supervisors_table.c.id == supervisor_id)
+    if supervisor_password_hash is not None:
+        active = active.where(supervisors_table.c.password == supervisor_password_hash)
+    active = active.order_by(supervisors_table.c.id).limit(1).with_for_update()
+    return aliases if conn.scalar(active) is not None else set()
+
+
+def _decision_result(
+    conn: Connection,
+    request: Row[Any],
+    *,
+    approved: bool,
+    queue_mail: Callable[..., int | None] | None,
+) -> OrganizationLinkDecision:
+    result: OrganizationLinkDecision = {
+        "id": str(request.id),
+        "orgnr_normalized": request.orgnr_normalized,
+        "user_personnummer": request.user_personnummer,
+        "user_name": request.user_name,
+        "user_email": request.user_email,
+    }
+    if queue_mail is not None:
+        mail_id = queue_mail(conn, request.id, approved=approved)
+        if mail_id is not None:
+            result["mail_id"] = mail_id
+    return result
 
 
 def register_standard_account(
@@ -235,7 +315,11 @@ def approve_organization_link_request(
     request_id: int,
     supervisor_email_hash: str,
     orgnr: str,
-) -> tuple[bool, dict[str, str] | None, str]:
+    *,
+    supervisor_id: int | None = None,
+    supervisor_password_hash: str | None = None,
+    queue_mail: Callable[..., int | None] | None = None,
+) -> tuple[bool, OrganizationLinkDecision | None, str]:
     # Godkänn en org-förfrågan och skapa kopplingen direkt.
     try:
         supervisor_email_reference = normalize_email_reference(supervisor_email_hash)
@@ -245,6 +329,27 @@ def approve_organization_link_request(
 
     normalized_orgnr = validate_orgnr(orgnr)
     with get_engine().begin() as conn:
+        company_id = _lock_organization(conn, normalized_orgnr)
+        if company_id is None:
+            return False, None, "invalid_supervisor"
+        request_scope = (
+            organization_link_requests_table.c.id == request_id,
+            organization_link_requests_table.c.orgnr_normalized == normalized_orgnr,
+        )
+        personnummer = conn.scalar(
+            select(organization_link_requests_table.c.user_personnummer).where(*request_scope)
+        )
+        # Företag, privat identitet och företagsinloggning låses i samma
+        # ordning som vid administrativ handläggning av en koppling.
+        if personnummer is not None:
+            lock_private_account_writes(conn, personnummer)
+        supervisor_aliases = _lock_organization_supervisor(
+            conn, company_id, supervisor_email_values, supervisor_id, supervisor_password_hash,
+        )
+        if not supervisor_aliases:
+            return False, None, "invalid_supervisor"
+        if personnummer is None:
+            return False, None, "missing_request"
         request_row = conn.execute(
             select(
                 organization_link_requests_table.c.id,
@@ -254,8 +359,8 @@ def approve_organization_link_request(
                 organization_link_requests_table.c.user_email,
                 organization_link_requests_table.c.status,
             ).where(
-                organization_link_requests_table.c.id == request_id,
-                organization_link_requests_table.c.orgnr_normalized == normalized_orgnr,
+                *request_scope,
+                organization_link_requests_table.c.user_personnummer == personnummer,
             )
         ).first()
         if not request_row:
@@ -291,7 +396,7 @@ def approve_organization_link_request(
 
         existing_connection = conn.execute(
             select(supervisor_connections_table.c.id).where(
-                supervisor_connections_table.c.supervisor_email.in_(supervisor_email_values),
+                supervisor_connections_table.c.supervisor_email.in_(supervisor_aliases),
                 supervisor_connections_table.c.user_personnummer == request_row.user_personnummer,
             )
         ).first()
@@ -304,32 +409,35 @@ def approve_organization_link_request(
                 )
             )
 
-    return (
-        True,
-        {
-            "id": str(request_row.id),
-            "orgnr_normalized": request_row.orgnr_normalized,
-            "user_personnummer": request_row.user_personnummer,
-            "user_name": request_row.user_name,
-            "user_email": request_row.user_email,
-        },
-        "approved",
-    )
+        result = _decision_result(conn, request_row, approved=True, queue_mail=queue_mail)
+        return True, result, "approved"
 
 
 def reject_organization_link_request(
     request_id: int,
     supervisor_email_hash: str,
     orgnr: str,
-) -> tuple[bool, dict[str, str] | None, str]:
+    *,
+    supervisor_id: int | None = None,
+    supervisor_password_hash: str | None = None,
+    queue_mail: Callable[..., int | None] | None = None,
+) -> tuple[bool, OrganizationLinkDecision | None, str]:
     # Avslå en org-förfrågan.
     try:
         supervisor_email_reference = normalize_email_reference(supervisor_email_hash)
+        supervisor_email_values = _email_reference_values(supervisor_email_reference)
     except ValueError:
         return False, None, "invalid_supervisor"
 
     normalized_orgnr = validate_orgnr(orgnr)
     with get_engine().begin() as conn:
+        company_id = _lock_organization(conn, normalized_orgnr)
+        if company_id is None:
+            return False, None, "invalid_supervisor"
+        if not _lock_organization_supervisor(
+            conn, company_id, supervisor_email_values, supervisor_id, supervisor_password_hash,
+        ):
+            return False, None, "invalid_supervisor"
         request_row = conn.execute(
             select(
                 organization_link_requests_table.c.id,
@@ -363,17 +471,8 @@ def reject_organization_link_request(
         if handled.rowcount != 1:
             return False, None, "handled_request"
 
-    return (
-        True,
-        {
-            "id": str(request_row.id),
-            "orgnr_normalized": request_row.orgnr_normalized,
-            "user_personnummer": request_row.user_personnummer,
-            "user_name": request_row.user_name,
-            "user_email": request_row.user_email,
-        },
-        "rejected",
-    )
+        result = _decision_result(conn, request_row, approved=False, queue_mail=queue_mail)
+        return True, result, "rejected"
 
 
 def delete_organization_link_requests_for_user(personnummer_hash: str) -> int:

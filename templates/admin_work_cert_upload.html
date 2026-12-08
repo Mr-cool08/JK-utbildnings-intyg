@@ -132,6 +132,9 @@
                 <h2 id="cert-activation-result">Aktiveringsmejl</h2>
                 {% if activation_message %}<p role="status">{{ activation_message }}</p>{% endif %}
                 {% if activation_error %}<p class="work-cert-error" role="alert">{{ activation_error }}</p>{% endif %}
+                {% if activation_history_url %}
+                    <a href="{{ activation_history_url }}">Visa utskicksstatus</a>
+                {% endif %}
             </section>
         {% endif %}
 

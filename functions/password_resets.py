@@ -8,8 +8,9 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
-from sqlalchemy import Table, insert, select, update
+from sqlalchemy import Table, func, insert, literal, select, update
 from sqlalchemy.engine import Connection
+from sqlalchemy.sql import ColumnElement
 
 from functions.database import (
     pending_users_table,
@@ -49,18 +50,46 @@ def _insert_reset_token(conn: Connection, table: Table, **values: str) -> str:
     return token
 
 
+def _issue_supervisor_reset(conn: Connection, account_matches: ColumnElement[bool]) -> str | None:
+    token = secrets.token_urlsafe(32)
+    resets = supervisor_password_resets_table.c
+    created_at = func.clock_timestamp() if conn.dialect.name == "postgresql" else func.now()
+    # Lås kontot före tokenraden på PostgreSQL. SQLite gör urvalet i skrivsatsen.
+    source = (
+        select(supervisors_table.c.email, literal(_hash_token(token)), created_at)
+        .where(account_matches)
+        .limit(1)
+        .with_for_update(of=supervisors_table)
+    )
+    saved = conn.scalar(
+        insert(supervisor_password_resets_table)
+        .from_select((resets.email, resets.token_hash, resets.created_at), source)
+        .returning(resets.id)
+    )
+    return token if saved is not None else None
+
+
 def create_account_reset_token(
     conn: Connection, account_id: int, email: str, *, company: bool = False
 ) -> str:
     """Issue a reset for the current address of a known internal account ID."""
     normalized_email, email_hash = email_lookup_values(email)
-    accounts = supervisors_table if company else users_table
-    columns = (accounts.c.email,) if company else (accounts.c.email, accounts.c.personnummer)
-    row = conn.execute(select(*columns).where(accounts.c.id == account_id)).one_or_none()
+    if company:
+        accounts = supervisors_table.c
+        token = _issue_supervisor_reset(
+            conn,
+            (accounts.id == account_id) & accounts.email.in_((normalized_email, email_hash)),
+        )
+        if token is None:
+            raise ValueError("Uppgifterna matchar inget aktivt konto.")
+        return token
+
+    accounts = users_table.c
+    row = conn.execute(
+        select(accounts.email, accounts.personnummer).where(accounts.id == account_id)
+    ).one_or_none()
     if row is None or row.email not in (normalized_email, email_hash):
         raise ValueError("Uppgifterna matchar inget aktivt konto.")
-    if company:
-        return _insert_reset_token(conn, supervisor_password_resets_table, email=row.email)
     return _insert_reset_token(
         conn, password_resets_table, personnummer=row.personnummer, email=normalized_email
     )
@@ -113,26 +142,13 @@ def create_password_reset_token_by_hash(
 
 def create_supervisor_password_reset_token(email: str) -> str:
     # Skapa ett återställningstoken för ett företagskonto.
-    normalized_email = normalize_email(email)
-    email_values = email_lookup_values(normalized_email)
-
+    email_values = email_lookup_values(email)
     with get_engine().begin() as conn:
-        row = conn.execute(
-            select(supervisors_table.c.email).where(supervisors_table.c.email.in_(email_values))
-        ).first()
-        if not row:
-            logger.warning(
-                "Kunde inte skapa återställningstoken för företagskonto %s: saknas",
-                mask_hash(email_values[1]),
-            )
-            raise ValueError("Angiven e-post matchar inget aktivt företagskonto.")
-
-        token = _insert_reset_token(conn, supervisor_password_resets_table, email=row.email)
-
-    logger.info(
-        "Skapade återställningstoken för företagskonto %s",
-        mask_hash(email_values[1]),
-    )
+        token = _issue_supervisor_reset(conn, supervisors_table.c.email.in_(email_values))
+    if token is None:
+        logger.warning("Kunde inte skapa återställningstoken för företagskonto: kontot saknas")
+        raise ValueError("Angiven e-post matchar inget aktivt företagskonto.")
+    logger.info("Skapade återställningstoken för företagskonto")
     return token
 
 
@@ -248,44 +264,56 @@ def reset_password_with_token(token: str, new_password: str) -> bool:
 
 
 def reset_supervisor_password_with_token(token: str, new_password: str) -> bool:
-    # Återställ lösenordet för ett företagskonto med angivet token.
+    """Förbruka återställningen och spara lösenordet i samma transaktion."""
     token_hash = _hash_token(token)
-    now = datetime.now(timezone.utc)
+    resets = supervisor_password_resets_table.c
+    accounts = supervisors_table.c
     with get_engine().begin() as conn:
-        row = conn.execute(
+        if conn.dialect.name == "sqlite":
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+        # Samma låsordning som vid adressbyte och radering: kontot före tokenraden.
+        account = conn.execute(
             select(
-                supervisor_password_resets_table.c.email,
-                supervisor_password_resets_table.c.used_at,
-                supervisor_password_resets_table.c.created_at,
-            ).where(supervisor_password_resets_table.c.token_hash == token_hash)
-        ).first()
-        if not row:
-            logger.warning("Okänt företagskonto-återställningstoken användes")
-            return False
-        if row.used_at is not None:
-            logger.warning("Förbrukat företagskonto-återställningstoken användes igen")
-            return False
-
-        created_at = row.created_at
-        if created_at and created_at.tzinfo is None:
-            created_at = created_at.replace(tzinfo=timezone.utc)
-        if created_at and now - created_at > timedelta(days=2):
-            logger.warning(
-                "Utgånget företagskonto-återställningstoken för %s",
-                row.email,
+                accounts.id,
+                accounts.email,
+                accounts.created_at,
+                resets.created_at.label("issued_at"),
             )
+            .select_from(supervisors_table)
+            .join(supervisor_password_resets_table, resets.email == accounts.email)
+            .where(resets.token_hash == token_hash, resets.used_at.is_(None))
+            .with_for_update(of=supervisors_table)
+        ).one_or_none()
+        if account is None or account.issued_at is None or account.created_at is None:
+            logger.warning("Ogiltigt återställningstoken för företagskonto användes")
             return False
 
-        conn.execute(
-            update(supervisors_table)
-            .where(supervisors_table.c.email == row.email)
-            .values(password=hash_password(new_password))
-        )
-        conn.execute(
+        now = datetime.now(timezone.utc)
+        issued_at = account.issued_at.replace(tzinfo=account.issued_at.tzinfo or timezone.utc)
+        created_at = account.created_at.replace(tzinfo=account.created_at.tzinfo or timezone.utc)
+        if issued_at < max(created_at, now - timedelta(days=2)):
+            logger.warning("Inaktuellt återställningstoken för företagskonto användes")
+            return False
+        claimed = conn.execute(
             update(supervisor_password_resets_table)
-            .where(supervisor_password_resets_table.c.token_hash == token_hash)
+            .where(
+                resets.token_hash == token_hash,
+                resets.email == account.email,
+                resets.used_at.is_(None),
+            )
             .values(used_at=now)
         )
+        if claimed.rowcount != 1:
+            return False
 
-    logger.info("Lösenord återställt för företagskonto %s", row.email)
+        changed = conn.execute(
+            update(supervisors_table)
+            .where(accounts.id == account.id, accounts.email == account.email)
+            .values(password=hash_password(new_password))
+        )
+        if changed.rowcount != 1:
+            conn.rollback()
+            return False
+
+    logger.info("Lösenord återställt för företagskonto")
     return True

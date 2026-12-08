@@ -7,6 +7,7 @@ from sqlalchemy.exc import IntegrityError, InternalError
 
 import functions
 import functions.organization_links as organization_links_module
+from services.admin_work_companies import create_company
 
 
 def test_get_table_schema_describes_known_columns(empty_db):
@@ -376,11 +377,27 @@ def test_register_standard_account_recovers_after_duplicate_org_request(
     assert request_rows[0].handled_at is None
 
 
+def _create_active_organization_supervisor(orgnr, email):
+    create_company(
+        {
+            "orgnr": orgnr,
+            "name": "Testföretag",
+            "email": email,
+            "login_name": "Testkontakt",
+            "invoice_address": "Testgatan 1",
+            "invoice_contact": "Testkontakt",
+            "invoice_reference": "Prov",
+        },
+        actor=1,
+    )
+    assert functions.supervisor_activate_account(email, "Tillfälligt testlösenord 1")
+    return functions.get_supervisor_email_hash(email)
+
+
 def test_approve_organization_link_request_reuses_existing_connection(empty_db):
     normalized_orgnr = functions.validate_orgnr("556966-8337")
     supervisor_email = "chef@example.com"
-    assert functions.admin_create_supervisor(supervisor_email, "Chef")
-    supervisor_hash = functions.get_supervisor_email_hash(supervisor_email)
+    supervisor_hash = _create_active_organization_supervisor(normalized_orgnr, supervisor_email)
     registration = functions.register_standard_account(
         "Godkand Person",
         "godkand@example.com",
@@ -431,7 +448,7 @@ def test_approve_organization_link_request_reuses_existing_connection(empty_db):
 
 def test_organization_link_actions_handle_invalid_inputs_and_missing_user(empty_db):
     normalized_orgnr = functions.validate_orgnr("556966-8337")
-    supervisor_hash = functions.hash_value("chef@example.com")
+    supervisor_hash = _create_active_organization_supervisor(normalized_orgnr, "chef@example.com")
 
     with functions.get_engine().begin() as conn:
         request_result = conn.execute(

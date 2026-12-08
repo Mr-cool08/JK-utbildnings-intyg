@@ -163,3 +163,18 @@ def test_account_link_is_omitted_from_referrer_logs(empty_db, caplog, monkeypatc
     assert response.status_code == 200
     assert "Begäran headers" in caplog.text
     assert token not in caplog.text
+
+
+def test_direct_server_access_log_omits_account_link(monkeypatch):
+    messages = []
+    handler = object.__new__(app.AccessLogRequestHandler)
+    token = token_urlsafe(24)
+    handler.command = "GET"
+    handler.request_version = "HTTP/1.1"
+    handler.path = f"/aterstall-losenord/{token}"
+    handler.requestline = f"GET {handler.path} HTTP/1.1"
+    monkeypatch.setattr(handler, "log", lambda _level, fmt, *values: messages.append(fmt % values))
+
+    handler.log_request(200, 125)
+
+    assert messages == ['"GET HTTP/1.1" 200 125']

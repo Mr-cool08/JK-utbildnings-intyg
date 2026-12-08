@@ -431,6 +431,7 @@ def test_supervisor_can_approve_organization_request(supervisor_setup, monkeypat
         captured["email"] = email
         captured["company_name"] = company_name
 
+    monkeypatch.setattr(app.email_service, "should_disable_email_sending", lambda: False)
     monkeypatch.setattr(
         app.email_service,
         "send_organization_link_approved_email",
@@ -493,6 +494,7 @@ def test_supervisor_can_reject_organization_request(supervisor_setup, monkeypatc
         captured["email"] = email
         captured["company_name"] = company_name
 
+    monkeypatch.setattr(app.email_service, "should_disable_email_sending", lambda: False)
     monkeypatch.setattr(
         app.email_service,
         "send_organization_link_rejected_email",
@@ -548,7 +550,7 @@ def test_supervisor_can_reject_organization_request(supervisor_setup, monkeypatc
         ("avsla", "send_organization_link_rejected_email"),
     ],
 )
-def test_supervisor_org_request_decision_uses_orgnr_fallback_when_overview_missing(
+def test_supervisor_org_request_decision_uses_orgnr_fallback_when_company_name_missing(
     supervisor_setup,
     monkeypatch,
     empty_db,
@@ -564,10 +566,12 @@ def test_supervisor_org_request_decision_uses_orgnr_fallback_when_overview_missi
         supervisor_setup["orgnr"],
     )
 
-    def _missing_overview(_orgnr):
-        raise ValueError("saknas")
-
-    monkeypatch.setattr(app.functions, "get_public_organization_overview", _missing_overview)
+    with empty_db.begin() as conn:
+        company = functions.companies_table
+        conn.execute(
+            company.update().where(company.c.orgnr == supervisor_setup["orgnr"]).values(name="")
+        )
+    monkeypatch.setattr(app.email_service, "should_disable_email_sending", lambda: False)
     monkeypatch.setattr(
         app.email_service,
         email_attr,

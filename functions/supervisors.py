@@ -32,6 +32,7 @@ from functions.hashing import (
     verify_password,
 )
 from functions.logging import configure_module_logger, mask_email_reference, mask_hash
+from functions.private_account_lock import lock_private_account_writes
 from functions.requests import as_bool
 
 
@@ -669,6 +670,21 @@ def user_accept_link_request(personnummer_hash: str, supervisor_email_hash: str)
         return False
 
     with get_engine().begin() as conn:
+        if conn.dialect.name == "sqlite":
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+        # Ta personlåset före företagsinloggningens radlås, som i adminflödet.
+        lock_private_account_writes(conn, personnummer_hash)
+        account = select(users_table.c.id).where(users_table.c.personnummer == personnummer_hash)
+        if conn.scalar(account) is None:
+            return False
+        active_supervisors = (
+            select(supervisors_table.c.id)
+            .where(supervisors_table.c.email.in_(email_values))
+            .order_by(supervisors_table.c.id)
+            .with_for_update()
+        )
+        if not conn.scalars(active_supervisors).all():
+            return False
         request_row = conn.execute(
             select(
                 supervisor_link_requests_table.c.id,

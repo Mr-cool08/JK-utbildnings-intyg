@@ -127,6 +127,8 @@ def create_application_request(
     invoice_contact: Optional[str] = None,
     invoice_reference: Optional[str] = None,
     personnummer: Optional[str] = None,
+    *,
+    connection: Connection | None = None,
 ) -> int:
     allowed_types = {"standard", "foretagskonto"}
     normalized_type = (account_type or "").strip().lower()
@@ -190,7 +192,7 @@ def create_application_request(
 
     stored_company = cleaned_company if cleaned_company else ""
 
-    with get_engine().begin() as conn:
+    with (nullcontext(connection) if connection is not None else get_engine().begin()) as conn:
         if normalized_type == "standard":
             existing_user = conn.execute(
                 select(users_table.c.id).where(users_table.c.personnummer == personnummer_hash)

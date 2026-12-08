@@ -42,6 +42,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 from config_loader import load_environment
 from functions.logging import (
+    AccessLogRequestHandler,
     configure_module_logger,
     configure_root_logging,
     mask_email,
@@ -77,6 +78,7 @@ from functions.admin_workspace import communications as admin_communications_rou
 from functions.admin_workspace import core as admin_core
 from functions.admin_workspace import operations as admin_operations
 from functions.admin_workspace import records as admin_records
+from functions.organization_links import OrganizationLinkDecision
 
 ensure_csrf_token = sec.ensure_csrf_token
 validate_csrf_token = sec.validate_csrf_token
@@ -830,6 +832,7 @@ def _resolve_supervisor_session() -> tuple[str, str] | None:
     if not organization_valid:
         _clear_supervisor_session()
         return None
+    g.supervisor_credential = credential
     return email_hash, session.get("supervisor_name") or credential.name or "Företagskonto"
 
 
@@ -1161,13 +1164,11 @@ def supervisor_dashboard():
 
 def _handle_org_link_request_action(
     request_id: int,
-    action_func: Callable[[int, str, str], tuple[bool, dict[str, str] | None, str]],
-    email_sender: Callable[[str, str], None],
+    action_func: Callable[..., tuple[bool, OrganizationLinkDecision | None, str]],
     success_message: str,
     email_failure_message: str,
     failure_messages: dict[str, str],
     fallback_message: str,
-    email_log_message: str,
 ) -> ResponseReturnValue:
     email_hash, _ = _require_supervisor()
     supervisor_orgnr = (session.get("supervisor_orgnr") or "").strip()
@@ -1183,28 +1184,29 @@ def _handle_org_link_request_action(
         request_id,
         email_hash,
         supervisor_orgnr,
+        supervisor_id=g.supervisor_credential.id,
+        supervisor_password_hash=g.supervisor_credential.password_hash,
+        queue_mail=outbound_mail.queue_organization_link_mail,
     )
     if not success:
         flash(failure_messages.get(reason, fallback_message), "error")
         return redirect(redirect_target)
-    if request_data is None:
-        flash(fallback_message, "error")
-        return redirect(redirect_target)
-
-    try:
-        overview = functions.get_public_organization_overview(supervisor_orgnr)
-    except ValueError:
-        company_name = f"organisationsnummer {supervisor_orgnr}"
-    else:
-        company_name = overview.get("company_name") or f"organisationsnummer {supervisor_orgnr}"
-
-    try:
-        email_sender(request_data["user_email"], company_name)
-    except Exception:
-        logger.exception(email_log_message, request_id)
-        flash(email_failure_message, "error")
-    else:
-        flash(success_message, "success")
+    mail_id = request_data.get("mail_id") if request_data else None
+    if mail_id is not None:
+        try:
+            delivery = outbound_mail.dispatch_mail(
+                mail_id, admin_communications_routes.public_mail_url,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Besked för organisationskoppling %s kunde inte hanteras (%s).",
+                request_id, type(exc).__name__,
+            )
+        else:
+            if delivery.state == "accepted":
+                flash(success_message, "success")
+                return redirect(redirect_target)
+    flash(email_failure_message, "error")
 
     return redirect(redirect_target)
 
@@ -1214,16 +1216,15 @@ def supervisor_approve_organization_link_request_route(request_id: int):
     return _handle_org_link_request_action(
         request_id,
         functions.approve_organization_link_request,
-        email_service.send_organization_link_approved_email,
         "Kopplingen har godk\u00e4nts och privatpersonen har informerats via e-post.",
         "Kopplingen godk\u00e4ndes men bekr\u00e4ftelsemejlet kunde inte skickas till privatpersonen.",
         {
             "missing_request": "F\u00f6rfr\u00e5gan kunde inte hittas.",
             "missing_user": "Privatkontot finns inte l\u00e4ngre kvar.",
             "handled_request": "F\u00f6rfr\u00e5gan \u00e4r redan hanterad.",
+            "invalid_supervisor": "Företagsinloggningen har ändrats. Logga in igen.",
         },
         "Kopplingen kunde inte godk\u00e4nnas.",
-        "Koppling godk\u00e4nd men mejl kunde inte skickas till privatkonto f\u00f6r org-f\u00f6rfr\u00e5gan %s",
     )
 
 
@@ -1232,15 +1233,14 @@ def supervisor_reject_organization_link_request_route(request_id: int):
     return _handle_org_link_request_action(
         request_id,
         functions.reject_organization_link_request,
-        email_service.send_organization_link_rejected_email,
         "F\u00f6rfr\u00e5gan har avslagits och privatpersonen har informerats via e-post.",
         "F\u00f6rfr\u00e5gan avslogs men bekr\u00e4ftelsemejlet kunde inte skickas till privatpersonen.",
         {
             "missing_request": "F\u00f6rfr\u00e5gan kunde inte hittas.",
             "handled_request": "F\u00f6rfr\u00e5gan \u00e4r redan hanterad.",
+            "invalid_supervisor": "Företagsinloggningen har ändrats. Logga in igen.",
         },
         "Kopplingen kunde inte avsl\u00e5s.",
-        "Koppling avslogs men mejl kunde inte skickas till privatkonto f\u00f6r org-f\u00f6rfr\u00e5gan %s",
     )
 
 
@@ -1898,33 +1898,20 @@ def apply_foretagskonto():
                     )
                 if not form_errors:
                     try:
-                        request_id = functions.create_application_request(
-                            account_type,
-                            form_data["name"],
-                            form_data["email"],
-                            form_data["orgnr"],
-                            form_data.get("company_name"),
-                            form_data.get("comment"),
-                            form_data.get("invoice_address"),
-                            form_data.get("invoice_contact"),
-                            form_data.get("invoice_reference"),
-                        )
-                        logger.info(
-                            "Ny ansökan %s mottagen från %s",
-                            request_id,
-                            mask_hash(functions.hash_value(form_data["email"].lower())),
-                        )
-                        try:
-                            with functions.get_engine().begin() as conn:
-                                job_id = outbound_mail.queue_application_received_mail(conn, request_id)
-                            outbound_mail.dispatch_mail(
-                                job_id, admin_communications_routes.public_mail_url,
+                        with functions.get_engine().begin() as conn:
+                            request_id = functions.create_application_request(
+                                account_type,
+                                form_data["name"],
+                                form_data["email"],
+                                form_data["orgnr"],
+                                form_data.get("company_name"),
+                                form_data.get("comment"),
+                                form_data.get("invoice_address"),
+                                form_data.get("invoice_contact"),
+                                form_data.get("invoice_reference"),
+                                connection=conn,
                             )
-                        except Exception as exc:  # pragma: no cover - e-postfel ska inte stoppa ansökan
-                            logger.warning(
-                                "Ansökan %s sparades men supportmejlet kunde inte hanteras (%s).",
-                                request_id, type(exc).__name__,
-                            )
+                            job_id = outbound_mail.queue_application_received_mail(conn, request_id)
                     except ValueError as exc:
                         message = str(exc)
                         form_errors.append(message)
@@ -1935,6 +1922,13 @@ def apply_foretagskonto():
                             "Det gick inte att skicka ansökan just nu. Försök igen senare."
                         )
                     else:
+                        try:
+                            outbound_mail.dispatch_mail(job_id, admin_communications_routes.public_mail_url)
+                        except Exception as exc:  # pragma: no cover - ansökan och utskick är sparade
+                            logger.warning(
+                                "Ansökan %s sparades men supportmejlet kunde inte hanteras (%s).",
+                                request_id, type(exc).__name__,
+                            )
                         # Make the client-facing confirmation explicit about which account type was submitted
                         display_type = (
                             "företagskonto" if account_type == "foretagskonto" else "standardkonto"
@@ -3432,6 +3426,7 @@ if __name__ == "__main__":  # pragma: no cover
             debug=debug_mode,
             host="0.0.0.0",
             port=int(os.getenv("PORT", 8000)),
+            request_handler=AccessLogRequestHandler,
         )
     except KeyboardInterrupt:
         logger.info("Applikationen avbröts av användaren")

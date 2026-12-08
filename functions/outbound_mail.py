@@ -264,7 +264,7 @@ def queue_organization_link_mail(conn: Connection, request_id: int, *, approved:
 
 
 def queue_account_mail(conn: Connection, kind: str, account_id: int, *, request_key: str) -> int:
-    """Record a confirmed admin send, keyed by the server's form operation ID."""
+    """Reserve a confirmed send or reuse the pending account's activation job."""
     if kind.startswith("application_") or kind not in ACCOUNT_KINDS:
         raise ValueError("Ogiltig typ av kontoutskick.")
     if not request_key or len(request_key) > 128:
@@ -273,8 +273,30 @@ def queue_account_mail(conn: Connection, kind: str, account_id: int, *, request_
     account = conn.execute(_account_query(table).where(table.c.id == account_id)).one_or_none()
     if account is None:
         raise ValueError("Kontot finns inte längre.")
-    if kind == "private_activation" and has_internal_activation(conn, account.personnummer):
-        raise ValueError("Använd aktiveringskön för det väntande privatkontot.")
+    if kind == "private_activation":
+        if has_internal_activation(conn, account.personnummer):
+            raise ValueError("Använd aktiveringskön för det väntande privatkontot.")
+        binding = _binding(account, table)
+        existing_job = conn.scalar(
+            select(delivery.id)
+            .where(
+                delivery.kind == kind,
+                delivery.account_id == account_id,
+                delivery.account_binding == binding,
+                delivery.state != "obsolete",
+            )
+            # Ett äldre möjligt eller bekräftat utskick får inte döljas av ett köat jobb.
+            .order_by(
+                delivery.state.in_(("accepted", "running", "uncertain")).desc(),
+                delivery.attempts.desc(),
+                delivery.id.desc(),
+            )
+            .limit(1)
+        )
+        if existing_job is not None:
+            return existing_job
+        # Intygsuppladdning och personvyn delar den unika nyckeln för en ny aktivering.
+        request_key = f"pending-account:{binding}"
     return _insert_job(conn, kind, account_id, request_key, account=account)
 
 

@@ -16,12 +16,13 @@ from werkzeug.routing import BuildError
 
 from course_categories import COURSE_CATEGORIES
 from functions import admin_certificate_writes as writes
+from functions import outbound_mail
 from functions.admin import log_admin_action
-from functions.emails import service as email_service
 from functions.pdf import service as pdf
 from functions.pdf_storage import pdf_read_connection
 from services import admin_certificate_queries as queries
 
+from .communications import public_mail_url
 from .core import actor_id, actor_name, csrf_token, workspace
 
 
@@ -474,14 +475,20 @@ def _upload_row(
     return result
 
 
-def _send_new_account_activation(target: writes.UploadTarget) -> tuple[str, str]:
+def _dispatch_activation_mail(job_id: int) -> tuple[str, str]:
     try:
-        link = url_for("create_user", pnr_hash=target.personnummer, _external=True)
-        email_service.send_creation_email(target.email, link)
+        outcome = outbound_mail.dispatch_mail(job_id, public_mail_url)
     except Exception as exc:
-        current_app.logger.error("Aktiveringsmejlet kunde inte skickas (%s).", type(exc).__name__)
-        return "", "Kontot sparades. Aktiveringsmejlet kunde inte skickas."
-    return "Väntande privatkonto skapat. Aktiveringsmejlet har skickats.", ""
+        current_app.logger.warning(
+            "Kunde inte bekräfta status för aktiveringsutskick %s (%s).",
+            job_id,
+            type(exc).__name__,
+        )
+        return "", "Väntande privatkonto skapat. Utskickets status kunde inte bekräftas."
+    feedback = f"Väntande privatkonto skapat. {outcome.message.rstrip('.')}."
+    if outcome.state in {"accepted", "queued", "running"}:
+        return feedback, ""
+    return "", feedback
 
 
 @workspace.route("/admin/intyg/ladda-upp", methods=["GET", "POST"])
@@ -504,6 +511,7 @@ def certificate_upload() -> ResponseReturnValue:
     errors: dict[str, str] = {}
     upload_rows: list[_UploadRow] = []
     activation_message = activation_error = ""
+    activation_history_url = None
     batch = uuid4().hex
     started = int(time())
     owner_key = ""
@@ -559,7 +567,7 @@ def certificate_upload() -> ResponseReturnValue:
                 errors[exc.field] = str(exc)
 
         if target is not None and upload_rows:
-            created = False
+            activation_mail_id = None
             saved_something = False
             accepted = False
             for row in upload_rows:
@@ -567,20 +575,26 @@ def certificate_upload() -> ResponseReturnValue:
                 accepted |= result is not None
                 if result and result.status == "saved" and result.pdf_id is not None:
                     saved_something = True
-                    created |= result.created_account
+                    if result.activation_mail_id is not None:
+                        activation_mail_id = result.activation_mail_id
                     row.pdf_url = url_for(
                         "admin_work.certificate_detail",
                         pdf_id=result.pdf_id,
                         return_state=return_state,
                     )
-            if created:
-                activation_message, activation_error = _send_new_account_activation(target)
             if kind == "new" and accepted:
                 with pdf_read_connection() as conn:
                     recipient = queries.get_recipient_by_personnummer(conn, target.personnummer)
                 if recipient is not None:
                     kind, owner_id = recipient.kind, recipient.id
                     owner_key = writes.upload_owner_key(recipient.personnummer)
+            if activation_mail_id is not None:
+                activation_message, activation_error = _dispatch_activation_mail(activation_mail_id)
+                activation_history_url = url_for(
+                    "admin_work.mail_history",
+                    kind="private_activation",
+                    object_id=owner_id if kind == "pending" else None,
+                )
             if saved_something:
                 try:
                     writes.prune_upload_receipts()
@@ -606,6 +620,7 @@ def certificate_upload() -> ResponseReturnValue:
         back_url=back_url,
         activation_message=activation_message,
         activation_error=activation_error,
+        activation_history_url=activation_history_url,
         max_rows=writes.MAX_UPLOAD_ROWS,
     ), 400 if errors else 200
 

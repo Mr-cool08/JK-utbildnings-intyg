@@ -13,11 +13,14 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from PIL import Image
 from sqlalchemy import insert, select
+from sqlalchemy.exc import SQLAlchemyError
 from werkzeug.datastructures import MultiDict
 
 import app
 import functions
 from course_categories import COURSE_CATEGORIES
+from functions import outbound_mail
+from functions.emails import service as email_service
 from scripts import send_expiry_reminders
 from services.pdf_scanner import ScanVerdict
 
@@ -32,6 +35,7 @@ PDF_CONTENT = b"%PDF-1.4 testintyg"
 CERTIFICATES_URL = "/admin/intyg"
 UPLOAD_URL = f"{CERTIFICATES_URL}/ladda-upp"
 BATCH_URL = f"{CERTIFICATES_URL}/batch"
+MAIL_HISTORY_URL = "/admin/utskick"
 LOGIN_CLIENT_NUMBERS = count(1)
 
 
@@ -249,8 +253,10 @@ def test_upload_invalid_file_does_not_create_pending_account(empty_db, admin_cli
 
     def send(to_email, link, **_kwargs):
         sent.append((to_email, link))
+        return True
 
-    monkeypatch.setattr("functions.emails.service.send_creation_email", send)
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    monkeypatch.setattr(email_service, "send_creation_email", send)
     pnr = "19900101-1239"
     data = {
         **_upload_form(admin_client),
@@ -267,10 +273,12 @@ def test_upload_invalid_file_does_not_create_pending_account(empty_db, admin_cli
         assert conn.execute(select(accounts)).all() == []
     assert _pdf_rows(empty_db) == []
     assert sent == []
+    assert outbound_mail.list_mail_history(kind="private_activation") == ([], 0)
 
     valid = _post_upload(admin_client, data, [(PDF_CONTENT, "intyg.pdf")])
 
     assert valid.status_code == 200
+    assert "Accepterat av e-postservern." in valid.get_data(as_text=True)
     replay = _post_upload(admin_client, data, [(PDF_CONTENT, "intyg.pdf")])
     assert replay.status_code == 200
     owner_hash = functions.hash_value(functions.normalize_personnummer(pnr))
@@ -282,6 +290,191 @@ def test_upload_invalid_file_does_not_create_pending_account(empty_db, admin_cli
     assert rows[0].personnummer == owner_hash
     assert len(sent) == 1
     assert sent[0][0] == data["email"]
+    history, total = outbound_mail.list_mail_history(
+        kind="private_activation", account_id=pending.id
+    )
+    assert total == 1
+    (delivery,) = history
+    assert delivery["status"] == "accepted"
+    assert delivery["attempts"] == 1
+
+
+@pytest.mark.parametrize(
+    ("smtp_refused", "initial_status", "history_label", "feedback"),
+    [
+        (False, "disabled", "Utskick avstängt", "Utskick avstängt"),
+        (True, "failed", "Misslyckat", "E-postservern avvisade mottagaren."),
+    ],
+)
+def test_upload_activation_can_retry_after_address_correction(
+    empty_db, admin_client, monkeypatch, smtp_refused, initial_status, history_label, feedback
+):
+    sent = []
+    original_email = "ursprunglig@example.com"
+    corrected_email = "korrigerad@example.com"
+
+    def send(to_email, link, **_kwargs):
+        sent.append((to_email, link))
+        if len(sent) > 1:
+            return True
+        if smtp_refused:
+            raise email_service.EmailDeliveryError("smtp_mottagare_avvisad", "transportdetaljer")
+        return False
+
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    monkeypatch.setattr(email_service, "send_creation_email", send)
+    fields = {
+        **_upload_form(admin_client),
+        "username": "Väntande testkonto",
+        "email": original_email,
+        "personnummer": "19900101-1239",
+    }
+    uploads = [(PDF_CONTENT, "intyg.pdf")]
+
+    uploaded = _post_upload(admin_client, fields, uploads)
+
+    assert uploaded.status_code == 200
+    body = uploaded.get_data(as_text=True)
+    assert "Filen sparades." in body
+    assert feedback in body
+    assert "Aktiveringsmejlet har skickats" not in body
+    assert "Accepterat av e-postservern" not in body
+    assert [email for email, _link in sent] == [original_email]
+    original_pdfs = _pdf_rows(empty_db)
+    assert len(original_pdfs) == 1
+    accounts = functions.pending_users_table
+    with empty_db.connect() as conn:
+        pending = conn.execute(select(accounts)).one()
+    assert any(
+        urlsplit(link).path == MAIL_HISTORY_URL
+        and parse_qs(urlsplit(link).query)
+        == {"kind": ["private_activation"], "object_id": [str(pending.id)]}
+        for link in _FormInputs(uploaded).links
+    )
+    history, total = outbound_mail.list_mail_history(
+        kind="private_activation", account_id=pending.id
+    )
+    assert total == 1
+    (delivery,) = history
+    assert delivery["status"] == initial_status
+    assert delivery["attempts"] == 1
+    assert delivery["retryable"]
+
+    history_page = admin_client.get(
+        MAIL_HISTORY_URL, query_string={"kind": "private_activation", "object_id": pending.id}
+    )
+    assert history_page.status_code == 200
+    history_html = history_page.get_data(as_text=True)
+    assert history_label in history_html
+    assert original_email not in history_html
+    assert "transportdetaljer" not in history_html
+
+    replay = _post_upload(admin_client, fields, uploads)
+    assert replay.status_code == 200
+    assert "Filen är redan sparad." in replay.get_data(as_text=True)
+    assert len(sent) == 1
+    assert outbound_mail.list_mail_history(kind="private_activation") == (history, total)
+
+    def preview_retry():
+        preview = admin_client.post(
+            f"{MAIL_HISTORY_URL}/forhandsgranska",
+            data={"csrf_token": fields["csrf_token"], "selected": str(delivery["id"])},
+        )
+        assert preview.status_code == 200
+        return _FormInputs(preview).values
+
+    old_confirmation = preview_retry()
+    contact_url = f"/admin/konton/pending/{pending.id}"
+    contact = admin_client.get(contact_url)
+    assert contact.status_code == 200
+    contact_fields = _FormInputs(contact).values
+    corrected = admin_client.post(
+        contact_url,
+        data={
+            "action": "contact",
+            "csrf_token": contact_fields["csrf_token"],
+            "version": contact_fields["version"],
+            "name": fields["username"],
+            "email": corrected_email,
+        },
+    )
+    assert corrected.status_code == 303
+
+    retry_url = f"{MAIL_HISTORY_URL}/aterforsok"
+    stale_retry = admin_client.post(retry_url, data=old_confirmation)
+    assert stale_retry.status_code == 200
+    assert "Status eller mottagare har ändrats" in stale_retry.get_data(as_text=True)
+    assert len(sent) == 1
+
+    current_confirmation = preview_retry()
+    retried = admin_client.post(retry_url, data=current_confirmation)
+    assert retried.status_code == 200
+    assert "Accepterat av e-postservern" in retried.get_data(as_text=True)
+    assert admin_client.post(retry_url, data=current_confirmation).status_code == 200
+    assert [email for email, _link in sent] == [original_email, corrected_email]
+
+    updated_history, total = outbound_mail.list_mail_history(kind="private_activation")
+    assert total == 1
+    (accepted,) = updated_history
+    assert accepted["id"] == delivery["id"]
+    assert accepted["status"] == "accepted"
+    assert accepted["attempts"] == 2
+    assert not accepted["retryable"]
+    assert _pdf_rows(empty_db) == original_pdfs
+    with empty_db.connect() as conn:
+        account = conn.execute(select(accounts)).one()
+        assert (account.id, account.email, account.personnummer) == (
+            pending.id,
+            corrected_email,
+            pending.personnummer,
+        )
+        assert conn.scalars(select(functions.users_table.c.id)).all() == []
+
+
+def test_upload_rolls_back_new_account_and_pdf_if_mail_cannot_be_queued(
+    empty_db, admin_client, monkeypatch
+):
+    queue_account_mail = outbound_mail.queue_account_mail
+    sent = []
+
+    def queue_unavailable(*_args, **_kwargs):
+        raise SQLAlchemyError("Test av avbruten registrering")
+
+    def send(to_email, _link, **_kwargs):
+        sent.append(to_email)
+        return True
+
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    monkeypatch.setattr(outbound_mail, "queue_account_mail", queue_unavailable)
+    monkeypatch.setattr(email_service, "send_creation_email", send)
+    fields = {
+        **_upload_form(admin_client),
+        "username": "Väntande testkonto",
+        "email": "vantande-intyg@example.com",
+        "personnummer": "19900101-1239",
+    }
+    uploads = [(PDF_CONTENT, "intyg.pdf")]
+
+    failed = _post_upload(admin_client, fields, uploads)
+
+    assert failed.status_code == 200
+    assert "Filen kunde inte sparas" in failed.get_data(as_text=True)
+    with empty_db.connect() as conn:
+        assert conn.scalars(select(functions.pending_users_table.c.id)).all() == []
+    assert _pdf_rows(empty_db) == []
+    assert outbound_mail.list_mail_history(kind="private_activation") == ([], 0)
+    assert sent == []
+
+    monkeypatch.setattr(outbound_mail, "queue_account_mail", queue_account_mail)
+    retried = _post_upload(admin_client, fields, uploads)
+
+    assert retried.status_code == 200
+    assert "Filen sparades." in retried.get_data(as_text=True)
+    with empty_db.connect() as conn:
+        assert conn.scalars(select(functions.pending_users_table.c.id)).one()
+    assert len(_pdf_rows(empty_db)) == 1
+    assert outbound_mail.list_mail_history(kind="private_activation")[1] == 1
+    assert sent == [fields["email"]]
 
 
 def test_upload_rejects_token_for_different_recipient(empty_db, admin_client):

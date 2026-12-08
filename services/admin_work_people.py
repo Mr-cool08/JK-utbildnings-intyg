@@ -580,11 +580,11 @@ def send_person_message(
             "Begärde kontoaktivering"
             if action == "activation"
             else "Begärde lösenordsåterställning",
-            "Utskicket kölades för kontots registrerade adress.",
+            "Administratören begärde utskicket för kontots registrerade adress.",
             conn=conn,
             object_type="person",
             object_id=_audit_id(conn, row["identity"], create=True),
-            result="köad",
+            result="begärt",
             actor_account_id=admin,
         )
     return {"mail_id": mail_id, "status": "queued"}

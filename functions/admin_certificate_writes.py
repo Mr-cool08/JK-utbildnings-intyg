@@ -13,6 +13,7 @@ from sqlalchemy import Connection, and_, delete, insert, literal, or_, select, u
 from werkzeug.datastructures import FileStorage
 
 from course_categories import normalize_category_slugs
+from functions import outbound_mail
 from functions.admin import log_admin_action
 from functions.database import admin_upload_receipts_table as receipts
 from functions.database import pending_users_table, user_pdfs_table as pdfs, users_table
@@ -64,7 +65,7 @@ class UploadTarget:
 class UploadResult:
     pdf_id: int | None
     status: str
-    created_account: bool = False
+    activation_mail_id: int | None = None
 
 
 def stockholm_today() -> date:
@@ -396,16 +397,20 @@ def save_upload_row(
         if not existing_batch:
             conn.execute(insert(receipts).values(upload_id=f"i:{batch_id}ag", digest=owner_key))
         _audit(conn, admin, "Intyg uppladdat", "Filen sparades efter säkerhetsskanning.", pdf_id)
-        if created:
+        activation_mail_id = None
+        if created and pending_id is not None:
+            activation_mail_id = outbound_mail.queue_account_mail(
+                conn, "private_activation", pending_id, request_key=f"certificate-upload:{batch_id}"
+            )
             log_admin_action(
                 admin,
                 "Väntande privatkonto skapat",
-                "Kontot skapades vid intygsuppladdning.",
+                "Kontot skapades vid intygsuppladdning och aktiveringsmejlet köades.",
                 conn=conn,
                 object_type="privatkonto_vantande",
                 object_id=pending_id,
             )
-    return UploadResult(pdf_id, "saved", created)
+    return UploadResult(pdf_id, "saved", activation_mail_id)
 
 
 def prune_upload_receipts() -> None:
