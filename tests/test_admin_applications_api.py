@@ -1,4 +1,6 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
+import re
+from secrets import token_urlsafe
 from unittest.mock import Mock
 from urllib.parse import urlsplit
 
@@ -183,6 +185,43 @@ def test_legacy_standard_application_approval_sends_private_activation(admin_cli
     with functions.get_engine().connect() as conn:
         assert conn.scalar(select(functions.pending_users_table.c.email)) == email
         assert conn.execute(select(functions.pending_supervisors_table.c.id)).first() is None
+
+
+def test_person_view_respects_uncertain_activation_from_legacy_approval(admin_client, monkeypatch):
+    application_id = functions.create_application_request(
+        "standard", "Exempel Privat", "ansokan@example.test", "", "", None,
+        personnummer="9001011234",
+    )
+    send_creation = Mock(side_effect=app.email_service.EmailDeliveryError(
+        "smtp_osakert", "Testtransporten saknar ett slutligt svar.",
+    ))
+    monkeypatch.setattr(app.email_service, "should_disable_email_sending", lambda: False)
+    monkeypatch.setattr(app.email_service, "send_creation_email", send_creation)
+    assert _post_decision(admin_client, application_id, "approved").status_code == 303
+
+    with functions.get_engine().connect() as conn:
+        before = conn.execute(select(outbound_mail.mail_deliveries_table)).one()
+    assert before.kind == "application_private_activation"
+    assert before.state == "uncertain"
+    assert before.attempts == 1
+    details_url = f"/admin/konton/pending/{before.account_id}"
+    page = admin_client.get(details_url)
+    assert page.status_code == 200
+    version = re.search(r'name="version" value="([^"]+)"', page.get_data(as_text=True))
+    assert version is not None
+    resend = admin_client.post(details_url, data={
+        "csrf_token": CSRF_TOKEN, "action": "activation", "confirm": "yes",
+        "version": version.group(1), "mail_operation": token_urlsafe(24),
+    }, follow_redirects=True)
+
+    assert resend.status_code == 200
+    assert [redirect.status_code for redirect in resend.history] == [303]
+    send_creation.assert_called_once()
+    with functions.get_engine().connect() as conn:
+        after = conn.execute(select(outbound_mail.mail_deliveries_table)).one()
+    assert after.id == before.id
+    assert after.state == "uncertain"
+    assert after.attempts == 1
 
 
 def test_active_supervisor_receives_access_email_on_approval(admin_client, monkeypatch):

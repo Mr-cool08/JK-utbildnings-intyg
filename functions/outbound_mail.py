@@ -280,7 +280,7 @@ def queue_account_mail(conn: Connection, kind: str, account_id: int, *, request_
         existing_job = conn.scalar(
             select(delivery.id)
             .where(
-                delivery.kind == kind,
+                delivery.kind.in_(("private_activation", "application_private_activation")),
                 delivery.account_id == account_id,
                 delivery.account_binding == binding,
                 delivery.state != "obsolete",
