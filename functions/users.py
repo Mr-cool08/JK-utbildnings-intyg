@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 
 from functions.database import (
     application_requests_table,
+    companies_table,
     company_users_table,
     organization_link_requests_table,
     password_resets_table,
@@ -743,79 +744,112 @@ def _complete_supervisor_legacy_email(
     normalized_email: str,
 ) -> tuple[bool, dict[str, int] | None, str | None]:
     from functions.outbound_mail import sqlite_company_application_mail_running
+    from functions.supervisors import company_credential_rows
 
     email_values = email_lookup_values(normalized_email)
-    with get_engine().begin() as conn:
-        if conn.dialect.name == "sqlite":
-            conn.exec_driver_sql("BEGIN IMMEDIATE")
-            if sqlite_company_application_mail_running(conn, email_values):
-                return False, None, "mail_running"
-        existing_total = 0
-        for query in (
-            select(supervisors_table.c.id).where(supervisors_table.c.email == email_hash),
-            select(pending_supervisors_table.c.id).where(
-                pending_supervisors_table.c.email == email_hash
-            ),
-            select(supervisor_connections_table.c.id).where(
-                supervisor_connections_table.c.supervisor_email == email_hash
-            ),
-            select(supervisor_link_requests_table.c.id).where(
-                supervisor_link_requests_table.c.supervisor_email == email_hash
-            ),
-            select(supervisor_password_resets_table.c.id).where(
-                supervisor_password_resets_table.c.email == email_hash
-            ),
-            select(organization_link_requests_table.c.id).where(
-                organization_link_requests_table.c.handled_by_supervisor_email == email_hash
-            ),
-            select(application_requests_table.c.id).where(
-                application_requests_table.c.account_type == "foretagskonto",
-                application_requests_table.c.email == email_hash,
-            ),
-            select(company_users_table.c.id).where(
-                company_users_table.c.role == "foretagskonto",
-                company_users_table.c.email == email_hash,
-            ),
-        ):
-            if conn.execute(query).first():
-                existing_total += 1
-        if not existing_total:
-            return False, None, "missing"
+    memberships = company_users_table.c
+    member_email = func.lower(func.trim(memberships.email))
+    membership_query = (
+        select(memberships.id, memberships.company_id, memberships.email)
+        .where(
+            memberships.role == "foretagskonto",
+            member_email.in_(email_values),
+        )
+        .order_by(memberships.id)
+    )
+    applications = application_requests_table.c
 
-        active_conflict = conn.execute(
-            select(supervisors_table.c.id).where(
-                supervisors_table.c.email.in_(email_values),
-                supervisors_table.c.email != email_hash,
-            )
-        ).first()
-        pending_conflict = conn.execute(
-            select(pending_supervisors_table.c.id).where(
-                pending_supervisors_table.c.email.in_(email_values),
-                pending_supervisors_table.c.email != email_hash,
-            )
-        ).first()
-        if active_conflict or pending_conflict:
-            return False, None, "email_in_use"
+    try:
+        with get_engine().begin() as conn:
+            if conn.dialect.name == "sqlite":
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+                if sqlite_company_application_mail_running(conn, email_values):
+                    return False, None, "mail_running"
 
-        try:
+            # Följ godkännandets låsordning från ansökan till företag och konto.
+            locked_applications = conn.execute(
+                select(applications.id, applications.email)
+                .where(
+                    applications.account_type == "foretagskonto",
+                    func.lower(func.trim(applications.email)).in_(email_values),
+                )
+                .order_by(applications.id)
+                .with_for_update()
+            ).all()
+            application_ids = [row.id for row in locked_applications if row.email == email_hash]
+            matched = conn.execute(membership_query).all()
+            legacy_fields = (
+                supervisors_table.c.email,
+                pending_supervisors_table.c.email,
+                supervisor_connections_table.c.supervisor_email,
+                supervisor_link_requests_table.c.supervisor_email,
+                supervisor_password_resets_table.c.email,
+                organization_link_requests_table.c.handled_by_supervisor_email,
+            )
+            has_legacy_reference = (
+                bool(application_ids)
+                or any(member.email.strip().lower() == email_hash for member in matched)
+                or any(
+                    conn.scalar(select(field).where(field == email_hash).limit(1)) is not None
+                    for field in legacy_fields
+                )
+            )
+            if not has_legacy_reference:
+                return False, None, "missing"
+            if len(matched) > 1:
+                return False, None, "email_in_use"
+
+            member = matched[0] if matched else None
+            if member is not None and member.company_id is not None:
+                company = conn.scalar(
+                    select(companies_table.c.id)
+                    .where(companies_table.c.id == member.company_id)
+                    .with_for_update()
+                )
+                if company is None:
+                    return False, None, "email_in_use"
+
+            credentials = company_credential_rows(conn, email_values, lock=True)
+            if conn.dialect.name == "postgresql" and not any(credentials.values()):
+                # Aktivering kan ha flyttat kontot mellan de två läsningarna.
+                credentials = company_credential_rows(conn, email_values, lock=True)
+            accounts = [*credentials["active"], *credentials["pending"]]
+            if len(accounts) > 1 or any(account.email != email_hash for account in accounts):
+                return False, None, "email_in_use"
+            locked_members = conn.execute(membership_query.with_for_update()).all()
+            if locked_members != matched:
+                return False, None, "email_in_use"
+            membership_id = member.id if member is not None else None
+
             summary = {
                 "supervisors": conn.execute(
                     update(supervisors_table)
-                    .where(supervisors_table.c.email == email_hash)
+                    .where(
+                        supervisors_table.c.id.in_(
+                            [account.id for account in credentials["active"]]
+                        ),
+                        supervisors_table.c.email == email_hash,
+                    )
                     .values(email=normalized_email)
                 ).rowcount
                 or 0,
                 "pending_supervisors": conn.execute(
                     update(pending_supervisors_table)
-                    .where(pending_supervisors_table.c.email == email_hash)
+                    .where(
+                        pending_supervisors_table.c.id.in_(
+                            [account.id for account in credentials["pending"]]
+                        ),
+                        pending_supervisors_table.c.email == email_hash,
+                    )
                     .values(email=normalized_email)
                 ).rowcount
                 or 0,
                 "application_requests": conn.execute(
                     update(application_requests_table)
                     .where(
-                        application_requests_table.c.account_type == "foretagskonto",
-                        application_requests_table.c.email == email_hash,
+                        applications.id.in_(application_ids),
+                        applications.account_type == "foretagskonto",
+                        applications.email == email_hash,
                     )
                     .values(email=normalized_email)
                 ).rowcount
@@ -823,10 +857,12 @@ def _complete_supervisor_legacy_email(
                 "company_users": conn.execute(
                     update(company_users_table)
                     .where(
-                        company_users_table.c.role == "foretagskonto",
-                        company_users_table.c.email == email_hash,
+                        memberships.id == membership_id,
+                        memberships.role == "foretagskonto",
+                        member_email == email_hash,
                     )
-                    .values(email=normalized_email)
+                    # En e-posträttning ska inte ändra portalens ordning bland äldre inloggningar.
+                    .values(email=normalized_email, updated_at=memberships.updated_at)
                 ).rowcount
                 or 0,
                 "supervisor_connections": _replace_supervisor_pair_reference(
@@ -857,8 +893,9 @@ def _complete_supervisor_legacy_email(
                 ).rowcount
                 or 0,
             }
-        except IntegrityError:
-            return False, None, "email_in_use"
+    except IntegrityError:
+        # Fånga utanför transaktionen så även tidigare omskrivningar i SQLite återställs.
+        return False, None, "email_in_use"
 
     logger.info("Admin kompletterade e-posthash för företagskonto")
     return True, summary, None
