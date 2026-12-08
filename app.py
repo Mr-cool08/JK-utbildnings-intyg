@@ -899,6 +899,14 @@ def create_user(pnr_hash: str):  # type: ignore[no-untyped-def]
     # Allow a pending user to set a password and activate the account.
     if internal_activation.is_internal_pending_account(pnr_hash):
         return _render_create_supervisor_page(invalid=True), 404
+    token = request.args.get("activation_token")
+    generation = None
+    if token is not None:
+        generation = internal_activation.read_private_activation(token, pnr_hash)
+        if generation is None or not functions.check_pending_user_hash(
+            pnr_hash, activation_generation=generation,
+        ):
+            return _render_create_supervisor_page(invalid=True), 404
     if request.method == "POST":
         password = request.form.get("password", "").strip()
         confirm = request.form.get("confirm", "").strip()
@@ -906,7 +914,13 @@ def create_user(pnr_hash: str):  # type: ignore[no-untyped-def]
             return _render_create_supervisor_page(error="Lösenorden måste matcha.", invalid=False)
         if len(password) < 8:
             return _render_create_supervisor_page(error="Lösenordet måste vara minst 8 tecken långt.", invalid=False)
-        if not functions.user_create_user(password, pnr_hash):
+        if generation is None:
+            activated = functions.user_create_user(password, pnr_hash)
+        else:
+            activated = functions.user_create_user(
+                password, pnr_hash, activation_generation=generation,
+            )
+        if not activated:
             logger.warning("Kunde inte aktivera det väntande privatkontot.")
             return _render_create_supervisor_page(
                 error=("Kontot kunde inte aktiveras. Kontrollera att länken är giltig."),
@@ -917,21 +931,21 @@ def create_user(pnr_hash: str):  # type: ignore[no-untyped-def]
             "success",
         )
         return redirect("/login")
-    if functions.check_pending_user_hash(pnr_hash):
-        return render_template(
-            "create_supervisor.html",
-            invalid=False,
-            page_title="Skapa konto",
-            heading="Skapa konto",
-            description=(
-                "Välj ett starkt lösenord för ditt konto. "
-                "Lösenordet måste vara minst åtta tecken långt."
-            ),
-            submit_text="Skapa konto",
-            invalid_message="Länken är ogiltig eller har redan använts.",
-        )
-    logger.warning("Privatkontot hittades inte vid aktivering.")
-    abort(404, description="Standardkonto hittades inte")
+    if generation is None and not functions.check_pending_user_hash(pnr_hash):
+        logger.warning("Privatkontot hittades inte vid aktivering.")
+        abort(404, description="Standardkonto hittades inte")
+    return render_template(
+        "create_supervisor.html",
+        invalid=False,
+        page_title="Skapa konto",
+        heading="Skapa konto",
+        description=(
+            "Välj ett starkt lösenord för ditt konto. "
+            "Lösenordet måste vara minst åtta tecken långt."
+        ),
+        submit_text="Skapa konto",
+        invalid_message="Länken är ogiltig eller har redan använts.",
+    )
 
 
 @app.route(internal_activation.ACTIVATION_PATH, methods=["GET", "POST"])
@@ -1777,14 +1791,14 @@ def _handle_standard_account_registration():
                     try:
                         def _send_creation_email_before_commit(
                             registration_result: dict[str, str],
-                        ) -> None:
+                        ) -> bool:
                             creation_link = url_for(
                                 "create_user",
                                 pnr_hash=registration_result["personnummer_hash"],
                                 _external=True,
                             )
                             try:
-                                email_service.send_creation_email(
+                                return email_service.send_creation_email(
                                     registration_result["email"],
                                     creation_link,
                                 )

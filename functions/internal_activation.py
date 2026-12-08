@@ -13,6 +13,8 @@ from typing import Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from flask import current_app
+from itsdangerous import BadData, URLSafeSerializer
 from sqlalchemy import (
     Column,
     DateTime,
@@ -90,6 +92,32 @@ class ActivationConfigurationError(RuntimeError):
 
 class ActivationResendBlocked(RuntimeError):
     pass
+
+
+def _private_activation_serializer() -> URLSafeSerializer:
+    secret = current_app.secret_key
+    if not secret:
+        raise ActivationConfigurationError("Webbplatsens signeringsnyckel saknas.")
+    return URLSafeSerializer(secret, salt="privatkonto-aktiveringsgeneration")
+
+
+def sign_private_activation(personnummer_hash: str, generation: str) -> str:
+    return _private_activation_serializer().dumps([personnummer_hash, generation])
+
+
+def read_private_activation(token: str, personnummer_hash: str) -> str | None:
+    try:
+        values = _private_activation_serializer().loads(token)
+    except BadData:
+        return None
+    if (
+        isinstance(values, list)
+        and len(values) == 2
+        and values[0] == personnummer_hash
+        and isinstance(values[1], str)
+    ):
+        return values[1]
+    return None
 
 
 @dataclass(frozen=True)

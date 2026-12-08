@@ -6,7 +6,7 @@ from typing import Any, Callable, TypedDict
 
 from sqlalchemy import Connection, func, insert, select, update
 from sqlalchemy.engine import Row
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from functions.database import (
     companies_table,
@@ -67,12 +67,14 @@ def _lock_organization(conn: Connection, orgnr: str) -> int | None:
     )
 
 
-def _lock_organization_supervisor(
+def organization_supervisor_aliases(
     conn: Connection,
     company_id: int,
     references: tuple[str, ...],
-    supervisor_id: int | None,
-    supervisor_password_hash: str | None,
+    supervisor_id: int | None = None,
+    supervisor_password_hash: str | None = None,
+    *,
+    for_update: bool = False,
 ) -> set[str]:
     logins = conn.scalars(
         select(company_users_table.c.email).where(
@@ -98,7 +100,9 @@ def _lock_organization_supervisor(
         active = active.where(supervisors_table.c.id == supervisor_id)
     if supervisor_password_hash is not None:
         active = active.where(supervisors_table.c.password == supervisor_password_hash)
-    active = active.order_by(supervisors_table.c.id).limit(1).with_for_update()
+    active = active.order_by(supervisors_table.c.id).limit(1)
+    if for_update:
+        active = active.with_for_update()
     return aliases if conn.scalar(active) is not None else set()
 
 
@@ -129,7 +133,7 @@ def register_standard_account(
     personnummer: str,
     orgnr: str | None = None,
     *,
-    before_commit: Callable[[dict[str, Any]], None] | None = None,
+    before_commit: Callable[[dict[str, Any]], bool | None] | None = None,
 ) -> dict[str, Any]:
     # Skapa ett väntande privatkonto och registrera eventuell org-förfrågan.
     cleaned_name = (name or "").strip()
@@ -167,7 +171,7 @@ def register_standard_account(
             raise ValueError("E-postadressen används redan för ett befintligt konto.")
 
         try:
-            conn.execute(
+            created = conn.execute(
                 insert(pending_users_table).values(
                     username=cleaned_name,
                     email=normalized_email,
@@ -223,7 +227,20 @@ def register_standard_account(
             "organization_request_created": bool(normalized_orgnr),
         }
         if before_commit is not None:
-            before_commit(result)
+            sent = before_commit(result)
+            if isinstance(sent, bool):
+                from functions.outbound_mail import record_registration_activation
+
+                try:
+                    with conn.begin_nested():
+                        record_registration_activation(
+                            conn, created.inserted_primary_key[0], sent=sent,
+                        )
+                except SQLAlchemyError as exc:
+                    logger.warning(
+                        "Utskickshistoriken för registreringen kunde inte sparas (%s).",
+                        type(exc).__name__,
+                    )
 
     logger.info("Registrerade väntande privatkonto %s", mask_hash(personnummer_hash))
     return result
@@ -343,8 +360,9 @@ def approve_organization_link_request(
         # ordning som vid administrativ handläggning av en koppling.
         if personnummer is not None:
             lock_private_account_writes(conn, personnummer)
-        supervisor_aliases = _lock_organization_supervisor(
+        supervisor_aliases = organization_supervisor_aliases(
             conn, company_id, supervisor_email_values, supervisor_id, supervisor_password_hash,
+            for_update=True,
         )
         if not supervisor_aliases:
             return False, None, "invalid_supervisor"
@@ -434,8 +452,9 @@ def reject_organization_link_request(
         company_id = _lock_organization(conn, normalized_orgnr)
         if company_id is None:
             return False, None, "invalid_supervisor"
-        if not _lock_organization_supervisor(
+        if not organization_supervisor_aliases(
             conn, company_id, supervisor_email_values, supervisor_id, supervisor_password_hash,
+            for_update=True,
         ):
             return False, None, "invalid_supervisor"
         request_row = conn.execute(

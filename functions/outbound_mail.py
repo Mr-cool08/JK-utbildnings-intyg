@@ -5,6 +5,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Sequence
+from uuid import uuid4
 
 from sqlalchemy import (
     Column,
@@ -26,6 +27,7 @@ from sqlalchemy.sql import Select
 from functions.database import (
     application_requests_table,
     companies_table,
+    company_users_table,
     get_engine,
     metadata,
     organization_link_requests_table,
@@ -36,8 +38,9 @@ from functions.database import (
     users_table,
 )
 from functions.emails import service as email_service
-from functions.hashing import email_lookup_values, hash_value
-from functions.internal_activation import has_internal_activation
+from functions.hashing import _is_valid_hash, email_lookup_values, hash_value
+from functions.internal_activation import has_internal_activation, sign_private_activation
+from functions.organization_links import organization_supervisor_aliases
 from functions.password_resets import create_account_reset_token
 from functions.supervisors import pending_supervisor_activation_token
 
@@ -48,6 +51,7 @@ MAX_BATCH_SIZE = 10
 PAGE_SIZE = 25
 RUNNING_TIMEOUT = timedelta(minutes=15)
 RESET_RETRY_PERIOD = timedelta(hours=48)
+REGISTRATION_ACTIVATION = "private_registration_activation"
 
 mail_deliveries_table = Table(
     "admin_mail_deliveries",
@@ -71,6 +75,7 @@ delivery = mail_deliveries_table.c
 
 KIND_LABELS = {
     "private_activation": "Aktivering av privatkonto",
+    REGISTRATION_ACTIVATION: "Aktivering vid privat registrering",
     "company_activation": "Aktivering av företagskonto",
     "private_reset": "Återställning av privatkonto",
     "company_reset": "Återställning av företagskonto",
@@ -114,6 +119,7 @@ DEFINITE_SMTP_CODES = {
 
 ACCOUNT_KINDS = {
     "private_activation": pending_users_table,
+    REGISTRATION_ACTIVATION: pending_users_table,
     "company_activation": pending_supervisors_table,
     "private_reset": users_table,
     "company_reset": supervisors_table,
@@ -129,6 +135,7 @@ class Target:
     identity: str | None = None
     company_name: str | None = None
     context: str | None = None
+    activation_generation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -166,8 +173,18 @@ def mask_recipient(email: str) -> str:
     return f"{local[:1]}•••@{domain[:1]}•••.{suffix}"
 
 
+def _private_activation_binding(account_id: int, identity: str, generation: str | None) -> str:
+    if generation is not None:
+        identity = f"{identity}:{generation}"
+    return hash_value(f"mail-account:{pending_users_table.name}:{account_id}:{identity}")
+
+
 def _binding(account: Row, table: Table) -> str:
-    if table is pending_users_table or table is users_table:
+    if table is pending_users_table:
+        return _private_activation_binding(
+            account.id, account.personnummer, account.activation_generation,
+        )
+    if table is users_table:
         identity = account.personnummer
     else:
         # These tables lack a durable person identity. Require a new explicit send
@@ -178,7 +195,9 @@ def _binding(account: Row, table: Table) -> str:
 
 def _account_query(table: Table) -> Select:
     columns = table.c
-    if table is pending_users_table or table is users_table:
+    if table is pending_users_table:
+        return select(columns.id, columns.email, columns.personnummer, columns.activation_generation)
+    if table is users_table:
         return select(columns.id, columns.email, columns.personnummer)
     return select(columns.id, columns.email, columns.created_at)
 
@@ -263,9 +282,44 @@ def queue_organization_link_mail(conn: Connection, request_id: int, *, approved:
     return _insert_job(conn, kind, request_id, "decision")
 
 
+def retarget_failed_private_activation(
+    conn: Connection, account_id: int, identity: str, old_generation: str | None, generation: str,
+) -> None:
+    # Ett definitivt uteblivet utskick kan återförsökas med den nya länken.
+    old_binding = _private_activation_binding(account_id, identity, old_generation)
+    conn.execute(
+        update(mail_deliveries_table)
+        .where(
+            delivery.kind.in_(("private_activation", "application_private_activation")),
+            delivery.account_id == account_id,
+            delivery.account_binding == old_binding,
+            delivery.state.in_(("failed", "disabled")),
+            delivery.attempts < MAX_ATTEMPTS,
+        )
+        .values(account_binding=_private_activation_binding(account_id, identity, generation))
+    )
+
+
+def record_registration_activation(conn: Connection, account_id: int, *, sent: bool) -> None:
+    pending = pending_users_table.c
+    account = conn.execute(
+        _account_query(pending_users_table).where(pending.id == account_id)
+    ).one()
+    job_id = _insert_job(conn, REGISTRATION_ACTIVATION, account_id, uuid4().hex, account=account)
+    conn.execute(
+        update(mail_deliveries_table)
+        .where(delivery.id == job_id, delivery.state == "queued")
+        .values(state="accepted" if sent else "disabled", attempts=1, last_attempt_at=func.now())
+    )
+
+
 def queue_account_mail(conn: Connection, kind: str, account_id: int, *, request_key: str) -> int:
     """Reserve a confirmed send or reuse the pending account's activation job."""
-    if kind.startswith("application_") or kind not in ACCOUNT_KINDS:
+    if (
+        kind.startswith("application_")
+        or kind == REGISTRATION_ACTIVATION
+        or kind not in ACCOUNT_KINDS
+    ):
         raise ValueError("Ogiltig typ av kontoutskick.")
     if not request_key or len(request_key) > 128:
         raise ValueError("Utskicket saknar giltig bekräftelse.")
@@ -300,13 +354,90 @@ def queue_account_mail(conn: Connection, kind: str, account_id: int, *, request_
     return _insert_job(conn, kind, account_id, request_key, account=account)
 
 
+def _validate_company_application(
+    conn: Connection, application: Row, account: Row, email: str,
+) -> None:
+    references = email_lookup_values(email)
+    login = company_users_table.c
+    company = companies_table.c
+    linked_logins = conn.execute(
+        select(login.email, company.orgnr)
+        .join(companies_table, login.company_id == company.id)
+        .where(
+            login.created_via_application_id == application.id,
+            login.role == "foretagskonto",
+        )
+        .limit(2)
+    ).all()
+    if (
+        application.account_type != "foretagskonto"
+        or application.email not in references
+        or account.email not in references
+        or len(linked_logins) != 1
+        or linked_logins[0].email not in references
+        or linked_logins[0].orgnr != application.orgnr_normalized
+    ):
+        raise UnavailableTarget("object_changed")
+
+
+def _admin_approval_email(conn: Connection, request: Row, company_id: int) -> str | None:
+    from services.admin_work_companies import _LINK_APPROVED, link_history
+
+    login = company_users_table.c
+    event = link_history.c
+    emails = conn.scalars(
+        select(login.email)
+        .join(link_history, event.login_id == login.id)
+        .where(
+            login.company_id == company_id,
+            login.role == "foretagskonto",
+            event.company_id == company_id,
+            event.source == "person",
+            event.request_id == request.id,
+            event.action == _LINK_APPROVED,
+            event.created_at == request.handled_at,
+        )
+        .limit(2)
+    ).all()
+    return emails[0] if len(emails) == 1 else None
+
+
+def _validate_approved_link(conn: Connection, request: Row, company: Row | None) -> None:
+    if company is None:
+        raise UnavailableTarget("object_changed")
+    reference = request.handled_by_supervisor_email or _admin_approval_email(
+        conn, request, company.id,
+    )
+    if not reference:
+        raise UnavailableTarget("object_changed")
+    if _is_valid_hash(reference):
+        references = (reference,)
+    else:
+        try:
+            references = email_lookup_values(reference)
+        except ValueError as exc:
+            raise UnavailableTarget("object_changed") from exc
+    aliases = organization_supervisor_aliases(conn, company.id, references)
+    links = supervisor_connections_table.c
+    if not aliases or conn.scalar(
+        select(links.id)
+        .where(
+            links.supervisor_email.in_(aliases),
+            links.user_personnummer == request.user_personnummer,
+        )
+        .limit(1)
+    ) is None:
+        raise UnavailableTarget("object_changed")
+
+
 def _resolve_target(conn: Connection, row: Row) -> Target:
     application = None
     if row.kind.startswith("application_"):
         app = application_requests_table.c
         application = conn.execute(
             select(
-                app.email, app.status, app.account_type, app.company_name, app.decision_reason
+                app.id, app.email, app.status, app.account_type, app.company_name,
+                app.decision_reason, app.orgnr_normalized,
             ).where(app.id == row.object_id)
         ).one_or_none()
         if application is None:
@@ -328,36 +459,24 @@ def _resolve_target(conn: Connection, row: Row) -> Target:
         requests = organization_link_requests_table.c
         org_request = conn.execute(
             select(
+                requests.id,
                 requests.status,
                 requests.user_email,
                 requests.user_personnummer,
                 requests.orgnr_normalized,
                 requests.handled_by_supervisor_email,
+                requests.handled_at,
             ).where(requests.id == row.object_id)
         ).one_or_none()
         if org_request is None or row.kind != f"organization_link_{org_request.status}":
             raise UnavailableTarget("object_changed")
+        company = conn.execute(
+            select(companies_table.c.id, companies_table.c.name).where(
+                companies_table.c.orgnr == org_request.orgnr_normalized
+            )
+        ).one_or_none()
         if org_request.status == "approved":
-            supervisor_email = org_request.handled_by_supervisor_email
-            if not supervisor_email:
-                raise UnavailableTarget("object_changed")
-            try:
-                references = email_lookup_values(supervisor_email)
-            except ValueError:
-                references = (supervisor_email,)
-            links = supervisor_connections_table.c
-            if (
-                conn.scalar(
-                    select(links.id)
-                    .where(
-                        links.supervisor_email.in_(references),
-                        links.user_personnummer == org_request.user_personnummer,
-                    )
-                    .limit(1)
-                )
-                is None
-            ):
-                raise UnavailableTarget("object_changed")
+            _validate_approved_link(conn, org_request, company)
         reference = conn.scalar(
             select(users_table.c.email).where(
                 users_table.c.personnummer == org_request.user_personnummer
@@ -371,11 +490,7 @@ def _resolve_target(conn: Connection, row: Row) -> Target:
             )
         if reference is None:
             raise UnavailableTarget("object_changed")
-        name = conn.scalar(
-            select(companies_table.c.name).where(
-                companies_table.c.orgnr == org_request.orgnr_normalized
-            )
-        )
+        name = company.name if company is not None else None
         email = _resolve_account_email(reference, org_request.user_email)
         return Target(
             email, company_name=name or f"organisationsnummer {org_request.orgnr_normalized}"
@@ -390,11 +505,15 @@ def _resolve_target(conn: Connection, row: Row) -> Target:
     identity = account.personnummer if table is pending_users_table else None
     if identity and has_internal_activation(conn, identity):
         raise UnavailableTarget("object_changed")
+    email = _resolve_account_email(
+        account.email, application.email if application is not None else None
+    )
+    if application is not None and row.kind.startswith("application_company_"):
+        _validate_company_application(conn, application, account, email)
     return Target(
-        _resolve_account_email(
-            account.email, application.email if application is not None else None
-        ),
+        email,
         identity=identity,
+        activation_generation=account.activation_generation if identity is not None else None,
     )
 
 
@@ -436,6 +555,9 @@ def _prepare_link(
     conn: Connection, row: Row, target: Target, url: Callable[..., str]
 ) -> str | None:
     if target.identity is not None:
+        if target.activation_generation is not None:
+            token = sign_private_activation(target.identity, target.activation_generation)
+            return url("create_user", pnr_hash=target.identity, activation_token=token)
         return url("create_user", pnr_hash=target.identity)
     if row.kind.endswith("company_activation"):
         token = pending_supervisor_activation_token(conn, target.email, account_id=row.account_id)
@@ -495,7 +617,10 @@ def _expired(row: Row, now: datetime) -> bool:
 
 
 def _recipient_version(target: Target, key: bytes) -> str:
-    return hmac.digest(key, f"mail-preview:{target.email}".encode(), "sha256").hex()
+    destination = target.email
+    if target.activation_generation is not None:
+        destination = f"{destination}\0{target.activation_generation}"
+    return hmac.digest(key, f"mail-preview:{destination}".encode(), "sha256").hex()
 
 
 def dispatch_mail(
@@ -512,6 +637,8 @@ def dispatch_mail(
         row = conn.execute(select(mail_deliveries_table).where(delivery.id == job_id)).one_or_none()
         if row is None:
             return DeliveryResult("obsolete", "object_changed")
+        if row.kind == REGISTRATION_ACTIVATION:
+            return _stored_result(row, now)
         if expected_attempts is None:
             if row.state != "queued":
                 return _stored_result(row, now)
@@ -539,6 +666,7 @@ def dispatch_mail(
                 delivery.id == job_id,
                 delivery.state == row.state,
                 delivery.attempts == row.attempts,
+                delivery.account_binding == row.account_binding,
             )
             .values(
                 state="running", error_code=None, attempts=row.attempts + 1, last_attempt_at=now
@@ -618,6 +746,7 @@ def _history_item(
         "attempts": row.attempts,
         "retryable": (
             recipient is not None
+            and row.kind != REGISTRATION_ACTIVATION
             and outcome.state in {"queued", "failed", "disabled"}
             and row.attempts < MAX_ATTEMPTS
         ),

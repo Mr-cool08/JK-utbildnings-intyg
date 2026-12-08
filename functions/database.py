@@ -75,6 +75,7 @@ pending_users_table = Table(
     Column("email", String, nullable=False),
     Column("personnummer", String, nullable=False, unique=True),
     Column("orgnr_normalized", String, nullable=False, server_default="", index=True),
+    Column("activation_generation", String(32)),
 )
 
 users_table = Table(
@@ -1697,6 +1698,10 @@ def _migration_0029_admin_delivery_history(conn: Connection) -> None:
     )
 
 
+def _migration_0030_pending_private_activation_generation(conn: Connection) -> None:
+    _add_column_if_missing(conn, pending_users_table.name, "activation_generation", "VARCHAR(32)")
+
+
 def _migration_0031_expiry_reminder_document_keys(conn: Connection) -> None:
     from functions.reminder_tracking import (
         legacy_reminder_deliveries_table,
@@ -1867,6 +1872,10 @@ MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0027_admin_case_notes", _migration_0027_admin_case_notes),
     ("0028_admin_upload_receipts", _migration_0028_admin_upload_receipts),
     ("0029_admin_delivery_history", _migration_0029_admin_delivery_history),
+    (
+        "0030_pending_private_activation_generation",
+        _migration_0030_pending_private_activation_generation,
+    ),
     ("0031_expiry_reminder_document_keys", _migration_0031_expiry_reminder_document_keys),
     ("0032_admin_upload_receipt_sqlite_unlink", _migration_0032_admin_upload_receipt_sqlite_unlink),
 ]

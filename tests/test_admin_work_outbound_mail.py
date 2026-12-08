@@ -11,14 +11,20 @@ import functions
 from functions import outbound_mail
 from functions.database import (
     application_requests_table,
+    companies_table,
     company_users_table,
     organization_link_requests_table,
     password_resets_table,
     pending_supervisors_table,
+    pending_users_table,
     supervisor_connections_table,
+    supervisors_table,
     users_table,
 )
 from functions.emails import service as email_service
+from functions.users import admin_update_user_account_by_hash
+from functions.hashing import hash_value
+from services import admin_work_companies
 
 
 CONFIRMATION_KEY = b"fixture signing key"
@@ -42,9 +48,15 @@ def _retry(job_id, row):
     )
 
 
-def test_smtp_failure_after_approval_can_retry_only_mail(empty_db, monkeypatch):
-    mailbox = "kontakt@example.test"
-    monkeypatch.setenv("DISABLE_EMAILS", "false")
+def _approved_company_application(engine, mailbox, *, active_login=False, legacy_login=False):
+    if active_login or legacy_login:
+        account_table = supervisors_table if active_login else pending_supervisors_table
+        account_email = hash_value(mailbox) if legacy_login else mailbox
+        values = {"name": "Äldre kontakt", "email": account_email}
+        if active_login:
+            values["password"] = "hashed"
+        with engine.begin() as conn:
+            conn.execute(account_table.insert().values(**values))
     app_id = functions.create_application_request(
         "foretagskonto",
         "Testföretaget",
@@ -57,11 +69,21 @@ def test_smtp_failure_after_approval_can_retry_only_mail(empty_db, monkeypatch):
         invoice_reference="Testreferens",
     )
     functions.approve_application_request(app_id, "Testadmin")
-    with empty_db.begin() as conn:
-        job_id = outbound_mail.queue_application_mail(conn, app_id, activated_account_needed=True)
-        assert job_id == outbound_mail.queue_application_mail(
-            conn, app_id, activated_account_needed=True
+    with engine.begin() as conn:
+        job_id = outbound_mail.queue_application_mail(
+            conn, app_id, activated_account_needed=not active_login
         )
+        assert job_id == outbound_mail.queue_application_mail(
+            conn, app_id, activated_account_needed=not active_login
+        )
+    return app_id, job_id
+
+
+@pytest.mark.parametrize("legacy_login", [False, True])
+def test_smtp_failure_after_approval_can_retry_only_mail(empty_db, monkeypatch, legacy_login):
+    mailbox = "kontakt@example.test"
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    _app_id, job_id = _approved_company_application(empty_db, mailbox, legacy_login=legacy_login)
 
     calls = []
 
@@ -89,6 +111,54 @@ def test_smtp_failure_after_approval_can_retry_only_mail(empty_db, monkeypatch):
         assert (
             conn.scalar(select(func.count()).select_from(outbound_mail.mail_deliveries_table)) == 1
         )
+
+
+@pytest.mark.parametrize("invalid_relation", ["removed", "moved", "changed_address"])
+@pytest.mark.parametrize("active_login", [False, True])
+def test_company_application_retry_requires_the_original_login_and_company(
+    empty_db, monkeypatch, invalid_relation, active_login
+):
+    mailbox = "kontakt@example.test"
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    app_id, job_id = _approved_company_application(empty_db, mailbox, active_login=active_login)
+    calls = []
+
+    def refuse(email, _link):
+        calls.append(email)
+        raise email_service.EmailDeliveryError("smtp_mottagare_avvisad", "avvisat")
+
+    send_method = "send_password_reset_email" if active_login else "send_creation_email"
+    monkeypatch.setattr(email_service, send_method, refuse)
+    assert outbound_mail.dispatch_mail(job_id, _url).state == "failed"
+    row = _selected(job_id)
+    assert row["retryable"] is True
+
+    company_login = company_users_table.c.created_via_application_id == app_id
+    with empty_db.begin() as conn:
+        if invalid_relation == "removed":
+            conn.execute(delete(company_users_table).where(company_login))
+        elif invalid_relation == "moved":
+            other_company_id = conn.scalar(
+                companies_table.insert()
+                .values(orgnr="5560160680", name="Annat företag")
+                .returning(companies_table.c.id)
+            )
+            conn.execute(
+                update(company_users_table)
+                .where(company_login)
+                .values(company_id=other_company_id)
+            )
+        else:
+            conn.execute(
+                update(company_users_table).where(company_login).values(email="ny@example.test")
+            )
+
+    assert _retry(job_id, row).state == "changed"
+    new_preflight = _selected(job_id)
+    assert new_preflight["status"] == "obsolete"
+    assert new_preflight["retryable"] is False
+    assert new_preflight["attempts"] == 1
+    assert calls == [mailbox]
 
 
 def _private_reset(engine):
@@ -195,11 +265,56 @@ def test_disabled_mail_creates_neither_link_nor_accepted_outcome(empty_db, monke
         assert conn.scalar(select(func.count()).select_from(password_resets_table)) == 0
 
 
-def test_approval_mail_cannot_be_retried_after_company_link_is_removed(empty_db, monkeypatch):
-    monkeypatch.setenv("DISABLE_EMAILS", "false")
+@pytest.mark.parametrize("database_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgres"])
+def test_corrected_address_can_use_new_job_after_failed_attempts_are_exhausted(request, database_fixture):
+    engine = request.getfixturevalue(database_fixture)
+    original_email = "forsta@example.test"
+    assert functions.admin_create_user(original_email, "Testperson", "9001011234")
+    with engine.begin() as conn:
+        account = conn.execute(select(pending_users_table)).one()
+        old_job = outbound_mail.queue_account_mail(
+            conn, "private_activation", account.id, request_key="previous",
+        )
+        deliveries = outbound_mail.mail_deliveries_table
+        conn.execute(update(deliveries).where(deliveries.c.id == old_job).values(
+            state="failed", attempts=outbound_mail.MAX_ATTEMPTS,
+        ))
+
+    changed, _, _ = admin_update_user_account_by_hash(
+        account.personnummer, "korrigerad@example.test", account.username,
+    )
+    assert changed
+    with engine.begin() as conn:
+        new_job = outbound_mail.queue_account_mail(
+            conn, "private_activation", account.id, request_key="corrected",
+        )
+
+    assert new_job != old_job
+    assert _selected(old_job)["status"] == "obsolete"
+    assert _selected(new_job)["status"] == "queued"
+    assert _selected(new_job)["attempts"] == 0
+
+
+def _organization_link_request(engine, *, approved=False):
     person = "test-hash"
     manager = "foretag@example.test"
-    with empty_db.begin() as conn:
+    manager_reference = hash_value(manager)
+    with engine.begin() as conn:
+        company_id = conn.scalar(
+            companies_table.insert()
+            .values(orgnr="5569668337", name="Testföretaget")
+            .returning(companies_table.c.id)
+        )
+        conn.execute(
+            company_users_table.insert().values(
+                company_id=company_id, role="foretagskonto", name="Testföretaget", email=manager
+            )
+        )
+        conn.execute(
+            supervisors_table.insert().values(
+                name="Testföretaget", email=manager_reference, password="hashed"
+            )
+        )
         conn.execute(
             users_table.insert().values(
                 username="Test",
@@ -215,19 +330,33 @@ def test_approval_mail_cannot_be_retried_after_company_link_is_removed(empty_db,
                 user_personnummer=person,
                 user_name="Test",
                 user_email="test@example.test",
-                status="approved",
-                handled_by_supervisor_email=manager,
+                status="approved" if approved else "pending",
+                handled_by_supervisor_email=manager_reference if approved else None,
             )
             .returning(organization_link_requests_table.c.id)
         )
-        conn.execute(
-            supervisor_connections_table.insert().values(
-                user_personnummer=person,
-                supervisor_email=manager,
+        if approved:
+            conn.execute(
+                supervisor_connections_table.insert().values(
+                    user_personnummer=person,
+                    supervisor_email=manager,
+                )
             )
-        )
-        job_id = outbound_mail.queue_organization_link_mail(conn, request_id, approved=True)
+    return company_id, request_id
 
+
+def _approved_organization_link(engine):
+    _company_id, request_id = _organization_link_request(engine, approved=True)
+    with engine.begin() as conn:
+        return outbound_mail.queue_organization_link_mail(conn, request_id, approved=True)
+
+
+@pytest.mark.parametrize("removed_relation", ["connection", "company_login", "supervisor"])
+def test_approval_mail_cannot_be_retried_after_company_link_is_invalidated(
+    empty_db, monkeypatch, removed_relation
+):
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    job_id = _approved_organization_link(empty_db)
     calls = []
 
     def refuse(email, company):
@@ -238,11 +367,93 @@ def test_approval_mail_cannot_be_retried_after_company_link_is_removed(empty_db,
     assert outbound_mail.dispatch_mail(job_id, _url).state == "failed"
     row = _selected(job_id)
     assert row["retryable"] is True
+    table = {
+        "connection": supervisor_connections_table,
+        "company_login": company_users_table,
+        "supervisor": supervisors_table,
+    }[removed_relation]
     with empty_db.begin() as conn:
-        conn.execute(delete(supervisor_connections_table))
+        conn.execute(delete(table))
     assert _retry(job_id, row).state == "changed"
-    assert not _selected(job_id)["retryable"]
-    assert len(calls) == 1
+    new_preflight = _selected(job_id)
+    assert new_preflight["status"] == "obsolete"
+    assert new_preflight["retryable"] is False
+    assert new_preflight["attempts"] == 1
+    assert calls == [("test@example.test", "Testföretaget")]
+
+
+def test_organization_link_retry_requires_confirmation_of_new_private_address(
+    empty_db, monkeypatch
+):
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    job_id = _approved_organization_link(empty_db)
+    messages = []
+
+    def send(email, _company):
+        messages.append(email)
+        if len(messages) == 1:
+            raise email_service.EmailDeliveryError("smtp_mottagare_avvisad", "avvisat")
+        return True
+
+    monkeypatch.setattr(email_service, "send_organization_link_approved_email", send)
+    assert outbound_mail.dispatch_mail(job_id, _url).state == "failed"
+    old_preflight = _selected(job_id)
+    with empty_db.begin() as conn:
+        conn.execute(update(users_table).values(email="ny@example.test"))
+
+    assert _retry(job_id, old_preflight).state == "changed"
+    new_preflight = _selected(job_id)
+    assert new_preflight["attempts"] == 1
+    assert new_preflight["recipient_version"] != old_preflight["recipient_version"]
+    assert _retry(job_id, new_preflight).state == "accepted"
+    assert messages == ["test@example.test", "ny@example.test"]
+
+
+def test_admin_organization_link_mail_requires_the_matching_approval_event(empty_db, monkeypatch):
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    company_id, request_id = _organization_link_request(empty_db)
+    job_id = admin_work_companies.resolve_request(
+        company_id,
+        "person",
+        request_id,
+        actor=5,
+        decision="approve",
+        reason="Dokumenterat godkännande",
+        queue_mail=outbound_mail.queue_organization_link_mail,
+    )
+    assert job_id is not None
+    calls = []
+
+    def refuse(email, company):
+        calls.append((email, company))
+        raise email_service.EmailDeliveryError("smtp_mottagare_avvisad", "avvisat")
+
+    monkeypatch.setattr(email_service, "send_organization_link_approved_email", refuse)
+    assert outbound_mail.dispatch_mail(job_id, _url).state == "failed"
+    preview = _selected(job_id)
+    assert preview["retryable"] is True
+
+    request = organization_link_requests_table.c
+    with empty_db.begin() as conn:
+        handled = conn.execute(
+            select(request.status, request.handled_by_supervisor_email, request.handled_at)
+            .where(request.id == request_id)
+        ).one()
+        assert handled.status == "approved"
+        assert handled.handled_by_supervisor_email is None
+        assert handled.handled_at is not None
+        conn.execute(
+            update(organization_link_requests_table)
+            .where(request.id == request_id)
+            .values(handled_at=handled.handled_at + timedelta(seconds=1))
+        )
+
+    assert _retry(job_id, preview).state == "changed"
+    new_preview = _selected(job_id)
+    assert new_preview["status"] == "obsolete"
+    assert new_preview["retryable"] is False
+    assert new_preview["attempts"] == 1
+    assert calls == [("test@example.test", "Testföretaget")]
 
 
 def test_abandoned_running_mail_is_reported_as_uncertain(empty_db):

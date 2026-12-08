@@ -134,6 +134,7 @@ def test_admin_upload_logging_masks_sensitive_data(empty_db, caplog):
     "link_template",
     [
         "/create_user/{token}", "/foretagskonto/skapa/{token}",
+        "/create_user/personreferens?activation_token={token}",
         "/aktivera-privatkonto?token={token}", "/aterstall-losenord/{token}",
         "/foretagskonto/aterstall-losenord/{token}",
         "/foretagskonto/skapa/{token}/saknas",
@@ -143,6 +144,7 @@ def test_account_link_value_omitted_from_access_and_error_logs(
     empty_db, caplog, monkeypatch, link_template,
 ):
     monkeypatch.setattr(app, "_is_pytest_running", lambda: False)
+    monkeypatch.setattr(app.logger, "propagate", True)
     caplog.set_level(logging.DEBUG, logger="app")
     token = token_urlsafe(24)
     response = app.app.test_client().get(link_template.format(token=token))
@@ -153,25 +155,33 @@ def test_account_link_value_omitted_from_access_and_error_logs(
     assert token not in caplog.text
 
 
-def test_account_link_is_omitted_from_referrer_logs(empty_db, caplog, monkeypatch):
+@pytest.mark.parametrize("link_template", [
+    "/aterstall-losenord/{token}", "/create_user/personreferens?activation_token={token}",
+])
+def test_account_link_is_omitted_from_referrer_logs(empty_db, caplog, monkeypatch, link_template):
     monkeypatch.setattr(app, "_is_pytest_running", lambda: False)
+    monkeypatch.setattr(app.logger, "propagate", True)
     caplog.set_level(logging.DEBUG, logger="app")
     token = token_urlsafe(24)
     response = app.app.test_client().get("/", headers={
-        "Referer": f"https://example.test/aterstall-losenord/{token}",
+        "Referer": "https://example.test" + link_template.format(token=token),
     })
     assert response.status_code == 200
     assert "Begäran headers" in caplog.text
+    assert "'Referer': '***'" in caplog.text
     assert token not in caplog.text
 
 
-def test_direct_server_access_log_omits_account_link(monkeypatch):
+@pytest.mark.parametrize("link_template", [
+    "/aterstall-losenord/{token}", "/create_user/personreferens?activation_token={token}",
+])
+def test_direct_server_access_log_omits_account_link(monkeypatch, link_template):
     messages = []
     handler = object.__new__(app.AccessLogRequestHandler)
     token = token_urlsafe(24)
     handler.command = "GET"
     handler.request_version = "HTTP/1.1"
-    handler.path = f"/aterstall-losenord/{token}"
+    handler.path = link_template.format(token=token)
     handler.requestline = f"GET {handler.path} HTTP/1.1"
     monkeypatch.setattr(handler, "log", lambda _level, fmt, *values: messages.append(fmt % values))
 

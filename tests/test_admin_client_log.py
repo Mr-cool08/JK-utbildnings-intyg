@@ -11,7 +11,8 @@ def _admin_client():
     return client
 
 
-def test_admin_client_log_records_warning_without_form_values(_empty_db, caplog):
+def test_admin_client_log_records_warning_without_form_values(_empty_db, caplog, monkeypatch):
+    monkeypatch.setattr(app.logger, "propagate", True)
     client = _admin_client()
     payload = {
         "message": "Svarade inte med JSON.",

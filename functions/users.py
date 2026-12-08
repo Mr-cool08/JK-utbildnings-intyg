@@ -6,6 +6,7 @@ from contextlib import nullcontext
 from functools import lru_cache
 import os
 from typing import Any, Optional
+from uuid import uuid4
 
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.engine import Connection
@@ -100,7 +101,9 @@ def check_pending_user(personnummer: str) -> bool:
     return row is not None
 
 
-def check_pending_user_hash(personnummer_hash: str) -> bool:
+def check_pending_user_hash(
+    personnummer_hash: str, *, activation_generation: str | None = None,
+) -> bool:
     # Return True if a pending user with ``personnummer_hash`` exists.
     if not _is_valid_hash(personnummer_hash):
         logger.warning("Avvisade ogiltig hash för personnummer")
@@ -108,7 +111,8 @@ def check_pending_user_hash(personnummer_hash: str) -> bool:
     with get_engine().connect() as conn:
         row = conn.execute(
             select(pending_users_table.c.id).where(
-                pending_users_table.c.personnummer == personnummer_hash
+                pending_users_table.c.personnummer == personnummer_hash,
+                pending_users_table.c.activation_generation == activation_generation,
             )
         ).first()
     return row is not None
@@ -179,12 +183,16 @@ def admin_create_user(email: str, username: str, personnummer: str) -> bool:
     return True
 
 
-def user_create_user(password: str, personnummer_hash: str) -> bool:
+def user_create_user(
+    password: str, personnummer_hash: str, *, activation_generation: str | None = None,
+) -> bool:
     # Move a pending user identified by ``personnummer_hash`` into users.
     from functions.internal_activation import has_internal_activation
 
     try:
         with get_engine().begin() as conn:
+            if conn.dialect.name == "sqlite":
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
             lock_private_account_writes(conn, personnummer_hash)
             if has_internal_activation(conn, personnummer_hash):
                 return False
@@ -200,7 +208,10 @@ def user_create_user(password: str, personnummer_hash: str) -> bool:
                     pending_users_table.c.orgnr_normalized,
                     pending_users_table.c.username,
                     pending_users_table.c.personnummer,
-                ).where(pending_users_table.c.personnummer == personnummer_hash)
+                ).where(
+                    pending_users_table.c.personnummer == personnummer_hash,
+                    pending_users_table.c.activation_generation == activation_generation,
+                )
             ).first()
             if not row:
                 logger.warning("Pending user %s not found", mask_hash(personnummer_hash))
@@ -948,12 +959,18 @@ def admin_update_user_account_by_hash(
     email_values = email_lookup_values(normalized_email)
     own_transaction = conn is None
     with (nullcontext(conn) if conn is not None else get_engine().begin()) as conn:
+        if own_transaction and conn.dialect.name == "sqlite":
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
         lock_private_account_writes(conn, pnr_hash)
         user_row = conn.execute(
             select(users_table.c.email).where(users_table.c.personnummer == pnr_hash)
         ).first()
         pending_row = conn.execute(
-            select(pending_users_table.c.id, pending_users_table.c.email).where(
+            select(
+                pending_users_table.c.id,
+                pending_users_table.c.email,
+                pending_users_table.c.activation_generation,
+            ).where(
                 pending_users_table.c.personnummer == pnr_hash
             )
         ).first()
@@ -982,12 +999,22 @@ def admin_update_user_account_by_hash(
             ).rowcount
             or 0
         )
-        if (
-            pending_row is not None
-            and pending_row.email != normalized_email
-            and has_internal_activation(conn, pnr_hash)
-        ):
-            queue_activation(conn, pending_row.id)
+        if pending_row is not None and pending_row.email != normalized_email:
+            # Adressbytet och spärren av tidigare länkar sparas under samma personlås.
+            if has_internal_activation(conn, pnr_hash):
+                queue_activation(conn, pending_row.id)
+            elif pending_row.email.strip().lower() not in email_values:
+                from functions.outbound_mail import retarget_failed_private_activation
+
+                generation = uuid4().hex
+                conn.execute(
+                    update(pending_users_table)
+                    .where(pending_users_table.c.id == pending_row.id)
+                    .values(activation_generation=generation)
+                )
+                retarget_failed_private_activation(
+                    conn, pending_row.id, pnr_hash, pending_row.activation_generation, generation,
+                )
         if any(previous_email != normalized_email for previous_email in previous_emails):
             summary["password_resets"] = (
                 conn.execute(

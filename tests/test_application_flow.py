@@ -684,7 +684,8 @@ def test_standard_application_approval_handles_pending_users_without_orgnr_defau
                     username VARCHAR NOT NULL,
                     email VARCHAR NOT NULL,
                     personnummer VARCHAR NOT NULL UNIQUE,
-                    orgnr_normalized VARCHAR NOT NULL
+                    orgnr_normalized VARCHAR NOT NULL,
+                    activation_generation VARCHAR(32)
                 )
                 """
             )
@@ -695,10 +696,17 @@ def test_standard_application_approval_handles_pending_users_without_orgnr_defau
     assert result["user_activation_required"] is True
     with fresh_app_db.connect() as conn:
         pending_user = conn.execute(functions.pending_users_table.select()).first()
+        application = conn.execute(
+            functions.application_requests_table.select().where(
+                functions.application_requests_table.c.id == application_id
+            )
+        ).one()
 
     assert pending_user is not None
     assert pending_user.email == "legacy-standard@example.com"
     assert pending_user.orgnr_normalized == ""
+    assert application.status == "approved"
+    assert application.reviewed_by == "admin"
 
 
 def test_standard_application_rejects_orgnr(fresh_app_db):
@@ -715,11 +723,3 @@ def test_standard_application_rejects_orgnr(fresh_app_db):
             comment="",
             personnummer="8801011234",
         )
-
-        application = conn.execute(
-            functions.application_requests_table.select().where(
-                functions.application_requests_table.c.id == application_id
-            )
-        ).first()
-        assert application.status == "approved"
-        assert application.reviewed_by == "admin"
