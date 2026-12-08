@@ -3,7 +3,14 @@
 {% block title %}Guide för adminpanelen{% endblock %}
 {% block content %}
 <section class="panel">
-    <div class="admin-guide-content">{{ guide_content }}</div>
+    <div class="admin-guide-content">
+        {% for heading, text in guide_blocks %}
+            {% if heading == '#' %}<h1>{{ text }}</h1>
+            {% elif heading == '##' %}<h2>{{ text }}</h2>
+            {% else %}<p>{{ text }}</p>
+            {% endif %}
+        {% endfor %}
+    </div>
 </section>
 {% endblock %}
 <!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->

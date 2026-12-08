@@ -1,4 +1,5 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
+from pathlib import Path
 import json
 import re
 from datetime import datetime, timedelta, timezone
@@ -296,6 +297,23 @@ def test_admin_guide_renders_markdown(empty_db):
     body = response.get_data(as_text=True)
     assert "<h1>Guide för adminpanelen</h1>" in body
     assert "<h2>Utskick och påminnelser</h2>" in body
+
+
+def test_admin_guide_treats_document_html_as_text(empty_db, monkeypatch):
+    read_text = Path.read_text
+
+    def guide_contents(path, *args, **kwargs):
+        if path.name == "admin.md":
+            return "# Guide <em>text</em>\n\nStycke med <em>etikett</em>."
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", guide_contents)
+    with _admin_client() as client:
+        response = client.get("/admin/guide")
+    assert response.status_code == 200
+    body = response.get_data(as_text=True)
+    assert "<h1>Guide &lt;em&gt;text&lt;/em&gt;</h1>" in body
+    assert "<p>Stycke med &lt;em&gt;etikett&lt;/em&gt;.</p>" in body
 
 
 def _person_mail_form(personnummer, status, action):

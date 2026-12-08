@@ -20,7 +20,7 @@ from functions import company_users_table, companies_table, supervisor_connectio
 from functions import create_database, get_engine, user_pdfs_table, users_table
 from functions.emails import service as email_service
 from functions.hashing import _is_valid_hash, email_lookup_values
-from functions.logging import bootstrap_logging, mask_email, mask_email_reference, mask_hash
+from functions.logging import bootstrap_logging, mask_email, mask_email_reference
 from functions.reminder_tracking import (
     MAX_DELIVERY_ATTEMPTS,
     DeliveryState,

@@ -5,8 +5,6 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 import hmac
-import importlib
-import importlib.util
 import io
 import logging
 import mimetypes
@@ -35,7 +33,6 @@ from flask import (
     url_for,
 )
 from flask.typing import ResponseReturnValue
-from markupsafe import Markup
 from sqlalchemy.exc import SQLAlchemyError
 from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -107,31 +104,6 @@ def _render_create_supervisor_page(error: str | None = None, invalid: bool = Fal
     if error:
         common["error"] = error
     return render_template("create_supervisor.html", **common)
-
-
-def _render_basic_markdown(text: str) -> str:
-    rendered_lines = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("## "):
-            rendered_lines.append(f"<h2>{stripped[3:].strip()}</h2>")
-            continue
-        if stripped.startswith("# "):
-            rendered_lines.append(f"<h1>{stripped[2:].strip()}</h1>")
-            continue
-        if stripped:
-            rendered_lines.append(f"<p>{stripped}</p>")
-    return "\n".join(rendered_lines)
-
-
-def render_markdown_content(text: str) -> Markup:
-    markdown_spec = importlib.util.find_spec("markdown")
-    if markdown_spec is None:
-        logger.warning("Markdown-biblioteket saknas, använder enkel renderare.")
-        return Markup(_render_basic_markdown(text))
-    markdown_module = importlib.import_module("markdown")
-    rendered = markdown_module.markdown(text, extensions=["extra"])
-    return Markup(rendered)
 
 
 ALLOWED_PDF_UPLOAD_ERRORS = {
@@ -1131,8 +1103,8 @@ def supervisor_dashboard():
         person_hash = entry["personnummer_hash"]
         username = (entry.get("username") or "Standardkonto").strip()
         pdfs = pdfs_by_user.get(person_hash, [])
-        for pdf in pdfs:
-            pdf["category_labels"] = labels_for_slugs(pdf.get("categories") or [])
+        for certificate in pdfs:
+            certificate["category_labels"] = labels_for_slugs(certificate.get("categories") or [])
         users.append(
             {
                 "personnummer_hash": person_hash,
@@ -2061,7 +2033,7 @@ def login():
             )
         password = request.form["password"]
         personnummer_hash = functions.hash_value(personnummer)
-        if password == "":
+        if not password:
             logger.warning("Tomt lösenord angavs för %s", mask_hash(personnummer_hash))
             return (
                 render_template(
@@ -2730,9 +2702,17 @@ def admin_guide():  # pragma: no cover
     except FileNotFoundError:
         logger.error("Admin guide-fil saknas")
         guide_content = "Guiden kunde inte hittas."
-    rendered_guide = render_markdown_content(guide_content)
-    logger.debug("Renderar admin guide-sida")
-    return render_template("admin_guide.html", guide_content=rendered_guide)
+    guide_blocks = []
+    for block in re.split(r"\n[ \t]*\n", guide_content):
+        paragraph = block.strip()
+        if not paragraph or paragraph.startswith("<!--"):
+            continue
+        prefix, _, heading = paragraph.partition(" ")
+        if prefix in {"#", "##"} and heading:
+            guide_blocks.append((prefix, heading.strip()))
+        else:
+            guide_blocks.append(("", paragraph))
+    return render_template("admin_guide.html", guide_blocks=guide_blocks)
 
 
 @app.get("/admin/konton")
@@ -3434,11 +3414,11 @@ def page_not_found(_):  # pragma: no cover
 
 
 @app.template_filter("datetimeformat")
-def datetimeformat(value, format="%Y-%m-%d %H:%M:%S"):  # pragma: no cover
+def datetimeformat(value, date_format="%Y-%m-%d %H:%M:%S"):  # pragma: no cover
     # Format a POSIX timestamp for display in templates.
     import datetime
 
-    return datetime.datetime.fromtimestamp(value).strftime(format)
+    return datetime.datetime.fromtimestamp(value).strftime(date_format)
 
 
 if __name__ == "__main__":  # pragma: no cover
@@ -3450,7 +3430,7 @@ if __name__ == "__main__":  # pragma: no cover
     try:
         app.run(
             debug=debug_mode,
-            host="0.0.0.0",
+            host=os.getenv("APP_DEV_HOST", "127.0.0.1") if debug_mode else "127.0.0.1",
             port=int(os.getenv("PORT", 8000)),
             request_handler=AccessLogRequestHandler,
         )

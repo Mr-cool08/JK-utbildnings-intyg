@@ -50,6 +50,13 @@ alternativ HTTPS-adress. Lokal testkörning får använda en loopback-adress.
 Skydda återställningsadressen med samma interna rutiner som andra administrativa
 kontaktvägar.
 
+## Lokal körning
+
+`python app.py` lyssnar på loopback som standard. Vid prov från en annan
+enhet kan utvecklingsservern bindas till en uttryckligt vald lokal
+nätverksadress med `DEV_MODE=true` och `APP_DEV_HOST`.
+Produktionsstarten använder Gunicorn.
+
 ## Införande och återställning
 
 1. Verifiera aktuell PostgreSQL-backup och anteckna den körande Git-revisionen.
