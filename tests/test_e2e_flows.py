@@ -586,4 +586,148 @@ def test_company_can_request_readable_access_with_a_legacy_plaintext_link(empty_
         assert conn.scalar(select(requests.c.id)) is None
 
 
+@pytest.mark.parametrize("replace_login", (False, True), ids=("company-reassigned", "login-replaced"))
+def test_private_portal_requires_fresh_approval_after_company_owner_changes(empty_db, replace_login):
+    original_orgnr, destination_orgnr = "5500000012", "5500000020"
+    original_name, destination_name = "Syntetiska Alfa AB", "Syntetiska Beta AB"
+    original_address, destination_address = "alfa@example.test", "beta@example.test"
+    original_password, destination_password = token_urlsafe(24), token_urlsafe(24)
+    original_company = _active_company(
+        original_orgnr, original_name, original_address, original_password,
+    )
+    destination_company = _active_company(
+        destination_orgnr, destination_name, destination_address, destination_password,
+    )
+    original, destination = app.app.test_client(), app.app.test_client()
+    _supervisor_login(original, original_orgnr, original_password)
+    _supervisor_login(destination, destination_orgnr, destination_password)
+    private, identity, document = _private_account_with_certificate(empty_db)
+
+    assert "Kopplingsförfrågan har skickats." in _company_request(original)
+    requests = functions.supervisor_link_requests_table
+    pending = select(requests).where(requests.c.user_personnummer == identity)
+    connections = functions.supervisor_connections_table.c
+    linked = select(connections.supervisor_email).where(connections.user_personnummer == identity)
+    with empty_db.connect() as conn:
+        request = conn.execute(pending).one()
+    assert request.supervisor_email == original_address
+    approve_path = f"/dashboard/kopplingsforfragan/id/{request.id}/godkann"
+    old_form = _dashboard_form(private, approve_path, owner=original_name)
+
+    legacy = private.post(
+        f"/dashboard/kopplingsforfragan/{original_address}/godkann",
+        data={"csrf_token": old_form["csrf_token"]},
+        follow_redirects=True,
+    )
+    assert "Ladda om sidan och försök igen." in legacy.get_data(as_text=True)
+    with empty_db.connect() as conn:
+        assert conn.execute(pending).one() == request
+        assert conn.execute(linked).first() is None
+    _assert_company_certificate(original, document, visible=False)
+    _assert_company_certificate(destination, document, visible=False)
+
+    memberships = functions.company_users_table
+    with empty_db.begin() as conn:
+        original_login = conn.execute(
+            select(memberships).where(memberships.c.company_id == original_company)
+        ).one()
+        if replace_login:
+            # Samma organisation och aktiva konto får en ny vald medlemsrad.
+            conn.execute(memberships.delete().where(memberships.c.id == original_login.id))
+            replacement_id = conn.execute(
+                memberships.insert().values(
+                    company_id=original_company,
+                    role=original_login.role,
+                    name=original_login.name,
+                    email=original_login.email,
+                )
+            ).inserted_primary_key[0]
+            assert replacement_id != original_login.id
+        else:
+            # Samma aktiva medlemsrader byter organisation.
+            conn.execute(
+                memberships.update()
+                .where(memberships.c.id == original_login.id)
+                .values(company_id=destination_company)
+            )
+            conn.execute(
+                memberships.update()
+                .where(
+                    memberships.c.company_id == destination_company,
+                    memberships.c.email == destination_address,
+                )
+                .values(company_id=original_company)
+            )
+        assert conn.execute(pending).one() == request
+
+    if replace_login:
+        _supervisor_login(original, original_orgnr, original_password)
+        selected_owner, selected_company, other_company = original_name, original, destination
+    else:
+        _supervisor_login(original, original_orgnr, destination_password)
+        _supervisor_login(destination, destination_orgnr, original_password)
+        selected_owner, selected_company, other_company = destination_name, destination, original
+    _assert_company_certificate(original, document, visible=False)
+    _assert_company_certificate(destination, document, visible=False)
+
+    old_form["csrf_token"] = _csrf_token(private)
+    stale = private.post(approve_path, data=old_form, follow_redirects=True)
+    assert "Kopplingsförfrågan kunde inte godkännas." in stale.get_data(as_text=True)
+    with empty_db.connect() as conn:
+        assert conn.execute(pending).one() == request
+        assert conn.execute(linked).first() is None
+    _assert_company_certificate(original, document, visible=False)
+    _assert_company_certificate(destination, document, visible=False)
+
+    current_form = _dashboard_form(private, approve_path, owner=selected_owner)
+    assert current_form["request_proof"] != old_form["request_proof"]
+    approved = private.post(approve_path, data=current_form, follow_redirects=True)
+    assert "Kopplingen är nu aktiv." in approved.get_data(as_text=True)
+    with empty_db.connect() as conn:
+        assert conn.execute(pending).first() is None
+        assert conn.execute(linked).one() == (original_address,)
+    _assert_company_certificate(other_company, document, visible=False)
+    _assert_company_certificate(selected_company, document, visible=True)
+
+
+@pytest.mark.parametrize("legacy_hash", (False, True), ids=("exact", "legacy-hash"))
+def test_private_portal_can_reject_requests_without_verified_company(empty_db, legacy_hash):
+    address = "fristaende@example.test"
+    assert functions.admin_create_supervisor(address, "Äldre fristående företagskonto")
+    assert functions.supervisor_activate_account(address, token_urlsafe(24))
+    private, identity, _ = _private_account_with_certificate(empty_db)
+    reference = functions.hash_value(address) if legacy_hash else address
+    requests = functions.supervisor_link_requests_table
+    connections = functions.supervisor_connections_table.c
+    with empty_db.begin() as conn:
+        request_id = conn.execute(
+            requests.insert().values(supervisor_email=reference, user_personnummer=identity)
+        ).inserted_primary_key[0]
+        pending = select(requests).where(requests.c.id == request_id)
+        original_request = conn.execute(pending).one()
+
+    approve_path = f"/dashboard/kopplingsforfragan/id/{request_id}/godkann"
+    reject_path = f"/dashboard/kopplingsforfragan/id/{request_id}/avsla"
+    dashboard = private.get("/dashboard")
+    assert dashboard.status_code == 200
+    body = dashboard.get_data(as_text=True)
+    assert "Företaget för förfrågan kunde inte verifieras." in body
+    assert f'action="{approve_path}"' not in body
+    reject_form = _dashboard_form(private, reject_path)
+    assert reject_form["request_proof"]
+
+    refused = private.post(approve_path, data=reject_form, follow_redirects=True)
+    assert "Kopplingsförfrågan kunde inte godkännas." in refused.get_data(as_text=True)
+    linked = select(connections.id).where(connections.user_personnummer == identity)
+    with empty_db.connect() as conn:
+        assert conn.execute(pending).one() == original_request
+        assert conn.execute(linked).first() is None
+
+    rejected = private.post(reject_path, data=reject_form, follow_redirects=True)
+    assert "Kopplingsförfrågan har avböjts." in rejected.get_data(as_text=True)
+    with empty_db.connect() as conn:
+        assert conn.execute(pending).first() is None
+        assert conn.execute(linked).first() is None
+
+
 # Copyright (c) Liam Suorsa and Mika Suorsa

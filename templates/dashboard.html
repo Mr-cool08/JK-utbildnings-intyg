@@ -22,14 +22,20 @@
             <li>
                 <div>
                     <strong>{{ request.supervisor_name }}</strong>
+                    {% if request.approval_proof %}
                     <span class="connection-meta">Vill koppla ditt konto</span>
+                    {% else %}
+                    <span class="connection-meta">Företaget för förfrågan kunde inte verifieras.</span>
+                    {% endif %}
                 </div>
                 <div class="connection-actions">
+                    {% if request.approval_proof %}
                     <form method="post" action="{{ url_for('user_accept_link_request_by_id_route', request_id=request.request_id) }}">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                        <input type="hidden" name="request_proof" value="{{ request.action_proof }}">
+                        <input type="hidden" name="request_proof" value="{{ request.approval_proof }}">
                         <button type="submit" class="btn">Godkänn</button>
                     </form>
+                    {% endif %}
                     <form method="post" action="{{ url_for('user_reject_link_request_by_id_route', request_id=request.request_id) }}">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                         <input type="hidden" name="request_proof" value="{{ request.action_proof }}">

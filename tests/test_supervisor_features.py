@@ -15,6 +15,7 @@ from services import admin_work_companies, admin_work_people  # noqa: E402
 
 
 from admin_test_helpers import activate_private_test_account, sign_in_admin
+from test_e2e_flows import _dashboard_form
 
 
 def _admin_client():
@@ -1405,27 +1406,23 @@ def test_supervisor_link_request_and_user_accept(supervisor_setup):
         supervisor_setup["email_hash"], supervisor_setup["personnummer_hash"]
     )
     supervisor_client = _supervisor_client(
-        supervisor_setup["email_hash"], supervisor_setup["name"]
+        supervisor_setup["email_hash"], supervisor_setup["name"], supervisor_setup["orgnr"],
     )
     response = supervisor_client.post(
         "/foretagskonto/kopplingsforfragan",
         data={"personnummer": supervisor_setup["personnummer"]},
     )
     assert response.status_code == 302
-    pending = functions.list_user_link_requests(
+    pending, = functions.list_user_link_requests(
         supervisor_setup["personnummer_hash"]
     )
-    assert any(
-        entry["supervisor_email"] == supervisor_setup["email_hash"]
-        for entry in pending
-    )
+    assert pending["supervisor_email"] == supervisor_setup["email_hash"]
 
     user_client = _user_client(
         supervisor_setup["personnummer_hash"], supervisor_setup["user_name"]
     )
-    response = user_client.post(
-        f"/dashboard/kopplingsforfragan/{supervisor_setup['email_hash']}/godkann"
-    )
+    approve_path = f"/dashboard/kopplingsforfragan/id/{pending['request_id']}/godkann"
+    response = user_client.post(approve_path, data=_dashboard_form(user_client, approve_path))
     assert response.status_code == 302
     assert functions.supervisor_has_access(
         supervisor_setup["email_hash"], supervisor_setup["personnummer_hash"]

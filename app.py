@@ -2091,28 +2091,55 @@ def _company_link_selection_proof(
     row_id: int,
     reference: str,
     created_at: datetime,
+    *,
+    approval_owner: tuple[int, int] | None = None,
 ) -> str:
     key = current_app.secret_key
     if not key:
         raise RuntimeError("Sessionsnyckeln saknas.")
     secret = key.encode() if isinstance(key, str) else key
-    material = "\0".join((
+    fields = (
         "customer-company-link", personnummer_hash, kind, str(row_id),
         reference, created_at.isoformat(),
-    )).encode()
-    return hmac.digest(secret, material, "sha256").hex()
+    )
+    if approval_owner is not None:
+        company_id, login_id = approval_owner
+        fields += (str(company_id), str(login_id))
+    return hmac.digest(secret, "\0".join(fields).encode(), "sha256").hex()
+
+
+def _company_link_form_proof(field: str) -> str | None:
+    proof = request.form.get(field, "")
+    return proof if re.fullmatch(r"[a-f0-9]{64}", proof) else None
 
 
 def _company_link_selection_verifier(
     personnummer_hash: str, kind: str, row_id: int,
 ) -> Callable[[str, datetime], bool] | None:
-    proof = request.form.get(f"{kind}_proof", "")
-    if not re.fullmatch(r"[a-f0-9]{64}", proof):
+    proof = _company_link_form_proof(f"{kind}_proof")
+    if proof is None:
         return None
 
     def verify(reference: str, created_at: datetime) -> bool:
         expected = _company_link_selection_proof(
             personnummer_hash, kind, row_id, reference, created_at,
+        )
+        return secrets.compare_digest(proof, expected)
+
+    return verify
+
+
+def _company_link_approval_verifier(
+    personnummer_hash: str, request_id: int,
+) -> Callable[[str, datetime, int, int], bool] | None:
+    proof = _company_link_form_proof("request_proof")
+    if proof is None:
+        return None
+
+    def verify(reference: str, created_at: datetime, company_id: int, login_id: int) -> bool:
+        expected = _company_link_selection_proof(
+            personnummer_hash, "approval", request_id, reference, created_at,
+            approval_owner=(company_id, login_id),
         )
         return secrets.compare_digest(proof, expected)
 
@@ -2188,6 +2215,15 @@ def dashboard():
             row["action_proof"] = _company_link_selection_proof(
                 pnr_hash, kind, row[f"{kind}_id"],
                 row["supervisor_email"], row["created_at"],
+            )
+    for row in pending_link_requests:
+        company_id = row["approval_company_id"]
+        login_id = row["approval_login_id"]
+        if company_id is not None and login_id is not None:
+            row["approval_proof"] = _company_link_selection_proof(
+                pnr_hash, "approval", row["request_id"],
+                row["supervisor_email"], row["created_at"],
+                approval_owner=(company_id, login_id),
             )
     logger.debug("Dashboard för %s visar %d pdfer", pnr_hash, len(pdfs))
     user_name = _format_display_name(user_name)
@@ -2347,25 +2383,32 @@ def _handle_user_link_request_action(selection: int | str, *, approve: bool):
         return redirect("/login")
     by_id = isinstance(selection, int)
     if not validate_csrf_token(allow_if_absent=not by_id):
-        flash("Formuläret är inte längre giltigt. Ladda om sidan och försök igen.", "error")
+        flash(CSRF_EXPIRED_MESSAGE, "error")
         return redirect("/dashboard")
     personnummer_hash = session.get("personnummer")
     if not personnummer_hash:
         flash("Inte inloggad.", "error")
         return redirect("/login")
-    action = functions.user_accept_link_request if approve else functions.user_reject_link_request
-    if isinstance(selection, int):
+    if approve:
+        if not isinstance(selection, int):
+            flash(CSRF_EXPIRED_MESSAGE, "error")
+            return redirect("/dashboard")
+        verify_approval = _company_link_approval_verifier(personnummer_hash, selection)
+        success = verify_approval is not None and functions.user_accept_link_request(
+            personnummer_hash, selection, verify_approval=verify_approval,
+        )
+    elif isinstance(selection, int):
         verify = _company_link_selection_verifier(personnummer_hash, "request", selection)
-        success = verify is not None and action(
+        success = verify is not None and functions.user_reject_link_request(
             personnummer_hash, selection, verify_selection=verify,
         )
     else:
-        success = action(personnummer_hash, selection)
+        success = functions.user_reject_link_request(personnummer_hash, selection)
     if success:
         flash("Kopplingen är nu aktiv." if approve else "Kopplingsförfrågan har avböjts.", "success")
     else:
         flash(
-            "Kopplingsförfrågan kunde inte godkännas." if approve
+            "Kopplingsförfrågan kunde inte godkännas. Ladda om sidan och försök igen." if approve
             else "Kopplingsförfrågan kunde inte avböjas.",
             "error",
         )

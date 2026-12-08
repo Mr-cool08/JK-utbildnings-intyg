@@ -441,6 +441,11 @@ def get_company_portal_logins(
     return selected
 
 
+class _PortalAccessScope(NamedTuple):
+    references: tuple[str, ...]
+    owner: tuple[int, int] | None = None
+
+
 def portal_access_references(
     conn: Connection,
     reference: str,
@@ -450,12 +455,26 @@ def portal_access_references(
     lock: bool = False,
 ) -> tuple[str, ...]:
     """Avgränsa åtkomst och verifierade äldre alias till portalens inloggning."""
+    return _portal_access_scope(
+        conn, reference, company_id=company_id, related_aliases=related_aliases, lock=lock
+    ).references
+
+
+def _portal_access_scope(
+    conn: Connection,
+    reference: str,
+    *,
+    company_id: int | None = None,
+    related_aliases: tuple[str, ...] = (),
+    lock: bool = False,
+    legacy_addresses: dict[str, str] | None = None,
+) -> _PortalAccessScope:
     readable = _email_reference_values(reference)
     family = set(readable)
     if company_id is not None:
         portal = get_company_portal_logins(conn, (company_id,)).get(company_id)
         if portal is None or portal.email_reference != reference:
-            return ()
+            return _PortalAccessScope(())
         family.update(_email_reference_values(portal.email))
 
     verified_aliases = []
@@ -470,7 +489,12 @@ def portal_access_references(
             family.add(candidate)
     normalized_family = {value.strip().lower() for value in family}
     if normalized_family == {reference} and _is_valid_hash(reference):
-        address = find_company_login_addresses(conn, {reference}).get(reference)
+        addresses = (
+            find_company_login_addresses(conn, {reference})
+            if legacy_addresses is None
+            else legacy_addresses
+        )
+        address = addresses.get(reference)
         if address:
             family.add(address)
             normalized_family.add(address)
@@ -491,12 +515,17 @@ def portal_access_references(
         )
     ).all()
     portals = get_company_portal_logins(conn, tuple({key for key in company_ids if key is not None}))
-    owners = {key for key, portal in portals.items() if portal.email_reference == reference}
+    owners = {
+        key: portal.login_id
+        for key, portal in portals.items()
+        if portal.email_reference == reference
+    }
     if len(owners) > 1 or (company_id is not None and company_id not in owners):
-        return ()
+        return _PortalAccessScope(())
+    owner = next(iter(owners.items()), None)
     if not owners or len(company_ids) != 1 or active != {reference} or pending:
-        return (reference,)
-    return tuple(dict.fromkeys((*readable, *verified_aliases)))
+        return _PortalAccessScope((reference,), owner)
+    return _PortalAccessScope(tuple(dict.fromkeys((*readable, *verified_aliases))), owner)
 
 
 def _portal_company_id(conn: Connection, orgnr: str | None, *, lock: bool = False) -> int | None:
@@ -811,7 +840,7 @@ def _portal_owner_for_link_reference(
     company_id: int | None = None,
     lock: bool = False,
     legacy_addresses: dict[str, str] | None = None,
-) -> tuple[str, tuple[str, ...]] | None:
+) -> tuple[str, _PortalAccessScope] | None:
     # A stored reference can represent a legacy alias only if the active portal owns it.
     try:
         candidates = set(_email_reference_values(reference))
@@ -843,18 +872,19 @@ def _portal_owner_for_link_reference(
             return None
         owner = active[0]
 
-    references = portal_access_references(
+    scope = _portal_access_scope(
         conn,
         owner,
         company_id=company_id,
         related_aliases=tuple(dict.fromkeys((*related_aliases, reference))),
         lock=lock,
+        legacy_addresses=legacy_addresses,
     )
-    if reference not in references:
+    if reference not in scope.references:
         return None
     if lock and conn.scalar(select(account.id).where(account.email == owner)) is None:
         return None
-    return owner, references
+    return owner, scope
 
 
 def _list_person_company_links(
@@ -866,6 +896,7 @@ def _list_person_company_links(
     with get_engine().connect() as conn:
         links = table.c
         account = supervisors_table.c
+        is_request = table is supervisor_link_requests_table
         rows = conn.execute(
             select(links.id, links.supervisor_email, links.created_at, account.name)
             .select_from(
@@ -873,40 +904,64 @@ def _list_person_company_links(
             )
             .where(links.user_personnummer == personnummer_hash)
         ).all()
+        if not rows:
+            return []
         references = tuple(row.supervisor_email for row in rows)
         legacy_addresses = find_company_login_addresses(
             conn,
             {
                 row.supervisor_email for row in rows
-                if row.name is None and _is_valid_hash(row.supervisor_email)
+                if (is_request or row.name is None) and _is_valid_hash(row.supervisor_email)
             },
         )
         items = []
         for row in rows:
             owner, name = row.supervisor_email, row.name
-            if name is None:
+            approval_target = None
+            scope = None
+            if is_request or name is None:
                 scope = _portal_owner_for_link_reference(
                     conn, owner, references, legacy_addresses=legacy_addresses
                 )
-                if scope is None:
-                    continue
-                owner, _ = scope
+                if scope is not None:
+                    owner, access = scope
+                    approval_target = access.owner
+            if name is None and scope is not None:
                 name = conn.scalar(select(account.name).where(account.email == owner))
-                if name is None:
+            if name is None:
+                if not is_request:
                     continue
-            items.append((row, owner, name))
-        company_names_by_hash = _get_company_names_by_supervisor_hashes(
-            conn, [owner for _, owner, _ in items]
-        )
-    result = [
-        {
+                name = "Äldre företagsförfrågan"
+            items.append((row, owner, name, approval_target))
+        if is_request:
+            company_ids = {target[0] for _, _, _, target in items if target is not None}
+            companies = companies_table.c
+            company_names = {
+                row.id: row.name
+                for row in conn.execute(
+                    select(companies.id, companies.name).where(companies.id.in_(company_ids))
+                )
+            }
+        else:
+            company_names_by_hash = _get_company_names_by_supervisor_hashes(
+                conn, [owner for _, owner, _, _ in items]
+            )
+    result = []
+    for row, owner, name, target in items:
+        item: dict[str, Any] = {
             id_key: int(row.id),
             "supervisor_email": row.supervisor_email,
             "created_at": row.created_at,
-            "supervisor_name": company_names_by_hash.get(owner) or name,
         }
-        for row, owner, name in items
-    ]
+        if is_request:
+            if target is not None and target[0] in company_names:
+                item["approval_company_id"], item["approval_login_id"] = target
+                item["supervisor_name"] = company_names[target[0]]
+            else:
+                item.update(approval_company_id=None, approval_login_id=None, supervisor_name=name)
+        else:
+            item["supervisor_name"] = company_names_by_hash.get(owner) or name
+        result.append(item)
     result.sort(key=lambda link: link["supervisor_name"].casefold())
     return result
 
@@ -917,6 +972,8 @@ def _person_link_selection(
     personnummer_hash: str,
     identifier: int | str,
     verify_selection: Callable[[str, datetime], bool] | None = None,
+    *,
+    lock_portal: bool = True,
 ) -> Row[tuple[int, str, datetime]] | None:
     links = table.c
     query = select(links.id, links.supervisor_email, links.created_at).where(
@@ -939,12 +996,12 @@ def _person_link_selection(
     if row is not None:
         return row
     scope = _portal_owner_for_link_reference(
-        conn, reference, _person_link_references(conn, personnummer_hash), lock=True
+        conn, reference, _person_link_references(conn, personnummer_hash), lock=lock_portal
     )
     if scope is None:
         return None
-    _, references = scope
-    rows = conn.execute(query.where(links.supervisor_email.in_(references)).limit(2)).all()
+    _, access = scope
+    rows = conn.execute(query.where(links.supervisor_email.in_(access.references)).limit(2)).all()
     return rows[0] if len(rows) == 1 else None
 
 
@@ -978,7 +1035,7 @@ def _remove_person_connection(
         scope = _portal_owner_for_link_reference(
             conn, reference, _person_link_references(conn, personnummer_hash), lock=True
         )
-        aliases = scope[1] if scope is not None else (reference,)
+        aliases = scope[1].references if scope is not None else (reference,)
         links = supervisor_connections_table.c
         result = conn.execute(
             delete(supervisor_connections_table).where(
@@ -1035,7 +1092,8 @@ def create_supervisor_link_request(
                 mask_email_reference(supervisor_email_hash),
             )
             return False, "missing_supervisor"
-        supervisor_email_reference, request_references = scope
+        supervisor_email_reference, access = scope
+        request_references = access.references
         account = supervisors_table.c
         supervisor = select(account.id).where(account.email == supervisor_email_reference)
         if supervisor_id is not None:
@@ -1109,7 +1167,7 @@ def user_accept_link_request(
     personnummer_hash: str,
     supervisor_email_hash: int | str,
     *,
-    verify_selection: Callable[[str, datetime], bool] | None = None,
+    verify_approval: Callable[[str, datetime, int, int], bool] | None = None,
 ) -> bool:
     # Accept a supervisor link request and create the connection.
     if not _is_valid_hash(personnummer_hash):
@@ -1118,7 +1176,27 @@ def user_accept_link_request(
     with get_engine().begin() as conn:
         if conn.dialect.name == "sqlite":
             conn.exec_driver_sql("BEGIN IMMEDIATE")
-        # Ta personlåset före företagsinloggningens radlås, som i adminflödet.
+
+        # Läs målet först för att följa låsordningen företag, privatkonto, inloggning.
+        selected = _person_link_selection(
+            conn,
+            supervisor_link_requests_table,
+            personnummer_hash,
+            supervisor_email_hash,
+            lock_portal=False,
+        )
+        if selected is None:
+            return False
+        initial = _portal_owner_for_link_reference(
+            conn, selected.supervisor_email, _person_link_references(conn, personnummer_hash)
+        )
+        if initial is None or initial[1].owner is None:
+            return False
+        approval_target = initial[1].owner
+        company_id, login_id = approval_target
+        company = companies_table.c
+        if conn.scalar(select(company.id).where(company.id == company_id).with_for_update()) is None:
+            return False
         lock_private_account_writes(conn, personnummer_hash)
         account = select(users_table.c.id).where(users_table.c.personnummer == personnummer_hash)
         pending_account = select(pending_users_table.c.id).where(
@@ -1130,21 +1208,25 @@ def user_accept_link_request(
             conn,
             supervisor_link_requests_table,
             personnummer_hash,
-            supervisor_email_hash,
-            verify_selection,
+            selected.id,
         )
-        if request_row is None:
+        if request_row is None or request_row != selected:
             return False
         scope = _portal_owner_for_link_reference(
             conn,
             request_row.supervisor_email,
             _person_link_references(conn, personnummer_hash),
+            company_id=company_id,
             lock=True,
         )
-        if scope is None:
+        if scope is None or scope[1].owner != approval_target:
+            return False
+        if verify_approval is not None and not verify_approval(
+            request_row.supervisor_email, request_row.created_at, company_id, login_id
+        ):
             return False
         owner, _ = scope
-        readable_references = portal_access_references(conn, owner)
+        readable_references = portal_access_references(conn, owner, company_id=company_id)
         if not readable_references:
             return False
 
