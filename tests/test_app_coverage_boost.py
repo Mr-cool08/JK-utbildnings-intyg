@@ -65,12 +65,12 @@ def test_supervisor_create_branches(monkeypatch, client):
 
     monkeypatch.setattr(
         app.functions,
-        "get_pending_supervisor_email_by_token",
-        lambda value: None if value == "absent" else "chef@example.com",
+        "get_pending_supervisor_by_activation_token",
+        lambda value: None if value == "absent" else (1, "chef@example.com"),
     )
 
     # Aktivering misslyckas.
-    monkeypatch.setattr(app.functions, "supervisor_activate_account", lambda *_: False)
+    monkeypatch.setattr(app.functions, "supervisor_activate_account", lambda *_, **_options: False)
     resp_failed = client.post(
         "/foretagskonto/skapa/testhash",
         data={"password": "a", "confirm": "a"},
@@ -78,7 +78,10 @@ def test_supervisor_create_branches(monkeypatch, client):
     assert "kunde inte aktiveras" in resp_failed.text
 
     # Felaktiga värden kastar undantag.
-    monkeypatch.setattr(app.functions, "supervisor_activate_account", lambda *_: (_ for _ in ()).throw(ValueError("fel")))
+    def reject_invalid_activation(*_args, **_options):
+        raise ValueError("fel")
+
+    monkeypatch.setattr(app.functions, "supervisor_activate_account", reject_invalid_activation)
     resp_error = client.post(
         "/foretagskonto/skapa/testhash",
         data={"password": "a", "confirm": "a"},
@@ -90,7 +93,7 @@ def test_supervisor_create_branches(monkeypatch, client):
     assert resp_invalid.status_code == 200
 
     # Lyckad aktivering leder till redirect.
-    monkeypatch.setattr(app.functions, "supervisor_activate_account", lambda *_: True)
+    monkeypatch.setattr(app.functions, "supervisor_activate_account", lambda *_, **_options: True)
     resp_success = client.post(
         "/foretagskonto/skapa/ok",
         data={"password": "abc", "confirm": "abc"},

@@ -7,7 +7,8 @@ from contextlib import nullcontext
 from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import Connection, case, func, insert, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.engine import Row
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from functions.database import (
     application_requests_table,
@@ -17,7 +18,6 @@ from functions.database import (
     supervisor_connections_table,
     users_table,
     pending_supervisors_table,
-    supervisors_table,
     get_engine,
 )
 from functions.hashing import (
@@ -30,6 +30,7 @@ from functions.hashing import (
 from functions.logging import configure_module_logger, mask_hash
 from functions.private_account_lock import lock_private_account_writes
 from functions.requests import as_bool
+from functions.supervisors import company_credential_rows
 
 
 logger = configure_module_logger(__name__)
@@ -354,6 +355,31 @@ def _lock_pending_application(conn: Connection, application_id: int) -> Any:
     return application
 
 
+def _lock_company_application_credentials(
+    conn: Connection, references: tuple[str, str],
+) -> tuple[Row[Any] | None, Row[Any] | None]:
+    try:
+        # Fristående kontoändringar tar samma radlås. Vänta inte på en ändring
+        # eftersom äldre e-posträttning kan behöva låset på själva ansökan.
+        accounts = company_credential_rows(conn, references, lock=True, nowait=True)
+        if conn.dialect.name == "postgresql" and not any(accounts.values()):
+            # En väntande inloggning kan ha blivit aktiv mellan de två läsningarna.
+            accounts = company_credential_rows(conn, references, lock=True, nowait=True)
+    except OperationalError as error:
+        sqlstate = getattr(error.orig, "sqlstate", getattr(error.orig, "pgcode", None))
+        if sqlstate != "55P03":
+            raise
+        raise ValueError("Företagsinloggningen ändras samtidigt. Försök igen.") from None
+
+    credentials = [*accounts["active"], *accounts["pending"]]
+    if len(credentials) > 1 or any(account.email not in references for account in credentials):
+        raise ValueError("Företagsinloggningens e-postreferenser behöver utredas före godkännandet.")
+
+    active = accounts["active"]
+    pending = accounts["pending"]
+    return active[0] if active else None, pending[0] if pending else None
+
+
 def approve_application_request(
     application_id: int,
     reviewer: str,
@@ -429,9 +455,19 @@ def approve_application_request(
                 raise ValueError("Det finns redan ett företagskonto för detta organisationsnummer.")
 
         normalized_email = normalize_email(application.email)
+        email_references = email_lookup_values(normalized_email)
+        membership_email = company_users_table.c.email
+        active_credential = pending_credential = None
+        if application.account_type == "foretagskonto":
+            active_credential, pending_credential = _lock_company_application_credentials(
+                conn, email_references,
+            )
+            membership_email = func.lower(func.trim(membership_email))
+
+        # Lås kontot först och kontrollera sedan om någon redan äger inloggningen.
         existing_user = conn.execute(
             select(company_users_table.c.id).where(
-                company_users_table.c.email.in_(email_lookup_values(normalized_email)),
+                membership_email.in_(email_references),
                 company_users_table.c.role == application.account_type,
             )
         ).first()
@@ -519,32 +555,18 @@ def approve_application_request(
                     user_activation_required = True
 
         if application.account_type == "foretagskonto":
-            supervisor_email_values = email_lookup_values(normalized_email)
-            existing_supervisor = conn.execute(
-                select(supervisors_table.c.email).where(
-                    supervisors_table.c.email.in_(supervisor_email_values)
-                )
-            ).first()
-            pending_row = conn.execute(
-                select(
-                    pending_supervisors_table.c.id,
-                    pending_supervisors_table.c.email,
-                    pending_supervisors_table.c.name,
-                ).where(pending_supervisors_table.c.email.in_(supervisor_email_values))
-            ).first()
-
             cleaned_name = (application.name or "").strip()
 
-            if existing_supervisor:
-                supervisor_email_hash = existing_supervisor.email
+            if active_credential is not None:
+                supervisor_email_hash = active_credential.email
                 supervisor_activation_required = False
-            elif pending_row:
-                supervisor_email_hash = pending_row.email
+            elif pending_credential is not None:
+                supervisor_email_hash = pending_credential.email
                 supervisor_activation_required = True
-                if cleaned_name and pending_row.name != cleaned_name:
+                if cleaned_name and pending_credential.name != cleaned_name:
                     conn.execute(
                         update(pending_supervisors_table)
-                        .where(pending_supervisors_table.c.id == pending_row.id)
+                        .where(pending_supervisors_table.c.id == pending_credential.id)
                         .values(name=cleaned_name)
                     )
             else:

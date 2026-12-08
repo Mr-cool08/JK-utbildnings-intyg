@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from typing import Any, Dict, List, NamedTuple, Optional
 
 from sqlalchemy import delete, func, insert, or_, select, update
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Row
 from sqlalchemy.exc import IntegrityError
 
 from functions.database import (
@@ -53,6 +53,27 @@ def _email_reference_values(value: str) -> tuple[str, ...]:
     if _is_valid_hash(reference):
         return (reference,)
     return email_lookup_values(reference)
+
+
+def company_credential_rows(
+    conn: Connection,
+    references: Sequence[str],
+    *,
+    lock: bool = False,
+    nowait: bool = False,
+) -> dict[str, Sequence[Row[Any]]]:
+    normalized = {reference.strip().lower() for reference in references}
+    matches = {}
+    # Ta eventuella lås på aktiva konton före väntande konton.
+    for status, table in (("active", supervisors_table), ("pending", pending_supervisors_table)):
+        fields = table.c
+        query = select(fields.id, fields.name, fields.email, fields.created_at).where(
+            func.lower(func.trim(fields.email)).in_(normalized),
+        )
+        if lock:
+            query = query.order_by(fields.id).with_for_update(nowait=nowait)
+        matches[status] = conn.execute(query).all()
+    return matches
 
 
 def find_company_login_addresses(
@@ -164,18 +185,22 @@ def pending_supervisor_activation_token(
     return activation_token
 
 
-def get_pending_supervisor_email_by_token(activation_token: str) -> Optional[str]:
+def get_pending_supervisor_by_activation_token(activation_token: str) -> tuple[int, str] | None:
     token = (activation_token or "").strip()
     if not token:
         return None
 
+    pending = pending_supervisors_table.c
     with get_engine().connect() as conn:
-        row = conn.execute(
-            select(pending_supervisors_table.c.email).where(
-                pending_supervisors_table.c.activation_token == token
-            )
-        ).first()
-    return row.email if row else None
+        matches = conn.execute(
+            select(pending.id, pending.email).where(pending.activation_token == token).limit(2)
+        ).all()
+    return (matches[0].id, matches[0].email) if len(matches) == 1 else None
+
+
+def get_pending_supervisor_email_by_token(activation_token: str) -> Optional[str]:
+    account = get_pending_supervisor_by_activation_token(activation_token)
+    return account[1] if account is not None else None
 
 
 def check_pending_supervisor_hash(email_hash: str) -> bool:
@@ -194,14 +219,30 @@ def check_pending_supervisor_hash(email_hash: str) -> bool:
     return row is not None
 
 
-def supervisor_activate_account(email_hash: str, password: str) -> bool:
-    # Move a pending supervisor into the active supervisor table.
+def supervisor_activate_account(
+    email_hash: str,
+    password: str,
+    *,
+    account_id: int | None = None,
+    activation_token: str | None = None,
+) -> bool:
+    # Flytta den väntande inloggningen efter att länken har kontrollerats under skrivlåset.
     from functions.outbound_mail import sqlite_company_application_mail_running
 
     if not password or len(password) < 8:
         raise ValueError("Lösenordet måste vara minst 8 tecken.")
 
     email_values = _email_reference_values(email_hash)
+    pending = pending_supervisors_table.c
+    scope = [pending.email.in_(email_values)]
+    if activation_token is not None:
+        token = activation_token.strip()
+        if account_id is None or not token:
+            return False
+        scope.extend((pending.id == account_id, pending.activation_token == token))
+    elif account_id is not None:
+        return False
+
     try:
         with get_engine().begin() as conn:
             if conn.dialect.name == "sqlite":
@@ -219,10 +260,7 @@ def supervisor_activate_account(email_hash: str, password: str) -> bool:
                 return False
 
             row = conn.execute(
-                select(
-                    pending_supervisors_table.c.email,
-                    pending_supervisors_table.c.name,
-                ).where(pending_supervisors_table.c.email.in_(email_values))
+                select(pending.id, pending.email, pending.name).where(*scope).with_for_update()
             ).first()
             if not row:
                 logger.warning(
@@ -232,9 +270,7 @@ def supervisor_activate_account(email_hash: str, password: str) -> bool:
                 return False
 
             consumed = conn.execute(
-                delete(pending_supervisors_table).where(
-                    pending_supervisors_table.c.email == row.email
-                )
+                delete(pending_supervisors_table).where(*scope, pending.id == row.id)
             )
             if consumed.rowcount != 1:
                 return False

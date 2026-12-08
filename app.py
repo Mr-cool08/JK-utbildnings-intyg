@@ -957,7 +957,7 @@ def activate_private_account() -> ResponseReturnValue:
 
 @app.route("/foretagskonto/skapa/<activation_token>", methods=["GET", "POST"])
 def supervisor_create(activation_token: str):
-    pending_email = functions.get_pending_supervisor_email_by_token(activation_token)
+    pending_account = functions.get_pending_supervisor_by_activation_token(activation_token)
     if request.method == "POST":
         password = request.form.get("password", "").strip()
         confirm = request.form.get("confirm", "").strip()
@@ -967,10 +967,13 @@ def supervisor_create(activation_token: str):
                 error="Lösenorden måste matcha.",
                 invalid=False,
             )
-        if not pending_email:
+        if pending_account is None:
             return render_template("create_supervisor.html", invalid=True)
+        account_id, pending_email = pending_account
         try:
-            if not functions.supervisor_activate_account(pending_email, password):
+            if not functions.supervisor_activate_account(
+                pending_email, password, account_id=account_id, activation_token=activation_token,
+            ):
                 return render_template(
                     "create_supervisor.html",
                     error="Kontot kunde inte aktiveras. Kontrollera att länken är giltig.",
@@ -992,7 +995,7 @@ def supervisor_create(activation_token: str):
         logger.info("Handledarkonto aktiverat för %s", mask_email_reference(pending_email))
         return redirect(url_for("supervisor_login"))
 
-    if pending_email:
+    if pending_account is not None:
         return render_template("create_supervisor.html", invalid=False)
     logger.warning("Handledarens aktiveringslänk hittades inte eller har förbrukats")
     return render_template("create_supervisor.html", invalid=True)

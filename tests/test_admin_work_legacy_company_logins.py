@@ -1,11 +1,14 @@
 from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
 from secrets import token_urlsafe
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
+from functions import applications
 from functions.database import (
+    application_requests_table,
     companies_table,
     company_users_table,
     organization_link_requests_table,
@@ -25,6 +28,7 @@ from functions.supervisors import (
 )
 from services import admin_work_companies as companies
 from services import admin_work_legacy_company_logins as legacy
+from test_organization_link_decision_locking import _wait_for_postgres_lock
 
 
 _TEST_ACTIVATION_TOKEN = token_urlsafe(24)
@@ -307,6 +311,146 @@ def test_concurrent_attachment_to_different_companies_creates_one_membership(leg
 
 def test_postgres_concurrent_attachment_creates_one_membership(admin_postgres):
     _assert_concurrent_attachment_creates_one_membership(admin_postgres)
+
+
+def _standalone_company_application(engine, status):
+    company_id = _company(engine)
+    login_id = _account(engine, pending=status == "pending")
+    login = legacy.get_login(status, login_id)
+    assert login is not None
+    application_id = applications.create_application_request(
+        "foretagskonto",
+        "Äldre kontakt",
+        ADDRESS,
+        ORGNR,
+        "Testföretaget",
+        None,
+        "Testgatan 1",
+        "Testkontakt",
+        "Testreferens",
+    )
+    return company_id, login_id, login["version"], application_id
+
+
+def _approved_credential(engine, application_id, company_id, status):
+    with engine.connect() as conn:
+        application_status = conn.scalar(
+            select(application_requests_table.c.status).where(
+                application_requests_table.c.id == application_id
+            )
+        )
+        membership = conn.execute(select(company_users_table)).one()
+        accounts = {
+            "active": conn.execute(
+                select(supervisors_table.c.id, supervisors_table.c.email)
+            ).all(),
+            "pending": conn.execute(
+                select(pending_supervisors_table.c.id, pending_supervisors_table.c.email)
+            ).all(),
+        }
+    assert application_status == "approved"
+    assert (membership.company_id, membership.created_via_application_id) == (
+        company_id, application_id,
+    )
+    assert membership.role == "foretagskonto"
+    other_status = "pending" if status == "active" else "active"
+    assert accounts[other_status] == []
+    account, = accounts[status]
+    assert account.email == membership.email
+    return account.id
+
+
+@pytest.mark.parametrize("status", ["active", "pending"])
+def test_postgres_approval_blocks_stale_standalone_deletion(admin_postgres, monkeypatch, status):
+    company_id, login_id, version, application_id = _standalone_company_application(
+        admin_postgres, status,
+    )
+    approval_locked = Event()
+    finish_approval = Event()
+    deletion_backend_pids = Queue()
+    credential_rows = applications.company_credential_rows
+    writable_login = legacy._writable_login
+
+    def pause_approval_after_lock(conn, *args, **kwargs):
+        rows = credential_rows(conn, *args, **kwargs)
+        approval_locked.set()
+        assert finish_approval.wait(timeout=10)
+        return rows
+
+    def observe_deletion(conn, *args, **kwargs):
+        deletion_backend_pids.put(conn.scalar(select(func.pg_backend_pid())))
+        return writable_login(conn, *args, **kwargs)
+
+    monkeypatch.setattr(applications, "company_credential_rows", pause_approval_after_lock)
+    monkeypatch.setattr(legacy, "_writable_login", observe_deletion)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        approval = pool.submit(
+            applications.approve_application_request, application_id, "Testadmin", strict=True,
+        )
+        try:
+            assert approval_locked.wait(timeout=5)
+            deletion = pool.submit(
+                legacy.delete_login, status, login_id, actor=ACTOR, version=version,
+            )
+            backend_pid = deletion_backend_pids.get(timeout=5)
+            assert _wait_for_postgres_lock(admin_postgres, backend_pid, lock_type=None)
+        finally:
+            finish_approval.set()
+        result = approval.result(timeout=10)
+        with pytest.raises(companies.CompanyError) as conflict:
+            deletion.result(timeout=10)
+
+    assert conflict.value.status == 409
+    assert result["pending_supervisor_created"] is False
+    assert _approved_credential(admin_postgres, application_id, company_id, status) == login_id
+
+
+@pytest.mark.parametrize("status", ["active", "pending"])
+def test_postgres_approval_can_retry_after_standalone_deletion(admin_postgres, monkeypatch, status):
+    company_id, login_id, version, application_id = _standalone_company_application(
+        admin_postgres, status,
+    )
+    deletion_locked = Event()
+    finish_deletion = Event()
+    writable_login = legacy._writable_login
+
+    def pause_deletion_after_lock(conn, *args, **kwargs):
+        row = writable_login(conn, *args, **kwargs)
+        deletion_locked.set()
+        assert finish_deletion.wait(timeout=10)
+        return row
+
+    monkeypatch.setattr(legacy, "_writable_login", pause_deletion_after_lock)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        deletion = pool.submit(
+            legacy.delete_login, status, login_id, actor=ACTOR, version=version,
+        )
+        try:
+            assert deletion_locked.wait(timeout=5)
+            approval = pool.submit(
+                applications.approve_application_request, application_id, "Testadmin", strict=True,
+            )
+            with pytest.raises(ValueError):
+                approval.result(timeout=5)
+            with admin_postgres.connect() as conn:
+                assert conn.scalar(
+                    select(application_requests_table.c.status).where(
+                        application_requests_table.c.id == application_id
+                    )
+                ) == "pending"
+                assert conn.scalar(select(company_users_table.c.id)) is None
+        finally:
+            finish_deletion.set()
+        deletion.result(timeout=10)
+
+    assert legacy.get_login(status, login_id) is None
+    result = applications.approve_application_request(application_id, "Testadmin", strict=True)
+    assert result["pending_supervisor_created"] is True
+    replacement = _approved_credential(admin_postgres, application_id, company_id, "pending")
+    if status == "pending":
+        assert replacement != login_id
 
 
 def test_delete_detached_login_removes_aliases_and_keeps_private_data(legacy_db):

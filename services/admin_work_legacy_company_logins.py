@@ -23,6 +23,7 @@ from functions.hashing import validate_orgnr
 from functions.supervisors import (
     _email_reference_values,
     _new_activation_token,
+    company_credential_rows,
     find_company_login_addresses,
     get_company_portal_logins,
 )
@@ -102,15 +103,7 @@ def _membership_owners(conn: Connection, references: tuple[str, ...]) -> list[in
 
 
 def _account_rows(conn: Connection, references: tuple[str, ...], *, lock: bool = False):
-    matches = {}
-    for status, table in _ACCOUNTS.items():
-        query = select(table.c.id, table.c.name, table.c.email, table.c.created_at).where(
-            _sql_references(table.c.email, references)
-        )
-        if lock:
-            query = query.order_by(table.c.id).with_for_update()
-        matches[status] = conn.execute(query).all()
-    return matches
+    return company_credential_rows(conn, references, lock=lock)
 
 
 def _related_counts(conn: Connection, references: tuple[str, ...]) -> dict[str, int]:

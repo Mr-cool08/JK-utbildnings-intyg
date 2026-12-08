@@ -1,6 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
+from secrets import token_urlsafe
+
 import pytest
 from sqlalchemy import Column, Integer, MetaData, String, Table, func, insert, select, update
 
@@ -10,6 +12,7 @@ from functions.database import (
     companies_table,
     company_users_table,
     pending_supervisors_table,
+    supervisors_table,
 )
 from services import admin_work_applications as applications
 
@@ -111,6 +114,52 @@ def test_failure_to_queue_rolls_back_approval_and_company(empty_db, audit_calls)
     with empty_db.connect() as conn:
         for table in (companies_table, company_users_table, pending_supervisors_table):
             assert conn.scalar(select(func.count()).select_from(table)) == 0
+
+
+@pytest.mark.parametrize("conflict", ["owned", "ambiguous"])
+def test_approval_requires_an_unassigned_unambiguous_login(empty_db, audit_calls, conflict):
+    address = "kontakt@example.test"
+    application_id = _create_application(email=address)
+    with empty_db.begin() as conn:
+        conn.execute(insert(pending_supervisors_table).values(email=address, name="Kontaktperson"))
+        if conflict == "owned":
+            other_company = conn.execute(
+                insert(companies_table).values(orgnr="5560160680", name="Annat företag")
+            ).inserted_primary_key[0]
+            conn.execute(insert(company_users_table).values(
+                company_id=other_company, role="foretagskonto",
+                name="Kontaktperson", email=f" {address.upper()} ",
+            ))
+        else:
+            conn.execute(insert(supervisors_table).values(
+                email=address, name="Kontaktperson", password=token_urlsafe(24),
+            ))
+
+    message = "redan registrerad" if conflict == "owned" else "behöver utredas"
+    with pytest.raises(ValueError, match=message):
+        applications.decide_application(application_id, "approved", "", **_REVIEWER)
+
+    assert not audit_calls
+    with empty_db.connect() as conn:
+        assert conn.scalar(select(application_requests_table.c.status)) == "pending"
+        assert conn.scalar(select(company_users_table.c.id).where(
+            company_users_table.c.created_via_application_id == application_id,
+        )) is None
+        assert conn.scalar(select(companies_table.c.id).where(
+            companies_table.c.orgnr == "5566778899",
+        )) is None
+
+
+def test_ambiguous_company_activation_link_does_not_identify_an_account(empty_db):
+    from functions.supervisors import get_pending_supervisor_by_activation_token
+
+    activation_proof = "gemensamt-bevis-i-isolerat-test"
+    with empty_db.begin() as conn:
+        conn.execute(insert(pending_supervisors_table), [
+            {"email": "forsta@example.test", "name": "Första", "activation_token": activation_proof},
+            {"email": "andra@example.test", "name": "Andra", "activation_token": activation_proof},
+        ])
+    assert get_pending_supervisor_by_activation_token(activation_proof) is None
 
 
 def test_approval_preserves_existing_organization_details(empty_db, audit_calls):

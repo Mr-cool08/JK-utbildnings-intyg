@@ -4,7 +4,7 @@ import sys
 from secrets import token_urlsafe
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 
@@ -149,6 +149,87 @@ def test_supervisor_activation_flow(empty_db):
     assert not functions.check_pending_supervisor_hash(email_hash)
     assert functions.get_pending_supervisor_email_by_token(activation_token) is None
     assert functions.supervisor_exists(email)
+
+
+@pytest.mark.parametrize(
+    "database_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgres"],
+)
+@pytest.mark.parametrize("change_kind", ["rotate_token", "replace_pending_account"])
+def test_supervisor_activation_rechecks_the_validated_pending_account(
+    request, database_fixture, monkeypatch, change_kind,
+):
+    engine = request.getfixturevalue(database_fixture)
+    email = "aktivering@example.test"
+    password = token_urlsafe(24)
+    assert functions.admin_create_supervisor(email, "Testkonto")
+    original_token = functions.ensure_pending_supervisor_activation_token(email)
+    current_token = token_urlsafe(32)
+    pending = functions.pending_supervisors_table
+    with engine.connect() as conn:
+        original_id = conn.scalar(select(pending.c.id).where(pending.c.email == email))
+    assert original_id is not None
+
+    get_pending = app.functions.get_pending_supervisor_by_activation_token
+    client = app.app.test_client()
+    original_path = f"/foretagskonto/skapa/{original_token}"
+    page = client.get(original_path)
+    assert page.status_code == 200
+    assert b'name="password"' in page.data
+
+    def lookup_while_pending_changes(activation_token):
+        validated = get_pending(activation_token)
+        assert validated is not None
+        with engine.begin() as conn:
+            if change_kind == "replace_pending_account":
+                conn.execute(pending.delete().where(pending.c.id == original_id))
+                conn.execute(pending.insert().values(
+                    id=original_id + 1, email=email, name="Testkonto", activation_token=current_token,
+                ))
+            else:
+                conn.execute(pending.update().where(pending.c.id == original_id).values(
+                    activation_token=current_token,
+                ))
+        return validated
+
+    credentials = {"password": password, "confirm": password}
+    with monkeypatch.context() as interleaved:
+        interleaved.setattr(
+            app.functions, "get_pending_supervisor_by_activation_token", lookup_while_pending_changes,
+        )
+        rejected = client.post(original_path, data=credentials)
+    assert rejected.status_code == 200
+    assert rejected.location is None
+    assert "Kontot kunde inte aktiveras." in rejected.get_data(as_text=True)
+    assert not functions.supervisor_exists(email)
+    assert functions.check_pending_supervisor_hash(email)
+
+    current_path = f"/foretagskonto/skapa/{current_token}"
+    accepted = client.post(current_path, data=credentials)
+    assert accepted.location == "/foretagskonto/login"
+    assert functions.supervisor_exists(email)
+    assert not functions.check_pending_supervisor_hash(email)
+    used = client.post(current_path, data=credentials)
+    assert used.location is None
+    assert b'name="password"' not in used.data
+
+
+def test_supervisor_activation_requires_the_account_id_from_token_validation(empty_db):
+    email = "aktivering@example.test"
+    password = token_urlsafe(24)
+    assert functions.admin_create_supervisor(email, "Testkonto")
+    token = functions.ensure_pending_supervisor_activation_token(email)
+    account = functions.get_pending_supervisor_by_activation_token(token)
+    assert account is not None
+    account_id, pending_email = account
+
+    assert not functions.supervisor_activate_account(
+        pending_email, password, account_id=account_id + 1, activation_token=token,
+    )
+    assert functions.check_pending_supervisor_hash(email)
+    assert not functions.supervisor_exists(email)
+    assert functions.supervisor_activate_account(
+        pending_email, password, account_id=account_id, activation_token=token,
+    )
 
 
 def test_supervisor_activation_handles_legacy_supervisors_table_without_defaults(
