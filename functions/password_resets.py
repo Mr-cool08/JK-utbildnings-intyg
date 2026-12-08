@@ -263,6 +263,18 @@ def reset_password_with_token(token: str, new_password: str) -> bool:
     return True
 
 
+def supervisor_reset_is_current(
+    issued_at: datetime | None, account_created_at: datetime | None, *, now: datetime
+) -> bool:
+    if issued_at is None or account_created_at is None:
+        return False
+    issued_at = issued_at.replace(tzinfo=issued_at.tzinfo or timezone.utc)
+    account_created_at = account_created_at.replace(
+        tzinfo=account_created_at.tzinfo or timezone.utc
+    )
+    return issued_at >= max(account_created_at, now - timedelta(days=2))
+
+
 def reset_supervisor_password_with_token(token: str, new_password: str) -> bool:
     """Förbruka återställningen och spara lösenordet i samma transaktion."""
     token_hash = _hash_token(token)
@@ -289,9 +301,7 @@ def reset_supervisor_password_with_token(token: str, new_password: str) -> bool:
             return False
 
         now = datetime.now(timezone.utc)
-        issued_at = account.issued_at.replace(tzinfo=account.issued_at.tzinfo or timezone.utc)
-        created_at = account.created_at.replace(tzinfo=account.created_at.tzinfo or timezone.utc)
-        if issued_at < max(created_at, now - timedelta(days=2)):
+        if not supervisor_reset_is_current(account.issued_at, account.created_at, now=now):
             logger.warning("Inaktuellt återställningstoken för företagskonto användes")
             return False
         claimed = conn.execute(

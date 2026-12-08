@@ -614,7 +614,14 @@ def legacy_company_login(account_status: str, login_id: int) -> Any:
         except (companies.CompanyError, _FormError) as error:
             context = _error_fields(error)
             status = error.status
-    item = _legacy_login(account_status, login_id)
+    item = legacy_logins.get_login(account_status, login_id)
+    if item is None:
+        if status == 409 and context.get("failed_action") == "attach":
+            return _render(
+                "legacy_company_login", item=None,
+                error="Inloggningen är inte längre fristående. Kontrollera företagens inloggningar.",
+            ), 409
+        abort(404)
     return _render(
         "legacy_company_login", item=item, company_statuses=_COMPANY_STATUSES,
         history=_history(f"company_login_{account_status}", login_id), **context,

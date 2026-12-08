@@ -110,4 +110,100 @@ def test_admin_legacy_login_only_deletes_after_confirmation(empty_db):
         assert conn.scalar(select(company_users_table.c.id)) is None
 
 
+@pytest.mark.parametrize(
+    ("action", "invalid_fields", "fixed_fields", "error_status"),
+    (
+        ("contact", {"name": ""}, {"name": "Äldre formulär"}, 400),
+        ("preview_attach", {"orgnr": "ogiltigt"}, {"orgnr": _ORGNR}, 409),
+        ("delete", {}, {"confirm": "yes"}, 400),
+    ),
+    ids=("contact", "preview", "delete"),
+)
+def test_legacy_form_error_preserves_submitted_version(
+    empty_db, action, invalid_fields, fixed_fields, error_status,
+):
+    with empty_db.begin() as conn:
+        conn.execute(companies_table.insert().values(name="Exempelföretaget", orgnr=_ORGNR))
+        login_id = conn.execute(supervisors_table.insert().values(
+            name="Ursprunglig kontakt", email=_ADDRESS, password=token_urlsafe(24),
+        )).inserted_primary_key[0]
+    client = app.test_client()
+    sign_in_admin(client)
+    url = f"{_LIST}/active/{login_id}"
+    old_version = _hidden(client.get(url), "version")
+    with empty_db.begin() as conn:
+        conn.execute(supervisors_table.update().where(
+            supervisors_table.c.id == login_id,
+        ).values(name="Nyare kontaktuppgift"))
+    current_version = _hidden(client.get(url), "version")
+    assert old_version != current_version
+
+    response = client.post(url, data={
+        **_CSRF, "action": action, "version": old_version, **invalid_fields,
+    })
+
+    assert response.status_code == error_status
+    forms = dict(re.findall(
+        r'name="action"\s+value="([^"]+)"\s*>\s*<input type="hidden" '
+        r'name="version"\s+value="([^"]*)"',
+        response.get_data(as_text=True),
+    ))
+    assert forms[action] == old_version
+    assert {version for key, version in forms.items() if key != action} == {current_version}
+    retries = {**_CSRF, "action": action, "version": forms[action], **fixed_fields}
+    assert client.post(url, data=retries).status_code == 409
+    with empty_db.connect() as conn:
+        assert conn.scalar(select(supervisors_table.c.name)) == "Nyare kontaktuppgift"
+        assert conn.scalar(select(company_users_table.c.id)) is None
+
+
+def test_legacy_attachment_already_confirmed_elsewhere_reports_conflict(empty_db):
+    with empty_db.begin() as conn:
+        first_company_id = conn.execute(companies_table.insert().values(
+            name="Första företaget", orgnr=_ORGNR,
+        )).inserted_primary_key[0]
+        conn.execute(companies_table.insert().values(
+            name="Andra företaget", orgnr="5566778899",
+        ))
+        login_id = conn.execute(supervisors_table.insert().values(
+            name="Fristående kontakt", email=_ADDRESS, password=token_urlsafe(24),
+        )).inserted_primary_key[0]
+    client = app.test_client()
+    sign_in_admin(client)
+    url = f"{_LIST}/active/{login_id}"
+    version = _hidden(client.get(url), "version")
+    confirmations = []
+    for orgnr in (_ORGNR, "5566778899"):
+        preview = client.post(url, data={
+            **_CSRF, "action": "preview_attach", "version": version, "orgnr": orgnr,
+        })
+        assert preview.status_code == 200
+        confirmations.append({
+            "action": "attach", "confirm": "yes", "reason": "Verifierad anslutning.",
+            "attachment_confirmation": _hidden(preview, "attachment_confirmation"),
+        })
+
+    other_admin = app.test_client()
+    sign_in_admin(other_admin, "annan-admin")
+    assert other_admin.post(url, data={**_CSRF, **confirmations[1]}).status_code == 400
+    assert client.post(url, data=confirmations[0]).status_code == 400
+    winner = client.post(url, data={**_CSRF, **confirmations[0]})
+    assert winner.status_code == 303
+    assert winner.location == f"/admin/foretag/{first_company_id}#inloggningar"
+
+    conflict = client.post(url, data={**_CSRF, **confirmations[1]})
+
+    assert conflict.status_code == 409
+    body = conflict.get_data(as_text=True)
+    assert "Inloggningen är inte längre fristående" in body
+    assert f'href="{_LIST}"' in body
+    assert 'name="attachment_confirmation"' not in body
+    assert client.get(url).status_code == 404
+    unknown_url = f"{_LIST}/active/{login_id + 100}"
+    assert client.get(unknown_url).status_code == 404
+    assert client.post(unknown_url, data={**_CSRF, **confirmations[1]}).status_code == 404
+    with empty_db.connect() as conn:
+        assert conn.scalars(select(company_users_table.c.company_id)).all() == [first_company_id]
+
+
 # Copyright (c) Liam Suorsa and Mika Suorsa

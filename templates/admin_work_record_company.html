@@ -233,6 +233,11 @@
             {% for event in item.link_history %}
             <li>
                 <strong>{{ link_actions.get(event.action, event.action) }}</strong> · Administratör {{ event.actor_id }} · {{ record_time(event.created_at) }}
+                {% if event.source in ['standalone_active', 'standalone_pending'] %}
+                {% set was_active = event.source == 'standalone_active' %}
+                {% set source_audit = related_url('admin_work.audit', typ='company_login_active' if was_active else 'company_login_pending', post=event.login_id) %}
+                <p>Fristående inloggning · Internt ID {{ event.login_id }} · {{ 'Aktiv' if was_active else 'Väntar på aktivering' }}{% if source_audit %} · <a href="{{ source_audit }}">Visa inloggningens historik</a>{% endif %}</p>
+                {% endif %}
                 {% if event.reason %}<p class="admin-note-body">{{ event.reason }}</p>{% endif %}
             </li>
             {% endfor %}

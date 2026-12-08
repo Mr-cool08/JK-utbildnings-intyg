@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from queue import Queue
 from secrets import token_urlsafe
 from threading import Barrier, Event
@@ -218,6 +219,138 @@ def test_accepts_verified_credential_without_creating_another_account(legacy_db,
     )
 
 
+def _unassigned_membership(engine, email, **values):
+    with engine.begin() as conn:
+        return conn.execute(
+            company_users_table.insert().values(
+                role="foretagskonto", name="Historisk kontakt", email=email, **values
+            )
+        ).inserted_primary_key[0]
+
+
+@pytest.mark.parametrize("status", ["active", "pending"])
+def test_attach_reuses_legacy_membership_with_original_provenance(legacy_db, status):
+    engine, audits = legacy_db
+    company = _company(engine)
+    login_id = _account(engine, pending=status == "pending")
+    created_at = datetime(2019, 6, 12, 9, tzinfo=timezone.utc)
+    membership_id = _unassigned_membership(
+        engine, hash_value(ADDRESS), id=71,
+        created_at=created_at, created_via_application_id=42,
+    )
+    assert membership_id != login_id
+
+    detail = legacy.get_login(status, login_id)
+    assert detail["legacy_membership_id"] == membership_id
+    assert detail["can_attach"] and not detail["needs_review"]
+    listed, total = legacy.list_logins(q=ADDRESS)
+    assert total == 1 and listed[0]["legacy_membership_id"] == membership_id
+
+    assert _attach(status, login_id, company, login=detail) == membership_id
+
+    with engine.connect() as conn:
+        row = conn.execute(select(company_users_table)).one()
+        assert row.id == membership_id and row.company_id == company
+        assert row.email == ADDRESS and row.name == "Historisk kontakt"
+        assert row.created_at.replace(tzinfo=timezone.utc) == created_at
+        assert row.created_via_application_id == 42
+    (history,) = companies.get_company(company)["link_history"]
+    assert history["login_id"] == login_id
+    assert history["source"] == f"standalone_{status}"
+    assert history["target_login_id"] == membership_id
+    assert audits[-1][-1] == login_id
+    assert ADDRESS not in repr(audits)
+    assert legacy.get_login(status, login_id) is None
+
+
+def test_verified_contact_completion_can_precede_legacy_membership_attachment(legacy_db):
+    engine, _ = legacy_db
+    company = _company(engine)
+    login_id = _account(engine, email=hash_value(ADDRESS))
+    membership_id = _unassigned_membership(engine, ADDRESS, created_via_application_id=42)
+    detail = legacy.get_login("active", login_id)
+    assert detail["legacy_membership_id"] == membership_id
+    assert detail["legacy_email"] and not detail["can_attach"]
+
+    legacy.update_login(
+        "active", login_id, {"name": detail["name"], "email": ADDRESS},
+        actor=ACTOR, version=detail["version"],
+    )
+    corrected = legacy.get_login("active", login_id)
+    assert corrected["legacy_membership_id"] == membership_id
+    assert corrected["email"] == ADDRESS and corrected["can_attach"]
+    assert _attach("active", login_id, company, login=corrected) == membership_id
+
+
+@pytest.mark.parametrize("failure", ["duplicate", "dangling", "stale"])
+def test_conflicting_or_changed_legacy_membership_stays_detached(legacy_db, failure):
+    engine, audits = legacy_db
+    company = _company(engine)
+    login_id = _account(engine)
+    if failure == "dangling":
+        _unassigned_membership(engine, hash_value(ADDRESS), company_id=999)
+    else:
+        _unassigned_membership(engine, hash_value(ADDRESS))
+    if failure == "duplicate":
+        _unassigned_membership(engine, ADDRESS)
+
+    detail = legacy.get_login("active", login_id)
+    if failure == "stale":
+        assert detail["can_attach"]
+        with engine.begin() as conn:
+            conn.execute(company_users_table.update().values(created_via_application_id=91))
+    else:
+        assert detail["needs_review"] and not detail["can_attach"]
+        assert detail["legacy_membership_id"] is None
+    with pytest.raises(companies.CompanyError) as error:
+        _attach("active", login_id, company, login=detail)
+    assert error.value.status == 409
+    with engine.connect() as conn:
+        assert company not in list(conn.scalars(select(company_users_table.c.company_id)))
+    assert not audits
+
+
+@pytest.mark.parametrize(
+    "reset_state", ("used", "expired", "predates_account", "other_alias", "active")
+)
+def test_attachment_blocks_only_a_current_reset_for_the_exact_credential(legacy_db, reset_state):
+    engine, _ = legacy_db
+    company = _company(engine)
+    login_id = _account(engine)
+    now = datetime.now(timezone.utc)
+    account_created_at = now - timedelta(days=4)
+    if reset_state == "predates_account":
+        account_created_at = now - timedelta(hours=1)
+    issued_at = {
+        "expired": now - timedelta(days=3),
+        "predates_account": now - timedelta(hours=2),
+    }.get(reset_state, now)
+    with engine.begin() as conn:
+        conn.execute(supervisors_table.update().values(created_at=account_created_at))
+        reset_id = conn.execute(
+            supervisor_password_resets_table.insert().values(
+                email=hash_value(ADDRESS) if reset_state == "other_alias" else ADDRESS,
+                token_hash=hash_value("syntetisk-återställningsrad"),
+                created_at=issued_at,
+                used_at=now if reset_state == "used" else None,
+            )
+        ).inserted_primary_key[0]
+
+    detail = legacy.get_login("active", login_id)
+    assert detail["reset_count"] == 1
+    assert detail["active_reset_count"] == int(reset_state == "active")
+    if reset_state == "active":
+        assert not detail["can_attach"]
+        with pytest.raises(companies.CompanyError, match="före anknytning"):
+            _attach("active", login_id, company, login=detail)
+        assert get_supervisor_login_details_for_orgnr(ORGNR) is None
+    else:
+        assert detail["can_attach"]
+        assert _attach("active", login_id, company, login=detail)
+    with engine.connect() as conn:
+        assert conn.scalar(select(supervisor_password_resets_table.c.id)) == reset_id
+
+
 def test_standalone_identity_conflict_blocks_every_mutation(legacy_db):
     engine, audits = legacy_db
     account = _account(engine, email=hash_value(ADDRESS))
@@ -281,8 +414,9 @@ def test_attachment_validates_the_previewed_company_version_and_existing_login(l
     assert legacy.get_login("active", account) is not None
 
 
-def _assert_concurrent_attachment_creates_one_membership(engine):
+def _assert_concurrent_attachment_creates_one_membership(engine, reuse_legacy=False):
     account = _account(engine)
+    membership_id = _unassigned_membership(engine, hash_value(ADDRESS)) if reuse_legacy else None
     chosen = legacy.get_login("active", account)
     targets = [
         (_company(engine, orgnr), legacy.get_attach_target(orgnr)) for orgnr in (ORGNR, OTHER_ORGNR)
@@ -301,16 +435,23 @@ def _assert_concurrent_attachment_creates_one_membership(engine):
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert sorted(pool.map(attach, targets)) == [200, 409]
     with engine.connect() as conn:
-        assert len(list(conn.scalars(select(company_users_table.c.id)))) == 1
+        retained = conn.execute(select(company_users_table)).one()
+        assert retained.company_id in {company_id for company_id, _ in targets}
+        if membership_id is not None:
+            assert retained.id == membership_id
 
 
-def test_concurrent_attachment_to_different_companies_creates_one_membership(legacy_db):
+@pytest.mark.parametrize("reuse_legacy", [False, True])
+def test_concurrent_attachment_to_different_companies_creates_one_membership(
+    legacy_db, reuse_legacy
+):
     engine, _ = legacy_db
-    _assert_concurrent_attachment_creates_one_membership(engine)
+    _assert_concurrent_attachment_creates_one_membership(engine, reuse_legacy)
 
 
-def test_postgres_concurrent_attachment_creates_one_membership(admin_postgres):
-    _assert_concurrent_attachment_creates_one_membership(admin_postgres)
+@pytest.mark.parametrize("reuse_legacy", [False, True])
+def test_postgres_concurrent_attachment_creates_one_membership(admin_postgres, reuse_legacy):
+    _assert_concurrent_attachment_creates_one_membership(admin_postgres, reuse_legacy)
 
 
 def _standalone_company_application(engine, status):
@@ -510,10 +651,9 @@ def test_delete_detached_login_removes_aliases_and_keeps_private_data(legacy_db)
         assert conn.scalar(select(supervisor_link_requests_table.c.id)) is None
         assert conn.scalar(select(supervisor_password_resets_table.c.id)) is None
         assert conn.scalar(select(organization_link_requests_table.c.id)) is not None
-        assert (
-            conn.scalar(select(organization_link_requests_table.c.handled_by_supervisor_email))
-            is None
-        )
+        assert conn.scalar(
+            select(organization_link_requests_table.c.handled_by_supervisor_email)
+        ) == ADDRESS
     assert ADDRESS not in repr(audits) and len(audits) == 1
 
 
