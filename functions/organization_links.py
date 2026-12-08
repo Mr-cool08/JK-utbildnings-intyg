@@ -30,6 +30,7 @@ from functions.hashing import (
 from functions.logging import configure_module_logger, mask_hash
 from functions.private_account_lock import lock_private_account_writes
 from functions.requests import as_bool
+from functions.supervisors import get_company_portal_logins, portal_access_references
 
 
 logger = configure_module_logger(__name__)
@@ -50,13 +51,6 @@ class OrganizationLinkDecision(_OrganizationLinkDecisionFields, total=False):
     mail_id: int
 
 
-def _email_reference_values(value: str) -> tuple[str, ...]:
-    reference = normalize_email_reference(value)
-    if _is_valid_hash(reference):
-        return (reference,)
-    return email_lookup_values(reference)
-
-
 def _lock_organization(conn: Connection, orgnr: str) -> int | None:
     if conn.dialect.name == "sqlite":
         conn.exec_driver_sql("BEGIN IMMEDIATE")
@@ -67,43 +61,39 @@ def _lock_organization(conn: Connection, orgnr: str) -> int | None:
     )
 
 
-def organization_supervisor_aliases(
+def organization_supervisor_portal(
     conn: Connection,
     company_id: int,
-    references: tuple[str, ...],
+    submitted_reference: str,
     supervisor_id: int | None = None,
     supervisor_password_hash: str | None = None,
     *,
-    for_update: bool = False,
-) -> set[str]:
-    logins = conn.scalars(
-        select(company_users_table.c.email).where(
-            company_users_table.c.company_id == company_id,
-            company_users_table.c.role == "foretagskonto",
-        )
+    lock: bool = False,
+) -> tuple[str, tuple[str, ...]] | None:
+    """Return the selected active portal login and its readable references."""
+    selected = get_company_portal_logins(conn, (company_id,)).get(company_id)
+    if selected is None:
+        return None
+    active_reference = selected.email_reference
+    claimed_references = portal_access_references(
+        conn, active_reference, company_id=company_id,
+        related_aliases=(submitted_reference,), lock=lock,
     )
-    possible_references = set(references)
-    aliases: set[str] = set()
-    for login in logins:
-        try:
-            login_references = _email_reference_values(login)
-        except ValueError:
-            continue
-        if not possible_references.isdisjoint(login_references):
-            aliases.update(login_references)
-    if not aliases:
-        return set()
-    aliases.update(references)
-
-    active = select(supervisors_table.c.id).where(supervisors_table.c.email.in_(aliases))
+    if active_reference not in claimed_references or submitted_reference not in claimed_references:
+        return None
+    active = select(supervisors_table.c.id).where(supervisors_table.c.email == active_reference)
     if supervisor_id is not None:
         active = active.where(supervisors_table.c.id == supervisor_id)
     if supervisor_password_hash is not None:
         active = active.where(supervisors_table.c.password == supervisor_password_hash)
-    active = active.order_by(supervisors_table.c.id).limit(1)
-    if for_update:
+    if lock:
         active = active.with_for_update()
-    return aliases if conn.scalar(active) is not None else set()
+    if conn.scalar(active) is None:
+        return None
+    readable_references = tuple(
+        reference for reference in selected.access_references if reference in claimed_references
+    )
+    return active_reference, readable_references
 
 
 def _decision_result(
@@ -342,7 +332,6 @@ def approve_organization_link_request(
     # Godkänn en org-förfrågan och skapa kopplingen direkt.
     try:
         supervisor_email_reference = normalize_email_reference(supervisor_email_hash)
-        supervisor_email_values = _email_reference_values(supervisor_email_reference)
     except ValueError:
         return False, None, "invalid_supervisor"
 
@@ -362,12 +351,13 @@ def approve_organization_link_request(
         # ordning som vid administrativ handläggning av en koppling.
         if personnummer is not None:
             lock_private_account_writes(conn, personnummer)
-        supervisor_aliases = organization_supervisor_aliases(
-            conn, company_id, supervisor_email_values, supervisor_id, supervisor_password_hash,
-            for_update=True,
+        portal = organization_supervisor_portal(
+            conn, company_id, supervisor_email_reference, supervisor_id, supervisor_password_hash,
+            lock=True,
         )
-        if not supervisor_aliases:
+        if portal is None:
             return False, None, "invalid_supervisor"
+        active_reference, readable_references = portal
         if personnummer is None:
             return False, None, "missing_request"
         request_row = conn.execute(
@@ -407,7 +397,7 @@ def approve_organization_link_request(
             )
             .values(
                 status="approved",
-                handled_by_supervisor_email=supervisor_email_reference,
+                handled_by_supervisor_email=active_reference,
                 handled_at=func.now(),
             )
         )
@@ -416,14 +406,14 @@ def approve_organization_link_request(
 
         existing_connection = conn.execute(
             select(supervisor_connections_table.c.id).where(
-                supervisor_connections_table.c.supervisor_email.in_(supervisor_aliases),
+                supervisor_connections_table.c.supervisor_email.in_(readable_references),
                 supervisor_connections_table.c.user_personnummer == request_row.user_personnummer,
             )
         ).first()
         if not existing_connection:
             conn.execute(
                 insert(supervisor_connections_table).values(
-                    supervisor_email=supervisor_email_reference,
+                    supervisor_email=active_reference,
                     user_personnummer=request_row.user_personnummer,
                     created_at=func.now(),
                 )
@@ -445,7 +435,6 @@ def reject_organization_link_request(
     # Avslå en org-förfrågan.
     try:
         supervisor_email_reference = normalize_email_reference(supervisor_email_hash)
-        supervisor_email_values = _email_reference_values(supervisor_email_reference)
     except ValueError:
         return False, None, "invalid_supervisor"
 
@@ -454,11 +443,13 @@ def reject_organization_link_request(
         company_id = _lock_organization(conn, normalized_orgnr)
         if company_id is None:
             return False, None, "invalid_supervisor"
-        if not organization_supervisor_aliases(
-            conn, company_id, supervisor_email_values, supervisor_id, supervisor_password_hash,
-            for_update=True,
-        ):
+        portal = organization_supervisor_portal(
+            conn, company_id, supervisor_email_reference, supervisor_id, supervisor_password_hash,
+            lock=True,
+        )
+        if portal is None:
             return False, None, "invalid_supervisor"
+        active_reference, _ = portal
         request_row = conn.execute(
             select(
                 organization_link_requests_table.c.id,
@@ -485,7 +476,7 @@ def reject_organization_link_request(
             )
             .values(
                 status="rejected",
-                handled_by_supervisor_email=supervisor_email_reference,
+                handled_by_supervisor_email=active_reference,
                 handled_at=func.now(),
             )
         )

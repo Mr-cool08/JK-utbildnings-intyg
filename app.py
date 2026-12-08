@@ -1094,7 +1094,7 @@ def supervisor_dashboard():
     email_hash, supervisor_name = supervisor
     supervisor_orgnr = (session.get("supervisor_orgnr") or "").strip()
     csrf_token = sec.ensure_csrf_token()
-    connections = functions.list_supervisor_connections(email_hash)
+    connections = functions.list_supervisor_connections(email_hash, supervisor_orgnr)
     pdfs_by_user = functions.get_user_pdfs_for_users(
         [entry["personnummer_hash"] for entry in connections]
     )
@@ -1268,7 +1268,8 @@ def supervisor_link_request_route():
 @app.route("/foretagskonto/standardkonto/<person_hash>/pdf/<int:pdf_id>")
 def supervisor_download_pdf(person_hash: str, pdf_id: int):
     email_hash, _ = _require_supervisor()
-    if not functions.supervisor_has_access(email_hash, person_hash):
+    supervisor_orgnr = session.get("supervisor_orgnr") or ""
+    if not functions.supervisor_has_access(email_hash, person_hash, supervisor_orgnr):
         logger.warning(
             "Handledare %s försökte komma åt pdf %s för %s utan behörighet",
             email_hash,
@@ -1308,11 +1309,12 @@ def _share_supervisor_pdf_items(
     if len(unique_items) > SUPERVISOR_SHARE_MAX_CERTIFICATES:
         return SUPERVISOR_SHARE_TOO_MANY_MESSAGE, 400
 
+    supervisor_orgnr = session.get("supervisor_orgnr") or ""
     person_hashes = list(dict.fromkeys(person_hash for person_hash, _ in unique_items))
     denied_person_hashes = [
         person_hash
         for person_hash in person_hashes
-        if not functions.supervisor_has_access(email_hash, person_hash)
+        if not functions.supervisor_has_access(email_hash, person_hash, supervisor_orgnr)
     ]
     if denied_person_hashes:
         logger.warning(
@@ -1369,7 +1371,7 @@ def _share_supervisor_pdf_items(
     revoked_person_hashes = [
         person_hash
         for person_hash in person_hashes
-        if not functions.supervisor_has_access(email_hash, person_hash)
+        if not functions.supervisor_has_access(email_hash, person_hash, supervisor_orgnr)
     ]
     if revoked_person_hashes:
         logger.warning(
@@ -1577,6 +1579,7 @@ def supervisor_remove_connection_route(person_hash: str):
         person_hash,
         supervisor_id=g.supervisor_credential.id,
         supervisor_password_hash=g.supervisor_credential.password_hash,
+        supervisor_orgnr=session.get("supervisor_orgnr"),
     ):
         logger.info(
             "Handledare %s tog bort åtkomst till %s",

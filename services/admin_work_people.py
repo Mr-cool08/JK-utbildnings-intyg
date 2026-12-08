@@ -58,7 +58,6 @@ from functions.supervisors import (
     _email_reference_values,
     find_company_login_addresses,
     get_company_portal_logins,
-    unambiguous_portal_company_ids,
 )
 from functions.users import (
     _complete_standard_legacy_email,
@@ -67,6 +66,7 @@ from functions.users import (
     admin_update_user_account_by_hash,
     verify_certificate,
 )
+from services.admin_work_companies import verified_company_portal_access_references
 
 _ACCOUNTS = {"active": users_table, "pending": pending_users_table}
 _DETAIL_LIMIT = 40
@@ -223,7 +223,7 @@ def _account(conn: Connection, status: str, person_id: int) -> RowMapping | None
 
 def _account_conflict(conn: Connection, row: RowMapping) -> bool:
     other = pending_users_table if row["status"] == "active" else users_table
-    return bool(conn.scalar(select(other.c.id).where(other.c.personnummer == row["identity"])))
+    return conn.scalar(select(other.c.id).where(other.c.personnummer == row["identity"])) is not None
 
 
 def _version(row: RowMapping) -> str:
@@ -345,7 +345,7 @@ def _supervisor_rows(
 
 def _companies_for_supervisor_references(
     conn: Connection, references: set[str]
-) -> tuple[dict[str, tuple[int, str]], dict[str, str]]:
+) -> dict[str, tuple[int, str]]:
     aliases: dict[str, set[str]] = {}
     known_addresses: dict[str, str] = {}
     for reference in references:
@@ -358,7 +358,7 @@ def _companies_for_supervisor_references(
         for alias in lookup_values:
             aliases.setdefault(alias, set()).add(reference)
     if not aliases:
-        return {}, {}
+        return {}
     unresolved = {
         alias for alias in aliases if _is_valid_hash(alias) and alias not in known_addresses
     }
@@ -378,12 +378,11 @@ def _companies_for_supervisor_references(
     for login in conn.execute(query.where(normalized_email.in_(tuple(aliases)))):
         for reference in aliases[login.email]:
             matches.setdefault(reference, {})[login.id] = login.name
-    companies = {
+    return {
         reference: next(iter(companies.items()))
         for reference, companies in matches.items()
         if len(companies) == 1
     }
-    return companies, known_addresses
 
 
 def _person_supervisor_details(
@@ -391,7 +390,7 @@ def _person_supervisor_details(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     connections = _supervisor_rows(conn, supervisor_connections_table, identity)
     requests = _supervisor_rows(conn, supervisor_link_requests_table, identity)
-    companies, known_addresses = _companies_for_supervisor_references(
+    companies = _companies_for_supervisor_references(
         conn, {row["supervisor_email"] for row in (*connections, *requests)}
     )
     connection_company_ids = sorted({
@@ -400,7 +399,10 @@ def _person_supervisor_details(
         if row["supervisor_email"] in companies
     })
     portal_logins = get_company_portal_logins(conn, connection_company_ids) if confirm_access else {}
-    confirmed_company_ids = unambiguous_portal_company_ids(conn, portal_logins, known_addresses)
+    access_references = {
+        company_id: verified_company_portal_access_references(conn, company_id, portal)
+        for company_id, portal in portal_logins.items()
+    }
 
     def describe(row: RowMapping, *, connection: bool) -> dict[str, Any]:
         reference = row["supervisor_email"]
@@ -409,9 +411,7 @@ def _person_supervisor_details(
         access_confirmed = (
             connection
             and company is not None
-            and company[0] in confirmed_company_ids
-            and portal is not None
-            and reference in portal.access_references
+            and reference in access_references.get(company[0], ())
         )
         return {
             "id": row["id"],

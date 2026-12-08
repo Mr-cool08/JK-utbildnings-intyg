@@ -2,6 +2,7 @@ import csv
 import io
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from secrets import token_urlsafe
 from threading import Barrier
 
 import pytest
@@ -31,6 +32,7 @@ from functions.supervisors import (
     verify_supervisor_credentials,
 )
 from services import admin_work_companies as companies
+from services import admin_work_people as people
 
 
 FIRST_ORG = "5569668337"
@@ -123,6 +125,60 @@ def _link(company_id, person_id, login_id=None):
         target_login_id=login_id,
         reason="Rättelse enligt dokumenterat godkännande",
     )
+
+
+@pytest.mark.parametrize(
+    ("private_state", "confirmed"),
+    [
+        ("active", True),
+        ("pending", False),
+        ("conflict", False),
+        ("invalid", False),
+        ("missing", False),
+    ],
+)
+def test_company_profile_confirms_only_unambiguous_active_person(company_db, private_state, confirmed):
+    engine, _ = company_db
+    address = "first@example.com"
+    company_id = _company(FIRST_ORG, address)
+    identity = "ogiltig-identitet" if private_state == "invalid" else hash_value("9001011234")
+    person_id = None
+    status = "pending" if private_state == "pending" else "active"
+    with engine.begin() as conn:
+        if private_state in {"active", "conflict", "invalid"}:
+            person_id = conn.execute(
+                users_table.insert().values(
+                    username="Aktivt testkonto", email="person@example.com",
+                    password=token_urlsafe(24), personnummer=identity,
+                )
+            ).inserted_primary_key[0]
+        if private_state in {"pending", "conflict"}:
+            pending_account = pending_users_table.insert().values(
+                username="Väntande testkonto", email="pending@example.com",
+                personnummer=identity,
+            )
+            if private_state == "conflict":
+                pending_account = pending_account.values(id=0)
+            pending_id = conn.execute(pending_account).inserted_primary_key[0]
+            if private_state == "pending":
+                person_id = pending_id
+        link_id = conn.execute(
+            supervisor_connections_table.insert().values(
+                supervisor_email=address, user_personnummer=identity,
+            )
+        ).inserted_primary_key[0]
+
+    detail = companies.get_company(company_id)
+    assert detail["portal_verified"]
+    assert detail["connection_total"] == 1
+    connection, = detail["connections"]
+    assert connection["id"] == link_id
+    assert connection["access_confirmed"] is confirmed
+    if person_id is not None:
+        person = people.person_detail(status, person_id)
+        person_connection, = person["connections"]
+        assert person_connection["id"] == link_id
+        assert person_connection["access_confirmed"] is confirmed
 
 
 def test_company_move_rolls_back_after_writes(company_db, monkeypatch):
@@ -337,6 +393,14 @@ def test_remove_connection_preserves_rows_on_identity_conflict(company_db, confl
     connection = detail["connections"][0]
     assert not connection["access_confirmed"]
     audit_before = list(audits)
+    link_rows = (
+        select(supervisor_connections_table)
+        .where(supervisor_connections_table.c.user_personnummer == pnr_hash)
+        .order_by(supervisor_connections_table.c.id)
+    )
+    with engine.connect() as conn:
+        links_before = conn.execute(link_rows).all()
+    assert links_before
     with pytest.raises(companies.CompanyError) as error:
         companies.change_connection(
             company_id,
@@ -349,7 +413,8 @@ def test_remove_connection_preserves_rows_on_identity_conflict(company_db, confl
 
     assert error.value.status == 409
     assert audits == audit_before
-    assert supervisor_has_access(address, pnr_hash)
+    with engine.connect() as conn:
+        assert conn.execute(link_rows).all() == links_before
     if conflict != "private_account":
         login = detail["logins"][0]
         with pytest.raises(companies.CompanyError):

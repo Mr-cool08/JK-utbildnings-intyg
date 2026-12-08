@@ -15,7 +15,7 @@ from functions.hashing import hash_value
 from functions.internal_activation import internal_activations_table, queue_activation
 from functions.password_resets import create_password_reset_token, reset_password_with_token
 from functions.supervisors import get_supervisor_login_details_for_orgnr, supervisor_has_access
-from services import admin_work_people as people
+from services import admin_work_companies, admin_work_people as people
 
 PERSONNUMMER = "9001011234"
 OTHER_PERSONNUMMER = "9202029876"
@@ -277,6 +277,49 @@ def test_person_company_link_with_conflicting_credentials_has_unconfirmed_access
     connection, = people.person_detail("active", person_id)["connections"]
     assert connection["company_id"] == company_id
     assert connection["access_confirmed"] is False
+
+
+@pytest.mark.parametrize("legacy_conflict", ["duplicate-membership", "other-person-alias"])
+def test_person_and_company_agree_on_ambiguous_legacy_portal_access(
+    people_db, legacy_conflict
+):
+    address = "inloggning@example.net"
+    hashed = hash_value(address)
+    person = _account(people_db)
+    if legacy_conflict == "other-person-alias":
+        _account(people_db, email=NEW_EMAIL, personnummer=OTHER_PERSONNUMMER)
+    with people_db.begin() as conn:
+        company = _company(conn, "5569668337", "Exempelföretaget", hashed)
+        conn.execute(
+            insert(database.supervisors_table).values(
+                name="Äldre testinloggning", email=hashed, password=token_urlsafe(24)
+            )
+        )
+        conn.execute(
+            insert(database.supervisor_connections_table).values(
+                supervisor_email=hashed, user_personnummer=hash_value(PERSONNUMMER)
+            )
+        )
+        if legacy_conflict == "duplicate-membership":
+            _company_login(conn, company, address)
+        else:
+            conn.execute(
+                insert(database.supervisors_table).values(
+                    name="Motstridig testinloggning", email=address, password=token_urlsafe(24)
+                )
+            )
+            conn.execute(
+                insert(database.supervisor_connections_table).values(
+                    supervisor_email=address, user_personnummer=hash_value(OTHER_PERSONNUMMER)
+                )
+            )
+
+    person_connection, = people.person_detail("active", person)["connections"]
+    company_detail = admin_work_companies.get_company(company)
+    company_connection = next(row for row in company_detail["connections"] if row["user_id"] == person)
+    assert person_connection["company_id"] == company
+    assert company_connection["access_confirmed"] is False
+    assert person_connection["access_confirmed"] is False
 
 
 def test_pending_person_page_does_not_confirm_portal_access(people_db):

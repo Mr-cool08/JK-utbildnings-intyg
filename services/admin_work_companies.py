@@ -54,6 +54,7 @@ from functions.supervisors import (
     connection_aliases_for_person,
     find_company_login_addresses,
     get_company_portal_logins,
+    portal_access_references,
 )
 
 
@@ -807,7 +808,9 @@ def _profile_connection(
         "login_id": login.id,
         "login_name": login.name,
         "access_confirmed": (
-            (row.user_id is None) != (row.pending_id is None)
+            row.user_id is not None
+            and row.pending_id is None
+            and _is_valid_hash(row.user_personnummer)
             and row.supervisor_email in access_references
         ),
         "created_at": row.created_at,
@@ -919,6 +922,21 @@ def _request_details(
     return result, _count(conn, query)
 
 
+def verified_company_portal_access_references(
+    conn: Connection, company_id: int, selected: SupervisorPortalLogin | None
+) -> tuple[str, ...]:
+    if selected is None:
+        return ()
+    try:
+        login = _login_row(conn, company_id, selected.login_id)
+        _, active, _ = _confirmed_login_email(conn, login)
+    except CompanyError:
+        return ()
+    if selected.email_reference not in active:
+        return ()
+    return portal_access_references(conn, selected.email_reference, company_id=company_id)
+
+
 def get_company(
     company_id: int, *, people_page: int = 1, requests_page: int = 1, per_page: int = 25
 ) -> dict[str, Any] | None:
@@ -930,16 +948,7 @@ def get_company(
         logins = _login_details(conn, login_rows)
         selected = get_company_portal_logins(conn, (company_id,)).get(company_id)
         references = _references_for_logins(login_rows, conn=conn)
-        access_references: tuple[str, ...] = ()
-        if selected is not None:
-            selection = next(row for row in login_rows if row.id == selected.login_id)
-            try:
-                _, active, _ = _confirmed_login_email(conn, selection)
-            except CompanyError:
-                pass
-            else:
-                if selected.email_reference in active:
-                    access_references = selected.access_references
+        access_references = verified_company_portal_access_references(conn, company_id, selected)
         for login in logins:
             login["portal_selected"] = selected is not None and login["id"] == selected.login_id
             login["portal_verified"] = login["portal_selected"] and bool(access_references)

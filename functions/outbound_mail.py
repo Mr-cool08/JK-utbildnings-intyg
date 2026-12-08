@@ -38,11 +38,13 @@ from functions.database import (
     users_table,
 )
 from functions.emails import service as email_service
-from functions.hashing import _is_valid_hash, email_lookup_values, hash_value
+from functions.hashing import (
+    _is_valid_hash, email_lookup_values, hash_value, normalize_email_reference,
+)
 from functions.internal_activation import has_internal_activation, sign_private_activation
-from functions.organization_links import organization_supervisor_aliases
+from functions.organization_links import organization_supervisor_portal
 from functions.password_resets import create_account_reset_token
-from functions.supervisors import pending_supervisor_activation_token
+from functions.supervisors import get_company_portal_logins, pending_supervisor_activation_token
 
 
 logger = logging.getLogger(__name__)
@@ -359,12 +361,13 @@ def queue_account_mail(conn: Connection, kind: str, account_id: int, *, request_
 
 def _validate_company_application(
     conn: Connection, application: Row, account: Row, email: str,
+    *, needs_active_access: bool,
 ) -> None:
     references = email_lookup_values(email)
     login = company_users_table.c
     company = companies_table.c
     linked_logins = conn.execute(
-        select(login.email, company.orgnr)
+        select(login.email, company.orgnr, company.id)
         .join(companies_table, login.company_id == company.id)
         .where(
             login.created_via_application_id == application.id,
@@ -381,6 +384,11 @@ def _validate_company_application(
         or linked_logins[0].orgnr != application.orgnr_normalized
     ):
         raise UnavailableTarget("object_changed")
+    if needs_active_access:
+        company_id = linked_logins[0].id
+        selected = get_company_portal_logins(conn, (company_id,)).get(company_id)
+        if selected is None or selected.email_reference != account.email:
+            raise UnavailableTarget("object_changed")
 
 
 def _admin_approval_email(conn: Connection, request: Row, company_id: int) -> str | None:
@@ -413,19 +421,19 @@ def _validate_approved_link(conn: Connection, request: Row, company: Row | None)
     )
     if not reference:
         raise UnavailableTarget("object_changed")
-    if _is_valid_hash(reference):
-        references = (reference,)
-    else:
-        try:
-            references = email_lookup_values(reference)
-        except ValueError as exc:
-            raise UnavailableTarget("object_changed") from exc
-    aliases = organization_supervisor_aliases(conn, company.id, references)
+    try:
+        submitted_reference = normalize_email_reference(reference)
+    except ValueError as exc:
+        raise UnavailableTarget("object_changed") from exc
+    portal = organization_supervisor_portal(conn, company.id, submitted_reference)
+    if portal is None:
+        raise UnavailableTarget("object_changed")
+    _, readable_references = portal
     links = supervisor_connections_table.c
-    if not aliases or conn.scalar(
+    if conn.scalar(
         select(links.id)
         .where(
-            links.supervisor_email.in_(aliases),
+            links.supervisor_email.in_(readable_references),
             links.user_personnummer == request.user_personnummer,
         )
         .limit(1)
@@ -512,7 +520,10 @@ def _resolve_target(conn: Connection, row: Row) -> Target:
         account.email, application.email if application is not None else None
     )
     if application is not None and row.kind in _COMPANY_APPLICATION_KINDS:
-        _validate_company_application(conn, application, account, email)
+        _validate_company_application(
+            conn, application, account, email,
+            needs_active_access=row.kind == COMPANY_APPLICATION_RESET,
+        )
     return Target(
         email,
         identity=identity,

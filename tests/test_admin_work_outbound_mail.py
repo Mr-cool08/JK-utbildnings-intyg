@@ -165,6 +165,36 @@ def test_company_application_retry_requires_the_original_login_and_company(
     assert calls == [mailbox]
 
 
+def test_approved_application_email_checks_the_selected_active_login(
+    empty_db, monkeypatch,
+):
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    mailbox = "kontakt@example.test"
+    app_id, job_id = _approved_company_application(empty_db, mailbox, active_login=True)
+    current_address = "senare.kontakt@example.test"
+    with empty_db.begin() as conn:
+        login = company_users_table.c
+        company_id = conn.scalar(
+            select(login.company_id).where(login.created_via_application_id == app_id)
+        )
+        conn.execute(supervisors_table.insert().values(
+            email=hash_value(current_address), name="Senare inloggning", password="hashed",
+        ))
+        conn.execute(company_users_table.insert().values(
+            company_id=company_id, email=current_address, role="foretagskonto",
+            name="Senare inloggning",
+        ))
+    calls = []
+
+    def send(email, link):
+        calls.append((email, link))
+        return True
+
+    monkeypatch.setattr(email_service, "send_password_reset_email", send)
+    assert outbound_mail.dispatch_mail(job_id, _url).state == "obsolete"
+    assert not calls
+
+
 @pytest.mark.parametrize("remove_login", [False, True], ids=["correct-address", "delete-login"])
 @pytest.mark.parametrize("active_login", [False, True], ids=["activation", "reset"])
 @pytest.mark.parametrize("database_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgres"])
@@ -479,7 +509,7 @@ def test_corrected_address_can_use_new_job_after_failed_attempts_are_exhausted(r
     assert _selected(new_job)["attempts"] == 0
 
 
-def _organization_link_request(engine, *, approved=False):
+def _organization_link_request(engine, *, approved=False, legacy_connection=False):
     person = "test-hash"
     manager = "foretag@example.test"
     manager_reference = hash_value(manager)
@@ -523,16 +553,34 @@ def _organization_link_request(engine, *, approved=False):
             conn.execute(
                 supervisor_connections_table.insert().values(
                     user_personnummer=person,
-                    supervisor_email=manager,
+                    supervisor_email=manager if legacy_connection else manager_reference,
                 )
             )
     return company_id, request_id
 
 
-def _approved_organization_link(engine):
-    _company_id, request_id = _organization_link_request(engine, approved=True)
+def _approved_organization_link(engine, *, legacy_connection=False):
+    _company_id, request_id = _organization_link_request(
+        engine, approved=True, legacy_connection=legacy_connection,
+    )
     with engine.begin() as conn:
         return outbound_mail.queue_organization_link_mail(conn, request_id, approved=True)
+
+
+def test_approval_mail_requires_a_relation_the_selected_portal_can_read(
+    empty_db, monkeypatch,
+):
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    job_id = _approved_organization_link(empty_db, legacy_connection=True)
+    calls = []
+
+    def send(email, company):
+        calls.append((email, company))
+        return True
+
+    monkeypatch.setattr(email_service, "send_organization_link_approved_email", send)
+    assert outbound_mail.dispatch_mail(job_id, _url).state == "obsolete"
+    assert not calls
 
 
 @pytest.mark.parametrize("removed_relation", ["connection", "company_login", "supervisor"])

@@ -7,15 +7,19 @@ from time import monotonic, sleep
 import pytest
 from sqlalchemy import event, select, text
 
+from app import app
 from functions.database import (
+    companies_table,
+    company_users_table,
     organization_link_requests_table,
     pending_users_table,
     supervisor_connections_table,
     supervisor_link_requests_table,
     supervisors_table,
+    user_pdfs_table,
     users_table,
 )
-from functions.hashing import hash_password
+from functions.hashing import hash_password, hash_value
 from functions.organization_links import (
     approve_organization_link_request,
     register_standard_account,
@@ -155,6 +159,66 @@ def test_portal_decides_pending_request_for_current_supervisor(empty_db, decide,
         assert bool(conn.execute(select(supervisor_connections_table.c.id)).first()) == (
             status == "approved"
         )
+
+
+@pytest.mark.parametrize("separate_owner", [False, True])
+def test_portal_approval_creates_readable_reference_with_old_plaintext_link(empty_db, separate_owner):
+    company, login, request_id = _pending_request(empty_db)
+    active_reference = hash_value(ADDRESS)
+    with empty_db.begin() as conn:
+        identity = conn.scalar(select(organization_link_requests_table.c.user_personnummer))
+        conn.execute(supervisors_table.update().where(
+            supervisors_table.c.id == login["supervisor_id"],
+        ).values(email=active_reference))
+        if separate_owner:
+            conn.execute(company_users_table.update().where(
+                company_users_table.c.company_id == company["id"],
+            ).values(email=active_reference))
+            second_company = conn.execute(companies_table.insert().values(
+                name="Annat exempelföretag", orgnr="5560160680",
+            )).inserted_primary_key[0]
+            conn.execute(company_users_table.insert().values(
+                company_id=second_company, role="foretagskonto",
+                name="Annan testkontakt", email=ADDRESS,
+            ))
+            conn.execute(supervisors_table.insert().values(
+                name="Annan testkontakt", email=ADDRESS, password=hash_password("Annan testinloggning"),
+            ))
+        conn.execute(supervisor_connections_table.insert().values(
+            supervisor_email=ADDRESS, user_personnummer=identity,
+        ))
+        document_id = conn.execute(user_pdfs_table.insert().values(
+            personnummer=identity, filename="Syntetiskt intyg.pdf", content=b"%PDF-1.4\n%%EOF",
+        )).inserted_primary_key[0]
+    client = app.test_client()
+    assert client.get("/foretagskonto/login").status_code == 200
+    with client.session_transaction() as session:
+        csrf = session["csrf_token"]
+    signed_in = client.post("/foretagskonto/login", data={
+        "orgnr": ORGNR, "password": "Tillfälligt testlösenord 1", "csrf_token": csrf,
+    })
+    assert signed_in.status_code == 302
+    document = f"/foretagskonto/standardkonto/{identity}/pdf/{document_id}"
+    assert client.get(document).status_code == 404
+    assert client.get("/foretagskonto").status_code == 200
+    with client.session_transaction() as session:
+        csrf = session["csrf_token"]
+
+    approved = client.post(
+        f"/foretagskonto/organisationskopplingar/{request_id}/godkann",
+        data={"csrf_token": csrf},
+    )
+    assert approved.status_code == 302
+    assert client.get(document).status_code == 404
+    assert user_create_user("Tillfälligt privatlösenord 1", identity)
+    response = client.get(document)
+    assert response.status_code == 200 and response.data.startswith(b"%PDF-1.4")
+    with empty_db.connect() as conn:
+        request = conn.execute(select(organization_link_requests_table)).one()
+        assert request.status == "approved"
+        assert request.handled_by_supervisor_email == active_reference
+        references = conn.scalars(select(supervisor_connections_table.c.supervisor_email)).all()
+        assert sorted(references) == sorted((ADDRESS, active_reference))
 
 
 @pytest.mark.parametrize(("decide", "status"), DECISIONS, ids=("approve", "reject"))

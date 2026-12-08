@@ -1,11 +1,19 @@
+from secrets import token_urlsafe
 from threading import Event
 
 import pytest
 from sqlalchemy import select, update
 
+from functions.database import (
+    companies_table,
+    company_users_table,
+    pending_users_table,
+    users_table,
+)
 from functions.database import supervisor_connections_table as connections
 from functions.database import supervisors_table
 from functions.hashing import email_lookup_values, hash_password
+from functions.pdf_storage import store_pdf_blob
 from functions.private_account_lock import lock_private_account_writes
 from functions.supervisors import (
     get_supervisor_credential,
@@ -23,6 +31,9 @@ PERSON = "1" * 64
 OTHER_PERSON = "2" * 64
 ADDRESS = "kontakt@example.test"
 UNRELATED_ADDRESS = "annat-foretag@example.test"
+SECOND_ORGNR = "5566778899"
+CERTIFICATE = "provintyg-portal.pdf"
+CSRF_TOKEN = "test-token"
 
 
 def _insert_link(conn, personnummer, reference):
@@ -40,6 +51,36 @@ def _legacy_supervisor_client(engine):
             update(supervisors_table).where(supervisors_table.c.email == plain).values(email=hashed)
         )
     return _supervisor_client(hashed, "Testkontakt", ORGNR), plain, hashed
+
+
+def _insert_membership(conn, orgnr, name, reference):
+    company = conn.execute(companies_table.insert().values(orgnr=orgnr, name=name))
+    conn.execute(
+        company_users_table.insert().values(
+            company_id=company.inserted_primary_key[0],
+            role="foretagskonto",
+            name=name,
+            email=reference,
+        )
+    )
+
+
+def _certificate_visibility(client, pdf_id, expected):
+    dashboard = client.get("/foretagskonto")
+    assert dashboard.status_code == 200
+    assert (CERTIFICATE in dashboard.get_data(as_text=True)) is expected
+    download = client.get(f"/foretagskonto/standardkonto/{PERSON}/pdf/{pdf_id}")
+    assert download.status_code == (200 if expected else 404)
+
+
+def _insert_private_identity(conn, state):
+    person = {"personnummer": PERSON, "username": "Testperson", "email": "person@example.test"}
+    if state in {"active", "conflict"}:
+        conn.execute(
+            users_table.insert().values(**person, password=hash_password("Testlösenord 1"))
+        )
+    if state in {"pending", "conflict"}:
+        conn.execute(pending_users_table.insert().values(**person))
 
 
 @pytest.mark.parametrize("legacy_id", (False, True), ids=("plaintext", "legacy-hash"))
@@ -118,6 +159,127 @@ def test_supervisor_route_does_not_remove_an_alias_outside_its_portal_access(emp
         assert ("error", "Kopplingen kunde inte tas bort.") in session["_flashes"]
     with empty_db.connect() as conn:
         assert set(conn.scalars(select(connections.c.id))) == {plain_id}
+
+
+@pytest.mark.parametrize("revoke_plain", (True, False), ids=("plaintext", "legacy-hash"))
+def test_company_portals_with_separate_credentials_revoke_only_their_own_access(
+    empty_db,
+    revoke_plain,
+):
+    plain, hashed = email_lookup_values(ADDRESS)
+    with empty_db.begin() as conn:
+        _insert_membership(conn, ORGNR.replace("-", ""), "Klartext AB", plain)
+        _insert_membership(conn, SECOND_ORGNR, "Hashbolaget AB", hashed)
+        conn.execute(
+            supervisors_table.insert(),
+            [
+                {
+                    "email": plain,
+                    "name": "Klartext AB",
+                    "password": hash_password("Test lösenord 1"),
+                },
+                {
+                    "email": hashed,
+                    "name": "Hashbolaget AB",
+                    "password": hash_password("Test lösenord 2"),
+                },
+            ],
+        )
+        _insert_private_identity(conn, "active")
+        _insert_link(conn, PERSON, plain)
+        _insert_link(conn, PERSON, hashed)
+    pdf_id = store_pdf_blob(PERSON, CERTIFICATE, b"%PDF-1.4 test")
+    plain_client = _supervisor_client(plain, "Klartext AB", ORGNR, csrf_token=CSRF_TOKEN)
+    hash_client = _supervisor_client(hashed, "Hashbolaget AB", SECOND_ORGNR, csrf_token=CSRF_TOKEN)
+    _certificate_visibility(plain_client, pdf_id, True)
+    _certificate_visibility(hash_client, pdf_id, True)
+
+    actor, other = (plain_client, hash_client) if revoke_plain else (hash_client, plain_client)
+    response = actor.post(
+        f"/foretagskonto/kopplingar/{PERSON}/ta-bort",
+        data={"csrf_token": CSRF_TOKEN},
+    )
+
+    assert response.status_code == 302
+    with empty_db.connect() as conn:
+        assert conn.scalars(select(connections.c.supervisor_email)).all() == [
+            hashed if revoke_plain else plain
+        ]
+    _certificate_visibility(actor, pdf_id, False)
+    _certificate_visibility(other, pdf_id, True)
+    share = actor.post(
+        f"/foretagskonto/dela/{PERSON}",
+        json={
+            "pdf_ids": [pdf_id],
+            "recipient_email": "person@example.test",
+            "csrf_token": CSRF_TOKEN,
+        },
+    )
+    assert share.status_code == 404
+
+
+def test_company_portal_denies_shared_credential_across_two_memberships(empty_db):
+    plain, hashed = email_lookup_values(ADDRESS)
+    with empty_db.begin() as conn:
+        _insert_membership(conn, ORGNR.replace("-", ""), "Klartext AB", plain)
+        _insert_membership(conn, SECOND_ORGNR, "Hashbolaget AB", hashed)
+        conn.execute(
+            supervisors_table.insert().values(
+                email=hashed,
+                name="Testkontakt",
+                password=hash_password("Testlösenord 1"),
+            )
+        )
+        _insert_private_identity(conn, "active")
+        link_id = _insert_link(conn, PERSON, hashed)
+    pdf_id = store_pdf_blob(PERSON, CERTIFICATE, b"%PDF-1.4 test")
+    for orgnr in (ORGNR, SECOND_ORGNR):
+        client = _supervisor_client(hashed, "Testkontakt", orgnr)
+        _certificate_visibility(client, pdf_id, False)
+        response = client.post(f"/foretagskonto/kopplingar/{PERSON}/ta-bort")
+        assert response.status_code == 302
+    with empty_db.connect() as conn:
+        assert conn.scalars(select(connections.c.id)).all() == [link_id]
+
+
+@pytest.mark.parametrize("state", ("missing", "pending", "conflict"))
+def test_portal_certificate_reads_require_a_single_active_private_identity(empty_db, state):
+    _, _, hashed = _legacy_supervisor_client(empty_db)
+    with empty_db.begin() as conn:
+        _insert_private_identity(conn, state)
+        _insert_link(conn, PERSON, hashed)
+    pdf_id = store_pdf_blob(PERSON, CERTIFICATE, b"%PDF-1.4 test")
+    client = _supervisor_client(hashed, "Testkontakt", ORGNR, csrf_token=CSRF_TOKEN)
+
+    _certificate_visibility(client, pdf_id, False)
+    share = client.post(
+        f"/foretagskonto/dela/{PERSON}",
+        json={
+            "pdf_ids": [pdf_id],
+            "recipient_email": "person@example.test",
+            "csrf_token": CSRF_TOKEN,
+        },
+    )
+    assert share.status_code == 404
+
+
+def test_portal_dashboard_omits_a_registered_invalid_private_identity(empty_db):
+    _, _, hashed = _legacy_supervisor_client(empty_db)
+    identity = "ogiltig-aldre-privatreferens"
+    name = "Privatperson med ogiltig referens"
+    with empty_db.begin() as conn:
+        conn.execute(users_table.insert().values(
+            username=name, email="ovrig@example.test", personnummer=identity,
+            password=token_urlsafe(24),
+        ))
+        _insert_link(conn, identity, hashed)
+
+    client = _supervisor_client(hashed, "Testkontakt", ORGNR, csrf_token=CSRF_TOKEN)
+    dashboard = client.get("/foretagskonto")
+    assert dashboard.status_code == 200
+    assert name not in dashboard.get_data(as_text=True)
+    with empty_db.connect() as conn:
+        assert conn.scalar(select(connections.c.user_personnummer)) == identity
 
 
 def test_supervisor_revocation_refuses_changed_credentials(empty_db):
