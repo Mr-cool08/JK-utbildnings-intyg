@@ -730,4 +730,94 @@ def test_private_portal_can_reject_requests_without_verified_company(empty_db, l
         assert conn.execute(linked).first() is None
 
 
+@pytest.mark.parametrize("change_orgnr", (False, True), ids=("new-credential", "new-orgnr"))
+def test_private_portal_requires_fresh_approval_after_company_ids_are_reused(empty_db, change_orgnr):
+    other_orgnr, original_orgnr = "5500000012", "5500000020"
+    replacement_orgnr = "5500000038" if change_orgnr else original_orgnr
+    company_name, address = "Syntetiska Beta AB", "beta@example.test"
+    other_password, company_password = token_urlsafe(24), token_urlsafe(24)
+    _active_company(other_orgnr, "Syntetiska Alfa AB", "alfa@example.test", other_password)
+    company_id = _active_company(original_orgnr, company_name, address, company_password)
+    other, original = app.app.test_client(), app.app.test_client()
+    _supervisor_login(other, other_orgnr, other_password)
+    _supervisor_login(original, original_orgnr, company_password)
+    private, identity, document = _private_account_with_certificate(empty_db)
+
+    assert "Kopplingsförfrågan har skickats." in _company_request(original)
+    requests = functions.supervisor_link_requests_table
+    pending = select(requests).where(requests.c.user_personnummer == identity)
+    connections = functions.supervisor_connections_table.c
+    linked = select(connections.supervisor_email).where(connections.user_personnummer == identity)
+    with empty_db.connect() as conn:
+        request = conn.execute(pending).one()
+    assert request.supervisor_email == address
+    approve_path = f"/dashboard/kopplingsforfragan/id/{request.id}/godkann"
+    old_form = _dashboard_form(private, approve_path, owner=company_name)
+
+    companies = functions.companies_table
+    memberships = functions.company_users_table
+    credentials = functions.supervisors_table
+    credential_hash = select(credentials.c.password).where(credentials.c.email == address)
+    with empty_db.begin() as conn:
+        company = dict(conn.execute(
+            select(companies).where(companies.c.id == company_id)
+        ).mappings().one())
+        member = dict(conn.execute(
+            select(memberships).where(memberships.c.company_id == company_id)
+        ).mappings().one())
+        original_hash = conn.execute(credential_hash).scalar_one()
+        del company["id"]
+        member_id = member.pop("id")
+        conn.execute(memberships.delete().where(memberships.c.id == member_id))
+        conn.execute(companies.delete().where(companies.c.id == company_id))
+
+        # SQLite tilldelar samma nummer till båda ersättningsraderna.
+        company["orgnr"] = replacement_orgnr
+        recreated_id = conn.execute(companies.insert().values(company)).inserted_primary_key[0]
+        assert recreated_id == company_id
+        recreated_member_id = conn.execute(
+            memberships.insert().values(member)
+        ).inserted_primary_key[0]
+        assert recreated_member_id == member_id
+        if not change_orgnr:
+            conn.execute(
+                credentials.update()
+                .where(credentials.c.email == address)
+                .values(password=functions.hash_password(company_password))
+            )
+        current_hash = conn.execute(credential_hash).scalar_one()
+        same_password_hash = current_hash == original_hash
+        assert same_password_hash is change_orgnr
+        assert conn.execute(pending).one() == request
+
+    replacement = app.app.test_client()
+    _supervisor_login(replacement, replacement_orgnr, company_password)
+    _assert_company_certificate(other, document, visible=False)
+    _assert_company_certificate(replacement, document, visible=False)
+
+    old_form["csrf_token"] = _csrf_token(private)
+    stale = private.post(approve_path, data=old_form, follow_redirects=True)
+    dashboard = stale.get_data(as_text=True)
+    credential_leaked = current_hash in dashboard or original_hash in dashboard
+    assert not credential_leaked
+    assert "Kopplingsförfrågan kunde inte godkännas." in dashboard
+    with empty_db.connect() as conn:
+        assert conn.execute(pending).one() == request
+        assert conn.execute(linked).first() is None
+    _assert_company_certificate(other, document, visible=False)
+    _assert_company_certificate(replacement, document, visible=False)
+
+    current_form = _dashboard_form(private, approve_path, owner=company_name)
+    proof_changed = current_form["request_proof"] != old_form["request_proof"]
+    assert proof_changed
+    approved = private.post(approve_path, data=current_form, follow_redirects=True)
+    assert "Kopplingen är nu aktiv." in approved.get_data(as_text=True)
+    with empty_db.connect() as conn:
+        assert conn.execute(pending).first() is None
+        assert conn.execute(linked).one() == (address,)
+    _assert_company_certificate(other, document, visible=False)
+    _assert_company_certificate(replacement, document, visible=True)
+    assert original.get(document).status_code == 403
+
+
 # Copyright (c) Liam Suorsa and Mika Suorsa

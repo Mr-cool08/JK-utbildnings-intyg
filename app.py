@@ -60,7 +60,11 @@ from functions.notifications import critical_events
 from functions import security as sec
 from functions.dates import add_months_to_date as _add_months_to_date
 from functions.requests import as_bool, get_request_ip, register_public_submission
-from functions.supervisors import SupervisorCredential, get_supervisor_credential
+from functions.supervisors import (
+    CompanyLinkApprovalIdentity,
+    SupervisorCredential,
+    get_supervisor_credential,
+)
 
 
 load_environment()
@@ -2092,7 +2096,7 @@ def _company_link_selection_proof(
     reference: str,
     created_at: datetime,
     *,
-    approval_owner: tuple[int, int] | None = None,
+    approval_owner: CompanyLinkApprovalIdentity | None = None,
 ) -> str:
     key = current_app.secret_key
     if not key:
@@ -2103,8 +2107,11 @@ def _company_link_selection_proof(
         reference, created_at.isoformat(),
     )
     if approval_owner is not None:
-        company_id, login_id = approval_owner
-        fields += (str(company_id), str(login_id))
+        # Den saltade lösenordsversionen byts vid aktivering och lösenordsåterställning.
+        fields += (
+            str(approval_owner.company_id), str(approval_owner.login_id),
+            approval_owner.orgnr, approval_owner.password_version,
+        )
     return hmac.digest(secret, "\0".join(fields).encode(), "sha256").hex()
 
 
@@ -2131,15 +2138,15 @@ def _company_link_selection_verifier(
 
 def _company_link_approval_verifier(
     personnummer_hash: str, request_id: int,
-) -> Callable[[str, datetime, int, int], bool] | None:
+) -> Callable[[str, datetime, CompanyLinkApprovalIdentity], bool] | None:
     proof = _company_link_form_proof("request_proof")
     if proof is None:
         return None
 
-    def verify(reference: str, created_at: datetime, company_id: int, login_id: int) -> bool:
+    def verify(reference: str, created_at: datetime, owner: CompanyLinkApprovalIdentity) -> bool:
         expected = _company_link_selection_proof(
             personnummer_hash, "approval", request_id, reference, created_at,
-            approval_owner=(company_id, login_id),
+            approval_owner=owner,
         )
         return secrets.compare_digest(proof, expected)
 
@@ -2206,7 +2213,15 @@ def dashboard():
                 "count": len(uncategorized_group["pdfs"]),
             }
         )
-    pending_link_requests = functions.list_user_link_requests(pnr_hash)
+
+    def sign_approval(
+        request_id: int, reference: str, created_at: datetime, owner: CompanyLinkApprovalIdentity,
+    ) -> str:
+        return _company_link_selection_proof(
+            pnr_hash, "approval", request_id, reference, created_at, approval_owner=owner,
+        )
+
+    pending_link_requests = functions.list_user_link_requests(pnr_hash, sign_approval=sign_approval)
     supervisor_connections = functions.list_user_supervisor_connections(pnr_hash)
     for kind, rows in (
         ("request", pending_link_requests), ("connection", supervisor_connections),
@@ -2215,15 +2230,6 @@ def dashboard():
             row["action_proof"] = _company_link_selection_proof(
                 pnr_hash, kind, row[f"{kind}_id"],
                 row["supervisor_email"], row["created_at"],
-            )
-    for row in pending_link_requests:
-        company_id = row["approval_company_id"]
-        login_id = row["approval_login_id"]
-        if company_id is not None and login_id is not None:
-            row["approval_proof"] = _company_link_selection_proof(
-                pnr_hash, "approval", row["request_id"],
-                row["supervisor_email"], row["created_at"],
-                approval_owner=(company_id, login_id),
             )
     logger.debug("Dashboard för %s visar %d pdfer", pnr_hash, len(pdfs))
     user_name = _format_display_name(user_name)
