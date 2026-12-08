@@ -30,7 +30,7 @@ from functions.hashing import (
 from functions.logging import configure_module_logger, mask_hash
 from functions.private_account_lock import lock_private_account_writes
 from functions.requests import as_bool
-from functions.supervisors import company_credential_rows
+from functions.supervisors import company_credential_rows, company_login_dependencies
 
 
 logger = configure_module_logger(__name__)
@@ -473,6 +473,16 @@ def approve_application_request(
         ).first()
         if existing_user:
             raise ValueError("E-postadressen är redan registrerad.")
+
+        if active_credential is not None or pending_credential is not None:
+            dependencies = company_login_dependencies(
+                conn, email_references, active_account=active_credential,
+            )
+            if dependencies.blocks_attachment:
+                raise ValueError(
+                    "Granska inloggningens äldre kopplingar, förfrågningar och "
+                    "återställningar före godkännandet."
+                )
 
         try:
             result = conn.execute(

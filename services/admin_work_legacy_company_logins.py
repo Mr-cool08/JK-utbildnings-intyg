@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
-from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import delete, func, insert, literal, or_, select, update
@@ -20,11 +19,11 @@ from functions.database import (
     supervisors_table,
 )
 from functions.hashing import validate_orgnr
-from functions.password_resets import supervisor_reset_is_current
 from functions.supervisors import (
     _email_reference_values,
     _new_activation_token,
     company_credential_rows,
+    company_login_dependencies,
     find_company_login_addresses,
     get_company_portal_logins,
 )
@@ -120,24 +119,6 @@ def _account_rows(conn: Connection, references: tuple[str, ...], *, lock: bool =
     return company_credential_rows(conn, references, lock=lock)
 
 
-def _related_counts(conn: Connection, references: tuple[str, ...]) -> dict[str, int]:
-    return {
-        label: conn.scalar(select(func.count()).where(_sql_references(field, references))) or 0
-        for label, field in _RELATED_FIELDS.items()
-    }
-
-
-def _active_reset_count(conn: Connection, status: str, row: Row[Any]) -> int:
-    if status != "active":
-        return 0
-    resets = supervisor_password_resets_table.c
-    issued = conn.scalars(
-        select(resets.created_at).where(resets.email == row.email, resets.used_at.is_(None))
-    )
-    now = datetime.now(timezone.utc)
-    return sum(supervisor_reset_is_current(date, row.created_at, now=now) for date in issued)
-
-
 def _detail(
     conn: Connection,
     status: str,
@@ -147,8 +128,15 @@ def _detail(
     conflicting: bool,
     membership: Row[Any] | None,
 ) -> dict[str, Any]:
-    counts = _related_counts(conn, references)
-    active_reset_count = _active_reset_count(conn, status, row)
+    dependencies = company_login_dependencies(
+        conn, references, active_account=row if status == "active" else None,
+    )
+    counts = {
+        "connection_count": dependencies.connection_count,
+        "request_count": dependencies.request_count,
+        "reset_count": dependencies.reset_count,
+    }
+    active_reset_count = dependencies.active_reset_count
     membership_revision = None
     if membership is not None:
         membership_revision = _version(
@@ -174,7 +162,7 @@ def _detail(
         "can_attach": (
             not conflicting
             and address == row.email
-            and not (counts["connection_count"] or counts["request_count"] or active_reset_count)
+            and not dependencies.blocks_attachment
         ),
         **counts,
     }
@@ -352,8 +340,8 @@ def update_login(
                 for other in accounts
             ):
                 raise CompanyError("E-postadressen används redan av ett annat konto.", 409, "email")
-            previous = _related_counts(conn, tuple(dict.fromkeys((*references, *revised_refs))))
-            if previous["connection_count"] or previous["request_count"]:
+            previous = company_login_dependencies(conn, (*references, *revised_refs))
+            if previous.connection_count or previous.request_count:
                 raise CompanyError(
                     "Granska äldre personkopplingar och förfrågningar före adressändringen.",
                     409,

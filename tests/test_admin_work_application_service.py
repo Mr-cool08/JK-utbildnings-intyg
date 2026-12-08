@@ -1,7 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
-
+from datetime import datetime, timedelta, timezone
 from secrets import token_urlsafe
+from threading import Barrier
 
 import pytest
 from sqlalchemy import Column, Integer, MetaData, String, Table, func, insert, select, update
@@ -12,8 +12,14 @@ from functions.database import (
     companies_table,
     company_users_table,
     pending_supervisors_table,
+    supervisor_connections_table,
+    supervisor_link_requests_table,
+    supervisor_password_resets_table,
     supervisors_table,
+    users_table,
 )
+from functions.hashing import hash_value
+from functions.outbound_mail import mail_deliveries_table, queue_application_mail
 from services import admin_work_applications as applications
 
 
@@ -148,6 +154,115 @@ def test_approval_requires_an_unassigned_unambiguous_login(empty_db, audit_calls
         assert conn.scalar(select(companies_table.c.id).where(
             companies_table.c.orgnr == "5566778899",
         )) is None
+
+
+@pytest.fixture(params=["empty_db", "admin_postgres"], ids=["sqlite", "postgres"])
+def approval_dependency_db(request):
+    return request.getfixturevalue(request.param)
+
+
+def _queue_company_decision(conn, kind, application_id):
+    return queue_application_mail(
+        conn, application_id, activated_account_needed=kind == "company_activation",
+    )
+
+
+@pytest.mark.parametrize(
+    ("dependency_table", "hashed_credential", "hashed_reference"),
+    [
+        pytest.param(supervisor_connections_table, False, False, id="plaintext-connection"),
+        pytest.param(supervisor_connections_table, False, True, id="hash-connection"),
+        pytest.param(supervisor_link_requests_table, True, False, id="pending-link-request"),
+        pytest.param(supervisor_password_resets_table, False, False, id="current-reset"),
+    ],
+)
+def test_approval_preserves_detached_login_with_existing_dependencies(
+    approval_dependency_db, audit_calls, dependency_table, hashed_credential, hashed_reference,
+):
+    address = "fristaende@example.test"
+    alias = hash_value(address)
+    credential_email = alias if hashed_credential else address
+    stored_reference = alias if hashed_reference else address
+    now = datetime.now(timezone.utc)
+    application_id = _create_application(email=address)
+    with approval_dependency_db.begin() as conn:
+        conn.execute(insert(supervisors_table).values(
+            email=credential_email, name="Fristående inloggning",
+            password=token_urlsafe(24), created_at=now - timedelta(minutes=10),
+        ))
+        if dependency_table is supervisor_password_resets_table:
+            dependency = {
+                "email": stored_reference,
+                "token_hash": hash_value(token_urlsafe(24)),
+                "created_at": now - timedelta(minutes=1),
+            }
+        else:
+            personnummer = hash_value("9001011234")
+            conn.execute(insert(users_table).values(
+                email="person@example.test", username="Testperson",
+                personnummer=personnummer, password=token_urlsafe(24),
+            ))
+            dependency = {
+                "supervisor_email": stored_reference,
+                "user_personnummer": personnummer,
+            }
+        conn.execute(insert(dependency_table).values(**dependency))
+        credential_before = conn.execute(select(supervisors_table)).one()
+        dependency_before = conn.execute(select(dependency_table)).one()
+        application_before = conn.execute(select(application_requests_table)).one()
+
+    with pytest.raises(ValueError, match="äldre kopplingar"):
+        applications.decide_application(
+            application_id, "approved", "", queue_mail=_queue_company_decision, **_REVIEWER
+        )
+
+    assert not audit_calls
+    with approval_dependency_db.connect() as conn:
+        assert conn.execute(select(application_requests_table)).one() == application_before
+        assert conn.execute(select(supervisors_table)).one() == credential_before
+        assert conn.execute(select(dependency_table)).one() == dependency_before
+        for table in (companies_table, company_users_table, mail_deliveries_table):
+            assert conn.execute(select(table)).first() is None
+
+
+@pytest.mark.parametrize("used_reset", [False, True], ids=["clean", "used-reset"])
+def test_approval_reuses_detached_login_without_blocking_dependencies(
+    approval_dependency_db, audit_calls, used_reset,
+):
+    address = "fristaende@example.test"
+    now = datetime.now(timezone.utc)
+    application_id = _create_application(email=address)
+    with approval_dependency_db.begin() as conn:
+        conn.execute(insert(supervisors_table).values(
+            email=address, name="Fristående inloggning", password=token_urlsafe(24),
+            created_at=now - timedelta(minutes=10),
+        ))
+        if used_reset:
+            conn.execute(insert(supervisor_password_resets_table).values(
+                email=address, token_hash=hash_value(token_urlsafe(24)),
+                created_at=now - timedelta(minutes=2), used_at=now - timedelta(minutes=1),
+            ))
+        credential_before = conn.execute(select(supervisors_table)).one()
+        reset_before = conn.execute(select(supervisor_password_resets_table)).first()
+
+    result = applications.decide_application(
+        application_id, "approved", "", queue_mail=_queue_company_decision, **_REVIEWER
+    )
+
+    assert result["status"] == "approved"
+    assert len(audit_calls) == 1
+    with approval_dependency_db.connect() as conn:
+        assert conn.execute(select(supervisors_table)).one() == credential_before
+        assert conn.execute(select(pending_supervisors_table)).first() is None
+        assert conn.execute(select(supervisor_password_resets_table)).first() == reset_before
+        membership = conn.execute(select(company_users_table)).one()
+        assert membership.email == address
+        assert membership.created_via_application_id == application_id
+        message = conn.execute(select(mail_deliveries_table)).one()
+        assert message.account_id == credential_before.id
+        assert (message.id, message.kind, message.state) == (
+            result["mail_id"], "application_company_reset", "queued",
+        )
 
 
 def test_ambiguous_company_activation_link_does_not_identify_an_account(empty_db):

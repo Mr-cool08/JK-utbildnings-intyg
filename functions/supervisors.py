@@ -77,6 +77,49 @@ def company_credential_rows(
     return matches
 
 
+class CompanyLoginDependencies(NamedTuple):
+    connection_count: int
+    request_count: int
+    reset_count: int
+    active_reset_count: int
+
+    @property
+    def blocks_attachment(self) -> bool:
+        return bool(self.connection_count or self.request_count or self.active_reset_count)
+
+
+def company_login_dependencies(
+    conn: Connection,
+    references: Sequence[str],
+    *,
+    active_account: Row[Any] | None = None,
+) -> CompanyLoginDependencies:
+    normalized = {reference.strip().lower() for reference in references}
+    resets = supervisor_password_resets_table.c
+    connection_count, request_count, reset_count = (
+        conn.scalar(select(func.count()).where(func.lower(func.trim(field)).in_(normalized))) or 0
+        for field in (
+            supervisor_connections_table.c.supervisor_email,
+            supervisor_link_requests_table.c.supervisor_email,
+            resets.email,
+        )
+    )
+    active_reset_count = 0
+    if active_account is not None:
+        from functions.password_resets import supervisor_reset_is_current
+
+        issued = conn.scalars(
+            select(resets.created_at).where(
+                resets.email == active_account.email, resets.used_at.is_(None),
+            )
+        )
+        now = datetime.now(timezone.utc)
+        active_reset_count = sum(
+            supervisor_reset_is_current(date, active_account.created_at, now=now) for date in issued
+        )
+    return CompanyLoginDependencies(connection_count, request_count, reset_count, active_reset_count)
+
+
 def find_company_login_addresses(
     conn: Connection, unresolved: set[str]
 ) -> dict[str, str]:
