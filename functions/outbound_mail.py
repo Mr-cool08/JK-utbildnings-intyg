@@ -52,6 +52,9 @@ PAGE_SIZE = 25
 RUNNING_TIMEOUT = timedelta(minutes=15)
 RESET_RETRY_PERIOD = timedelta(hours=48)
 REGISTRATION_ACTIVATION = "private_registration_activation"
+COMPANY_APPLICATION_ACTIVATION = "application_company_activation"
+COMPANY_APPLICATION_RESET = "application_company_reset"
+_COMPANY_APPLICATION_KINDS = (COMPANY_APPLICATION_ACTIVATION, COMPANY_APPLICATION_RESET)
 
 mail_deliveries_table = Table(
     "admin_mail_deliveries",
@@ -80,8 +83,8 @@ KIND_LABELS = {
     "private_reset": "Återställning av privatkonto",
     "company_reset": "Återställning av företagskonto",
     "application_private_activation": "Godkännande och privat aktivering",
-    "application_company_activation": "Godkännande och företagsaktivering",
-    "application_company_reset": "Godkännande och åtkomst till företagskonto",
+    COMPANY_APPLICATION_ACTIVATION: "Godkännande och företagsaktivering",
+    COMPANY_APPLICATION_RESET: "Godkännande och åtkomst till företagskonto",
     "application_rejected": "Avslag på ansökan",
     "application_received": "Avisering till support om ny ansökan",
     "organization_link_approved": "Godkänd företagskoppling",
@@ -124,8 +127,8 @@ ACCOUNT_KINDS = {
     "private_reset": users_table,
     "company_reset": supervisors_table,
     "application_private_activation": pending_users_table,
-    "application_company_activation": pending_supervisors_table,
-    "application_company_reset": supervisors_table,
+    COMPANY_APPLICATION_ACTIVATION: pending_supervisors_table,
+    COMPANY_APPLICATION_RESET: supervisors_table,
 }
 
 
@@ -258,9 +261,9 @@ def queue_application_mail(
     else:
         table = pending_supervisors_table if activated_account_needed else supervisors_table
         kind = (
-            "application_company_activation"
+            COMPANY_APPLICATION_ACTIVATION
             if activated_account_needed
-            else "application_company_reset"
+            else COMPANY_APPLICATION_RESET
         )
         account_where = table.c.email.in_(email_lookup_values(application.email))
     account = conn.execute(_account_query(ACCOUNT_KINDS[kind]).where(account_where)).one_or_none()
@@ -508,7 +511,7 @@ def _resolve_target(conn: Connection, row: Row) -> Target:
     email = _resolve_account_email(
         account.email, application.email if application is not None else None
     )
-    if application is not None and row.kind.startswith("application_company_"):
+    if application is not None and row.kind in _COMPANY_APPLICATION_KINDS:
         _validate_company_application(conn, application, account, email)
     return Target(
         email,
@@ -569,6 +572,88 @@ def _prepare_link(
     return None
 
 
+def sqlite_company_application_mail_running(
+    conn: Connection, references: Sequence[str], *, application_ids: Sequence[int] = (),
+) -> bool:
+    """Kontrollera anspråket inom SQLite-skrivtransaktionen som ändrar mottagaren."""
+    if conn.dialect.name != "sqlite":
+        return False
+    application = application_requests_table.c
+    pending = pending_supervisors_table.c
+    active = supervisors_table.c
+    return bool(conn.scalar(select(delivery.id).where(
+        delivery.kind.in_(_COMPANY_APPLICATION_KINDS),
+        delivery.state == "running",
+        delivery.last_attempt_at >= datetime.now(timezone.utc) - RUNNING_TIMEOUT,
+        or_(
+            delivery.object_id.in_(application_ids),
+            delivery.object_id.in_(select(application.id).where(application.email.in_(references))),
+            (delivery.kind == COMPANY_APPLICATION_ACTIVATION)
+            & delivery.account_id.in_(select(pending.id).where(pending.email.in_(references))),
+            (delivery.kind == COMPANY_APPLICATION_RESET)
+            & delivery.account_id.in_(select(active.id).where(active.email.in_(references))),
+        ),
+    ).limit(1)))
+
+
+def _renew_sqlite_company_claim(conn: Connection, row: Row) -> bool:
+    now = datetime.now(timezone.utc)
+    renewed = conn.execute(
+        update(mail_deliveries_table)
+        .where(
+            delivery.id == row.id,
+            delivery.state == "running",
+            delivery.attempts == row.attempts + 1,
+            delivery.last_attempt_at >= now - RUNNING_TIMEOUT,
+        )
+        .values(last_attempt_at=now)
+    )
+    return renewed.rowcount == 1
+
+
+def _lock_company_application_target(conn: Connection, row: Row) -> None:
+    account = ACCOUNT_KINDS[row.kind]
+    application = application_requests_table.c
+    company = companies_table.c
+    login = company_users_table.c
+    # Lås bara de rader som verifierar ansökans mottagare. Vänta inte på
+    # en påbörjad ändring, eftersom äldre skrivflöden kan ta låsen i annan ordning.
+    protected = conn.scalar(
+        select(account.c.id)
+        .select_from(
+            account.join(application_requests_table, application.id == row.object_id)
+            .join(company_users_table, login.created_via_application_id == application.id)
+            .join(companies_table, login.company_id == company.id)
+        )
+        .where(
+            account.c.id == row.account_id,
+            application.status == "approved",
+            login.role == "foretagskonto",
+            company.orgnr == application.orgnr_normalized,
+        )
+        .with_for_update(
+            of=(account, application_requests_table, company_users_table, companies_table),
+            read=True,
+            nowait=True,
+        )
+    )
+    if protected is None:
+        raise UnavailableTarget("object_changed")
+
+
+def _send_through_transport(row: Row, target: Target, link: str | None) -> DeliveryResult:
+    try:
+        sent = _send(row, target, link)
+    except email_service.EmailDeliveryError as exc:
+        if exc.code in DEFINITE_SMTP_CODES:
+            return DeliveryResult("failed", exc.code)
+        return DeliveryResult("uncertain", "smtp_osakert")
+    except Exception as exc:
+        logger.warning("Utfallet för utskick %s är osäkert (%s).", row.id, type(exc).__name__)
+        return DeliveryResult("uncertain", "smtp_osakert")
+    return DeliveryResult("disabled" if sent is False else "accepted")
+
+
 def _send_claimed(
     row: Row,
     url: Callable[..., str],
@@ -590,26 +675,29 @@ def _send_claimed(
         logger.warning("Kunde inte förbereda utskick %s (%s).", row.id, type(exc).__name__)
         return DeliveryResult("failed", "preparation_failed")
 
+    outcome = None
     try:
         with get_engine().connect() as conn:
+            company_application = row.kind in _COMPANY_APPLICATION_KINDS
+            locked = company_application and conn.dialect.name == "postgresql"
+            if locked:
+                _lock_company_application_target(conn, row)
+            if company_application and conn.dialect.name == "sqlite":
+                # Förnya anspråket under en kort skrivtransaktion. Stäng den före SMTP.
+                if not _renew_sqlite_company_claim(conn, row):
+                    return DeliveryResult("uncertain", "interrupted")
+                conn.commit()
             if _resolve_target(conn, row) != target:
                 return DeliveryResult("changed", "selection_changed")
+            if locked:
+                outcome = _send_through_transport(row, target, link)
     except UnavailableTarget as exc:
         return DeliveryResult("obsolete", str(exc))
     except Exception as exc:
         logger.warning("Kunde inte kontrollera utskick %s (%s).", row.id, type(exc).__name__)
-        return DeliveryResult("failed", "preparation_failed")
+        return outcome if outcome is not None else DeliveryResult("failed", "preparation_failed")
 
-    try:
-        sent = _send(row, target, link)
-    except email_service.EmailDeliveryError as exc:
-        if exc.code in DEFINITE_SMTP_CODES:
-            return DeliveryResult("failed", exc.code)
-        return DeliveryResult("uncertain", "smtp_osakert")
-    except Exception as exc:
-        logger.warning("Utfallet för utskick %s är osäkert (%s).", row.id, type(exc).__name__)
-        return DeliveryResult("uncertain", "smtp_osakert")
-    return DeliveryResult("disabled" if sent is False else "accepted")
+    return outcome if outcome is not None else _send_through_transport(row, target, link)
 
 
 def _expired(row: Row, now: datetime) -> bool:

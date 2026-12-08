@@ -742,8 +742,14 @@ def _complete_supervisor_legacy_email(
     email_hash: str,
     normalized_email: str,
 ) -> tuple[bool, dict[str, int] | None, str | None]:
+    from functions.outbound_mail import sqlite_company_application_mail_running
+
     email_values = email_lookup_values(normalized_email)
     with get_engine().begin() as conn:
+        if conn.dialect.name == "sqlite":
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            if sqlite_company_application_mail_running(conn, email_values):
+                return False, None, "mail_running"
         existing_total = 0
         for query in (
             select(supervisors_table.c.id).where(supervisors_table.c.email == email_hash),

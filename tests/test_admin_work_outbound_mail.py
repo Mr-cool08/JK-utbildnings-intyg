@@ -1,11 +1,14 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
+from queue import Queue
 from smtplib import SMTPServerDisconnected
-from threading import Event
+from threading import Event, local
 
 import pytest
 from sqlalchemy import delete, func, select, update
+
+from sqlalchemy.exc import OperationalError
 
 import functions
 from functions import outbound_mail
@@ -25,6 +28,7 @@ from functions.emails import service as email_service
 from functions.users import admin_update_user_account_by_hash
 from functions.hashing import hash_value
 from services import admin_work_companies
+from test_organization_link_decision_locking import _wait_for_postgres_lock
 
 
 CONFIRMATION_KEY = b"fixture signing key"
@@ -159,6 +163,186 @@ def test_company_application_retry_requires_the_original_login_and_company(
     assert new_preflight["retryable"] is False
     assert new_preflight["attempts"] == 1
     assert calls == [mailbox]
+
+
+@pytest.mark.parametrize("remove_login", [False, True], ids=["correct-address", "delete-login"])
+@pytest.mark.parametrize("active_login", [False, True], ids=["activation", "reset"])
+@pytest.mark.parametrize("database_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgres"])
+def test_company_application_retry_serializes_company_login_change(
+    request, monkeypatch, database_fixture, remove_login, active_login,
+):
+    engine = request.getfixturevalue(database_fixture)
+    postgres = engine.dialect.name == "postgresql"
+    mailbox = "kontakt@example.test"
+    corrected = "rattad@example.test"
+    unrelated_address = "andra.rattad@example.test"
+    app_id, job_id = _approved_company_application(engine, mailbox, active_login=active_login)
+    memberships = company_users_table.c
+    with engine.connect() as conn:
+        company_id = conn.scalar(select(memberships.company_id).where(
+            memberships.created_via_application_id == app_id,
+        ))
+    company = admin_work_companies.get_company(company_id)
+    assert company is not None
+    (login,) = company["logins"]
+    unrelated_id = admin_work_companies.create_company({
+        "orgnr": "5560160680", "name": "Annat företag", "login_name": "Testkontakt",
+        "email": "andra@example.test", "invoice_address": "Testgatan 2",
+        "invoice_contact": "Testkontakt", "invoice_reference": "Testreferens",
+    }, actor=1)
+    unrelated = admin_work_companies.get_company(unrelated_id)
+    assert unrelated is not None
+    (unrelated_login,) = unrelated["logins"]
+
+    sending = Event()
+    release = Event()
+    calls = []
+
+    def smtp(email, _link):
+        calls.append(email)
+        if len(calls) == 2:
+            sending.set()
+            assert release.wait(timeout=20)
+        raise email_service.EmailDeliveryError("smtp_mottagare_avvisad", "Syntetiskt avvisat")
+
+    def block_real_transport(*_args, **_kwargs):
+        pytest.fail("Testet får inte öppna en SMTP-anslutning.")
+
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    send_method = "send_password_reset_email" if active_login else "send_creation_email"
+    monkeypatch.setattr(email_service, send_method, smtp)
+    monkeypatch.setattr(email_service, "open_smtp_connection", block_real_transport)
+    assert outbound_mail.dispatch_mail(job_id, _url).state == "failed"
+    preview = _selected(job_id)
+    assert preview["retryable"] is True
+
+    editor = local()
+    editor_backend = Queue()
+    lock_companies = admin_work_companies._lock_companies
+
+    def record_editor_backend(conn, *ids):
+        if getattr(editor, "observe_lock", False):
+            editor_backend.put(conn.scalar(select(func.pg_backend_pid())))
+        return lock_companies(conn, *ids)
+
+    if postgres:
+        monkeypatch.setattr(admin_work_companies, "_lock_companies", record_editor_backend)
+
+    def edit_affected_company():
+        editor.observe_lock = True
+        if remove_login:
+            admin_work_companies.delete_login(
+                company_id, login["id"], actor=1, version=login["version"],
+            )
+        else:
+            admin_work_companies.update_login(
+                company_id, login["id"], {"name": login["name"], "email": corrected},
+                actor=1, version=login["version"],
+            )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        send = pool.submit(_retry, job_id, preview)
+        try:
+            assert sending.wait(timeout=5)
+            edit = pool.submit(edit_affected_company)
+            if postgres:
+                backend_pid = editor_backend.get(timeout=5)
+                assert _wait_for_postgres_lock(engine, backend_pid, lock_type=None)
+            else:
+                with pytest.raises(admin_work_companies.CompanyError) as rejected:
+                    edit.result(timeout=5)
+                assert rejected.value.status == 409
+            other_edit = pool.submit(
+                admin_work_companies.update_login,
+                unrelated_id, unrelated_login["id"],
+                {"name": unrelated_login["name"], "email": unrelated_address},
+                actor=1, version=unrelated_login["version"],
+            )
+            other_edit.result(timeout=5)
+            if postgres:
+                assert not edit.done()
+        finally:
+            release.set()
+        assert send.result(timeout=5).state == "failed"
+        if postgres:
+            edit.result(timeout=5)
+        else:
+            pool.submit(edit_affected_company).result(timeout=5)
+
+    with engine.connect() as conn:
+        assert conn.scalar(select(memberships.email).where(memberships.id == login["id"])) == (
+            None if remove_login else corrected
+        )
+        assert conn.scalar(select(memberships.email).where(
+            memberships.id == unrelated_login["id"],
+        )) == unrelated_address
+        assert conn.scalar(select(application_requests_table.c.status).where(
+            application_requests_table.c.id == app_id,
+        )) == "approved"
+
+    after_edit = _selected(job_id)
+    assert after_edit["status"] == "obsolete"
+    assert after_edit["retryable"] is False
+    assert after_edit["attempts"] == 2
+    assert _retry(job_id, {**preview, "attempts": after_edit["attempts"]}).state == "changed"
+    assert calls == [mailbox, mailbox]
+
+
+def test_postgres_company_mail_does_not_send_when_a_change_owns_a_required_row(
+    admin_postgres, monkeypatch,
+):
+    mailbox = "kontakt@example.test"
+    app_id, job_id = _approved_company_application(admin_postgres, mailbox)
+    lock_target = outbound_mail._lock_company_application_target
+    observed_codes = []
+
+    def lock_during_correction(conn, row):
+        # Låt ändringen äga kopplingsraden precis när utskicket ska ta låset.
+        with admin_postgres.begin() as editor:
+            editor.execute(
+                update(company_users_table)
+                .where(company_users_table.c.created_via_application_id == app_id)
+                .values(email="rattad@example.test")
+            )
+            with pytest.raises(OperationalError) as conflict:
+                lock_target(conn, row)
+            error = conflict.value
+            observed_codes.append(getattr(error.orig, "sqlstate", getattr(error.orig, "pgcode", None)))
+        raise error
+
+    def unexpected_send(*_args, **_kwargs):
+        pytest.fail("En pågående rättning måste stoppa SMTP-anropet.")
+
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    monkeypatch.setattr(email_service, "send_creation_email", unexpected_send)
+    monkeypatch.setattr(email_service, "open_smtp_connection", unexpected_send)
+    monkeypatch.setattr(outbound_mail, "_lock_company_application_target", lock_during_correction)
+    assert outbound_mail.dispatch_mail(job_id, _url).state == "failed"
+    assert observed_codes == ["55P03"]
+    assert _selected(job_id)["status"] == "obsolete"
+
+
+def test_expired_sqlite_company_claim_is_uncertain_without_sending(empty_db, monkeypatch):
+    _app_id, job_id = _approved_company_application(empty_db, "kontakt@example.test")
+    prepare_link = outbound_mail._prepare_link
+
+    def prepare_with_expired_claim(conn, row, target, url):
+        deliveries = outbound_mail.mail_deliveries_table
+        before_lease = datetime.now(timezone.utc) - 2 * outbound_mail.RUNNING_TIMEOUT
+        conn.execute(update(deliveries).where(deliveries.c.id == row.id).values(
+            last_attempt_at=before_lease,
+        ))
+        return prepare_link(conn, row, target, url)
+
+    def unexpected_send(*_args, **_kwargs):
+        pytest.fail("Ett passerat sändningsanspråk måste stoppa SMTP-anropet.")
+
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    monkeypatch.setattr(email_service, "send_creation_email", unexpected_send)
+    monkeypatch.setattr(email_service, "open_smtp_connection", unexpected_send)
+    monkeypatch.setattr(outbound_mail, "_prepare_link", prepare_with_expired_claim)
+    assert outbound_mail.dispatch_mail(job_id, _url).state == "uncertain"
+    assert not _selected(job_id)["retryable"]
 
 
 def _private_reset(engine):

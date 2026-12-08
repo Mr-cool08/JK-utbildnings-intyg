@@ -193,12 +193,18 @@ def check_pending_supervisor_hash(email_hash: str) -> bool:
 
 def supervisor_activate_account(email_hash: str, password: str) -> bool:
     # Move a pending supervisor into the active supervisor table.
+    from functions.outbound_mail import sqlite_company_application_mail_running
+
     if not password or len(password) < 8:
         raise ValueError("Lösenordet måste vara minst 8 tecken.")
 
     email_values = _email_reference_values(email_hash)
     try:
         with get_engine().begin() as conn:
+            if conn.dialect.name == "sqlite":
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+                if sqlite_company_application_mail_running(conn, email_values):
+                    return False
             existing = conn.execute(
                 select(supervisors_table.c.id).where(supervisors_table.c.email.in_(email_values))
             ).first()
@@ -1038,6 +1044,8 @@ def admin_delete_supervisor_account(
     orgnr: str,
 ) -> tuple[bool, dict[str, int], str]:
     # Remove a supervisor account and related records based on orgnr.
+    from functions.outbound_mail import sqlite_company_application_mail_running
+
     normalized_orgnr = validate_orgnr(orgnr)
     summary: dict[str, int] = {
         "company_users": 0,
@@ -1049,8 +1057,14 @@ def admin_delete_supervisor_account(
         "companies": 0,
     }
     with get_engine().begin() as conn:
+        if conn.dialect.name == "sqlite":
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
         rows = conn.execute(
-            select(company_users_table.c.email, company_users_table.c.company_id)
+            select(
+                company_users_table.c.email,
+                company_users_table.c.company_id,
+                company_users_table.c.created_via_application_id,
+            )
             .select_from(
                 company_users_table.join(
                     companies_table,
@@ -1073,6 +1087,14 @@ def admin_delete_supervisor_account(
                 email_references.extend(_email_reference_values(row.email))
             except ValueError:
                 continue
+
+        application_ids = tuple(
+            row.created_via_application_id for row in rows if row.created_via_application_id
+        )
+        if sqlite_company_application_mail_running(
+            conn, email_references, application_ids=application_ids,
+        ):
+            return False, summary, normalized_orgnr
 
         if company_ids:
             summary["company_users"] = (

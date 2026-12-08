@@ -30,6 +30,7 @@ from sqlalchemy.engine import Connection, Row
 from sqlalchemy.exc import IntegrityError
 
 from functions.admin import log_admin_action
+from functions.outbound_mail import sqlite_company_application_mail_running
 from functions.database import (
     companies_table,
     company_users_table,
@@ -684,6 +685,10 @@ def update_login(
         else:
             refs, active, pending = _confirmed_login_email(conn, login, lock=True)
         if address != login.email:
+            application_id = login.created_via_application_id
+            application_ids = (application_id,) if application_id else ()
+            if sqlite_company_application_mail_running(conn, refs, application_ids=application_ids):
+                raise CompanyError("Ett utskick pågår. Försök igen när det är klart.", 409)
             extra_refs = tuple(ref for ref in new_refs if ref not in refs)
             if extra_refs:
                 _check_unused_identity(conn, extra_refs)
@@ -1291,6 +1296,11 @@ def _delete_login_data(conn: Connection, logins: list[Row[Any]]) -> tuple[str, .
         for login in logins
     }
     references = tuple({ref for values in by_login.values() for ref in values})
+    application_ids = tuple(
+        login.created_via_application_id for login in logins if login.created_via_application_id
+    )
+    if sqlite_company_application_mail_running(conn, references, application_ids=application_ids):
+        raise CompanyError("Ett utskick pågår. Försök igen när det är klart.", 409)
     for login_id, refs in by_login.items():
         _assert_unassigned(conn, refs, excluding=login_id)
     active, pending = _accounts(conn, references, lock=True)
