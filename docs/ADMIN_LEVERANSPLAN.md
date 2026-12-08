@@ -30,7 +30,7 @@ versionsbundna kontroller och syntetiska skärmbilder redovisas i PR #536.
 
 | Krav | Ansvar | Integration och verifiering |
 | --- | --- | --- |
-| 6 C–D, scenario 5–7 | Personer och företag | Bekräftat företagsbyte, organisationsavgränsad åtkomst och återanslutning av fristående företagsinloggningar. Återstående uppföljning gäller äldre referenser och samtidig radering. |
+| 6 C–D, scenario 5–7 | Personer och företag | Bekräftat företagsbyte, organisationsavgränsad åtkomst och återanslutning av fristående företagsinloggningar. Godkännande och återanslutning kontrollerar kvarvarande kopplingar under lås. Äldre e-postkomplettering återställs helt vid konflikt. |
 | 6 E, scenario 3–4 | Intyg och uppladdning | Intygsversion, bevarade kategorier, dubblettvarning och säkert återförsök. Uppgradering 0032 provad tillsammans med leveransspärrar och bevarade data. |
 | 6 F, manuellt urval och dublettskydd | Utskick och påminnelser | Bekräftelse visar hela urvalet. Migration 0031 och bevarade spärrar provade med ett tidigare registrerat utskick. |
 | 6 C och F, scenario 1 och 7 | Aktivering och utskicksmottagare | Migration 0030 och spärrade länkar efter adressrättning, radering och nyregistrering. Mottagare valideras mot aktuell konto- och organisationsstatus. |

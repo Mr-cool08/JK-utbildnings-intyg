@@ -16,7 +16,8 @@ använder sina befintliga gränssnitt.
   körs även vid administrativ uppladdning.
 - **Utskick och påminnelser** visar försök och resultat. Bekräftat återförsök
   arbetar med det sparade verksamhetsobjektet. Påminnelseförhandsgranskningen
-  använder jobbets urval utan att skicka meddelanden.
+  använder jobbets urval utan att skicka meddelanden. Om ett raderingsbesked
+  begärs kan resultatet följas i den administrativa historiken efter raderingen.
 - **Faktureringsunderlag** visar aktuella personkopplingar, fakturauppgifter
   och CSV. Underlaget avser ögonblicksbilden vid rapporttillfället.
 - **Avancerat** visar driftobservationer och interna intygsimporter. Äldre
@@ -106,8 +107,9 @@ kontrollerad backup med plan för verksamhetsdata som har tillkommit sedan
 backupen skapades.
 
 Personer med aktiva företagssessioner behöver logga in igen efter införandet.
-Inloggningen knyts då till kontots aktuella
-lösenordsversion. Ett borttaget företagskonto förlorar åtkomst även om
+Inloggningen knyts då till kontots aktuella lösenordsversion. Ett redan öppet
+kundformulär för att godkänna en företagskoppling behöver också öppnas igen.
+Godkännandet bekräftar den organisation och inloggning som visas i formuläret. Ett borttaget företagskonto förlorar åtkomst även om
 samma adress senare används i en ny inloggning. Åtkomstloggarna i Gunicorn
 och vid lokal serverstart innehåller metod, status och tid. Flask utelämnar aktiverings- och
 återställningslänkarnas hemliga värden även vid fel.
