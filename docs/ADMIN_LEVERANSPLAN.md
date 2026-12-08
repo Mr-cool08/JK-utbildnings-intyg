@@ -23,14 +23,14 @@ med syntetiska konton, PDF-filer och historik.
 
 ## Uppföljning av den integrerade versionen
 
-Den samlade kodgranskningen fortsätter på leveransgrenen. Den lokala sviten
-på revision 080aea1 gav 1 227 godkända tester och inga överhopp. Proven
-kördes med Docker och en isolerad PostgreSQL 16-databas. Slutresultatet,
-versionsbundna kontroller och syntetiska skärmbilder redovisas i PR #536.
+Arbetschattarnas ändringar har integrerats i den gemensamma leveransgrenen.
+Den lokala sviten körs med Docker och en isolerad PostgreSQL 16-databas.
+Slutrevision, testresultat, oberoende granskning och syntetiska skärmbilder
+redovisas i PR #536 för den publicerade committen.
 
 | Krav | Ansvar | Integration och verifiering |
 | --- | --- | --- |
-| 6 C–D, scenario 5–7 | Personer och företag | Bekräftat företagsbyte, organisationsavgränsad åtkomst och återanslutning av fristående företagsinloggningar. Godkännande och återanslutning kontrollerar kvarvarande kopplingar under lås. Äldre e-postkomplettering återställs helt vid konflikt. |
+| 6 C–D, scenario 5–7 | Personer och företag | Bekräftat företagsbyte, organisationsavgränsad åtkomst och återanslutning av fristående företagsinloggningar. Förhandsvisning, listor och skrivningar använder verifierade äldre företagsreferenser. Tillägg och flytt prövar mottagarens aktuella medlemskap och avslutar motsvarande väntande förfrågan. Äldre e-postkomplettering återställs helt vid konflikt. |
 | 6 E, scenario 3–4 | Intyg och uppladdning | Intygsversion, bevarade kategorier, dubblettvarning och säkert återförsök. Uppgradering 0032 provad tillsammans med leveransspärrar och bevarade data. |
 | 6 F, manuellt urval och dublettskydd | Utskick och påminnelser | Bekräftelse visar hela urvalet. Migration 0031 och bevarade spärrar provade med ett tidigare registrerat utskick. |
 | 6 C och F, scenario 1 och 7 | Aktivering och utskicksmottagare | Migration 0030 och spärrade länkar efter adressrättning, radering och nyregistrering. Mottagare valideras mot aktuell konto- och organisationsstatus. |
