@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import logging
 from contextlib import nullcontext
+from datetime import datetime, timezone
 from functools import lru_cache
 import os
 from typing import Any, Optional
 from uuid import uuid4
 
 from sqlalchemy import delete, func, insert, select, update
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Row
 from sqlalchemy.exc import IntegrityError
 
 from functions.database import (
@@ -739,6 +740,77 @@ def _complete_standard_legacy_email(
     return True, summary, None
 
 
+def _legacy_supervisor_access_conflict(
+    conn: Connection,
+    email_hash: str,
+    normalized_email: str,
+    *,
+    owner: tuple[int, int] | None,
+    active_account: Row[Any] | None,
+) -> bool:
+    from functions.password_resets import supervisor_reset_is_current
+    from functions.supervisors import (
+        _person_link_references,
+        _portal_owner_for_link_reference,
+        portal_access_references,
+    )
+
+    for table in (supervisor_connections_table, supervisor_link_requests_table):
+        refs = table.c
+        rows = conn.execute(
+            select(refs.supervisor_email, refs.user_personnummer)
+            .where(refs.supervisor_email.in_((email_hash, normalized_email)))
+            .order_by(refs.id)
+            .with_for_update()
+        ).all()
+        cleartext_subjects = {
+            row.user_personnummer for row in rows if row.supervisor_email == normalized_email
+        }
+        if not cleartext_subjects:
+            continue
+        if owner is None or not all(_is_valid_hash(subject) for subject in cleartext_subjects):
+            return True
+
+        if table is supervisor_link_requests_table:
+            # Godkännandeflödet kan redan hitta ägaren till en klartextförfrågan.
+            for subject in sorted(cleartext_subjects):
+                selected = _portal_owner_for_link_reference(
+                    conn,
+                    normalized_email,
+                    _person_link_references(conn, subject),
+                    company_id=owner[0],
+                )
+                if selected is None or selected[0] != email_hash or selected[1].owner != owner:
+                    return True
+        else:
+            hash_subjects = {
+                row.user_personnummer for row in rows if row.supervisor_email == email_hash
+            }
+            if not cleartext_subjects.issubset(hash_subjects) or (
+                email_hash not in portal_access_references(conn, email_hash, company_id=owner[0])
+            ):
+                return True
+
+    resets = supervisor_password_resets_table.c
+    dormant_resets = conn.scalars(
+        select(resets.created_at)
+        .where(resets.email == normalized_email, resets.used_at.is_(None))
+        .order_by(resets.id)
+        .with_for_update()
+    )
+    now = datetime.now(timezone.utc)
+    for issued_at in dormant_resets:
+        # Saknas aktivt konto bedöms en oanvänd rad försiktigt enbart på ålder.
+        if issued_at is None:
+            return True
+        account_created_at = active_account.created_at if active_account is not None else issued_at
+        if account_created_at is None or supervisor_reset_is_current(
+            issued_at, account_created_at, now=now
+        ):
+            return True
+    return False
+
+
 def _complete_supervisor_legacy_email(
     email_hash: str,
     normalized_email: str,
@@ -820,6 +892,19 @@ def _complete_supervisor_legacy_email(
             if locked_members != matched:
                 return False, None, "email_in_use"
             membership_id = member.id if member is not None else None
+            owner = (
+                (member.company_id, member.id)
+                if member is not None and member.company_id is not None
+                else None
+            )
+            if _legacy_supervisor_access_conflict(
+                conn,
+                email_hash,
+                normalized_email,
+                owner=owner,
+                active_account=next(iter(credentials["active"]), None),
+            ):
+                return False, None, "legacy_access_conflict"
 
             summary = {
                 "supervisors": conn.execute(

@@ -3072,9 +3072,13 @@ def admin_complete_legacy_email_hash():  # pragma: no cover
             "hash_mismatch": "E-postadressen matchar inte den valda hashen.",
             "missing": "Referensen hittades inte.",
             "email_in_use": "E-postadressen används redan av ett annat konto.",
+            "legacy_access_conflict": (
+                "Granska äldre kopplingar, förfrågningar och återställningar "
+                "innan e-postadressen kompletteras."
+            ),
             "mail_running": "Ett utskick pågår. Försök igen när det är klart.",
         }
-        conflict = error in {"email_in_use", "mail_running"}
+        conflict = error in {"email_in_use", "legacy_access_conflict", "mail_running"}
         status_code = 404 if error == "missing" else 409 if conflict else 400
         return (
             jsonify(
