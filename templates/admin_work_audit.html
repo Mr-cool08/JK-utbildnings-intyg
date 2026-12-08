@@ -7,7 +7,7 @@
   <label>Objekttyp
     <select name="typ">
       <option value="">Alla</option>
-      {% for option in ['administratör', 'ansökan', 'person', 'företag', 'intyg', 'utskick'] %}
+      {% for option in ['administratör', 'ansökan', 'person', 'företag', 'intyg', 'utskick', 'raderingsbesked'] %}
       <option value="{{ option }}"{% if option == kind %} selected{% endif %}>{{ option|capitalize }}</option>
       {% endfor %}
     </select>
@@ -26,12 +26,20 @@
       <td>{{ admin_local_time(row.created_at) }}</td>
       <th scope="row">{{ row.action }}</th>
       <td>{{ row.admin }}{% if row.admin_id %} · ID {{ row.admin_id }}{% endif %}</td>
-      <td>{{ row.object_type|default('Uppgift saknas', true) }}{% if row.object_id %} · {{ row.object_id }}{% endif %}{% if row.result %} · {{ row.result }}{% endif %}{% if row.details and row.object_type %}<small>{{ row.details }}</small>{% endif %}</td>
+      <td>
+        {{ row.object_type|default('Uppgift saknas', true) }}{% if row.object_id %} · {{ row.object_id }}{% endif %}{% if row.result %} · {{ row.result }}{% endif %}
+        {% if row.details and row.object_type %}<small>{{ row.details }}</small>{% endif %}
+        {% if row.object_type == 'person' and row.result == 'besked begärt' %}
+        <small><a href="{{ url_for('admin_work.audit', typ='raderingsbesked', post=row.id) }}">Visa beskedets utfall</a></small>
+        {% endif %}
+      </td>
     </tr>
   {% endfor %}
   </tbody>
 </table>
 </section>
+{% elif kind == 'raderingsbesked' and object_id and not actor %}
+<p>Det finns inget registrerat utfall för beskedet. Utfallet kan vara okänt eller försöket avbrutet.</p>
 {% else %}<p>Inga händelser matchar filtret.</p>{% endif %}
 <nav class="pagination" aria-label="Sidor med administrativa händelser">
   {% if page > 1 %}<a href="{{ url_for('admin_work.audit', sida=page - 1, aktor=actor, typ=kind, post=object_id) }}">Föregående</a>{% endif %}

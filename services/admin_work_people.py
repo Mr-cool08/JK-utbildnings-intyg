@@ -24,7 +24,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.engine import Connection, RowMapping
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.sql import ColumnElement
 
 from functions.admin import log_admin_action
@@ -199,26 +199,27 @@ def lookup_person(personnummer: str) -> dict[str, Any] | None:
     return _read_account(matches[0]) if matches else None
 
 
-def _account(conn: Connection, status: str, person_id: int) -> RowMapping | None:
+def _account(
+    conn: Connection, status: str, person_id: int, *, for_deletion: bool = False,
+) -> RowMapping | None:
     table = _ACCOUNTS.get(status)
     if table is None:
         return None
     password_created = func.length(table.c.password) > 0 if status == "active" else literal(False)
-    return (
-        conn.execute(
-            select(
-                table.c.id,
-                literal(status).label("status"),
-                table.c.username.label("name"),
-                table.c.email,
-                table.c.personnummer.label("identity"),
-                table.c.orgnr_normalized,
-                password_created.label("password_created"),
-            ).where(table.c.id == person_id)
-        )
-        .mappings()
-        .one_or_none()
-    )
+    query = select(
+        table.c.id,
+        literal(status).label("status"),
+        table.c.username.label("name"),
+        table.c.email,
+        table.c.personnummer.label("identity"),
+        table.c.orgnr_normalized,
+        password_created.label("password_created"),
+    ).where(table.c.id == person_id)
+    if for_deletion:
+        # Läs generationen från samma kontorad som uppgifterna i bekräftelsen.
+        generation = table.c.password if status == "active" else table.c.activation_generation
+        query = query.add_columns(generation.label("deletion_generation"))
+    return conn.execute(query).mappings().one_or_none()
 
 
 def _account_conflict(conn: Connection, row: RowMapping) -> bool:
@@ -245,6 +246,8 @@ def _writable_account(
     status: str,
     person_id: int,
     version: str | None,
+    *,
+    for_deletion: bool = False,
 ) -> RowMapping:
     initial = _account(conn, status, person_id)
     if initial is None:
@@ -252,7 +255,7 @@ def _writable_account(
     if not _is_valid_hash(initial["identity"]):
         raise PeopleError("Kontots identitetsreferens behöver kontrolleras.", status=409)
     lock_private_account_writes(conn, initial["identity"])
-    row = _account(conn, status, person_id)
+    row = _account(conn, status, person_id, for_deletion=for_deletion)
     if row is None or row["identity"] != initial["identity"]:
         raise PeopleError("Kontot har ändrats. Öppna kontot på nytt.", status=409)
     if _account_conflict(conn, row):
@@ -303,9 +306,10 @@ def _counts(conn: Connection, identity: str) -> dict[str, int]:
 
 
 def _deletion_version(row: RowMapping, counts: dict[str, int]) -> str:
+    # En senare registrering kan återanvända samma SQLite-ID och kontaktuppgifter.
     return digest(
         row["identity"].encode(),
-        repr((_version(row), sorted(counts.items()))).encode(),
+        repr((_version(row), row["deletion_generation"], sorted(counts.items()))).encode(),
         "sha256",
     ).hex()
 
@@ -494,7 +498,7 @@ def _message_rows(conn: Connection, row: RowMapping) -> list[dict[str, Any]]:
 
 def person_detail(status: str, person_id: int) -> dict[str, Any] | None:
     with get_engine().connect() as conn:
-        row = _account(conn, status, person_id)
+        row = _account(conn, status, person_id, for_deletion=True)
         if row is None:
             return None
         identity = row["identity"]
@@ -681,11 +685,26 @@ def send_person_message(
     return {"mail_id": mail_id, "status": "queued"}
 
 
+DeletionNoticeStatus = Literal[
+    "not_requested", "unavailable", "accepted", "disabled", "rejected", "failed", "uncertain"
+]
+
+
 class PersonDeletionResult(NamedTuple):
     summary: dict[str, int]
-    notice_status: Literal[
-        "not_requested", "unavailable", "accepted", "disabled", "failed", "uncertain"
-    ]
+    notice_status: DeletionNoticeStatus
+
+
+_DELETION_NOTICE_RESULTS = {
+    "unavailable": (
+        "adress saknas", "Privatkontot saknade en giltig och entydigt registrerad e-postadress.",
+    ),
+    "accepted": ("accepterat", "E-posttjänsten accepterade raderingsbeskedet."),
+    "disabled": ("avstängt", "E-postutskick var avstängda vid försöket."),
+    "rejected": ("avvisat", "E-posttjänsten avvisade raderingsbeskedet."),
+    "failed": ("misslyckat", "Raderingsbeskedet kunde inte skickas."),
+    "uncertain": ("okänt", "E-posttjänstens besked kunde inte bekräftas."),
+}
 
 
 def _deletion_notice_email(
@@ -715,9 +734,9 @@ def _delete_person(
     version: str,
     admin: int,
     notify: bool,
-) -> tuple[dict[str, int], str | None]:
+) -> tuple[dict[str, int], str | None, int]:
     with _write() as conn:
-        row = _writable_account(conn, status, person_id, None)
+        row = _writable_account(conn, status, person_id, None, for_deletion=True)
         identity = row["identity"]
         counts = _counts(conn, identity)
         if not compare_digest(version.encode(), _deletion_version(row, counts).encode()):
@@ -732,42 +751,74 @@ def _delete_person(
             raise PeopleError("Kontot har redan raderats.", status=409)
         summary["notes"] = _delete_notes(conn, "person", subject_id)
         conn.execute(delete(_people).where(_people.c.id == subject_id))
-        log_admin_action(
+        notice_detail = (
+            "Raderingsbesked begärdes. Om en resultatpost saknas är utfallet okänt eller "
+            "försöket avbrutet."
+            if notify else "Inget raderingsbesked begärdes."
+        )
+        deletion_entry_id = log_admin_action(
             str(admin),
             "Raderade privatkonto",
-            "Kontot och dess tillhörande uppgifter raderades.",
+            f"Kontot och dess tillhörande uppgifter raderades. {notice_detail}",
             conn=conn,
             object_type="person",
             object_id=subject_id,
+            result="besked begärt" if notify else "sparad",
             actor_account_id=admin,
         )
     verify_certificate.cache_clear()
-    return summary, recipient
+    return summary, recipient, deletion_entry_id
 
 
 def delete_person(
     status: str, person_id: int, *, version: str, admin: int
 ) -> dict[str, int]:
-    summary, _ = _delete_person(status, person_id, version=version, admin=admin, notify=False)
+    summary, _, _ = _delete_person(status, person_id, version=version, admin=admin, notify=False)
     return summary
+
+
+def _send_deletion_notice(recipient: str) -> DeletionNoticeStatus:
+    try:
+        accepted = email_service.send_account_deletion_email(recipient)
+    except email_service.EmailDeliveryError as exc:
+        if exc.code == "smtp_osakert":
+            return "uncertain"
+        if exc.code in {"smtp_mottagare_avvisad", "smtp_utskicksfel"}:
+            return "rejected"
+        return "failed"
+    except Exception:
+        logger.warning("Utfallet för privatkontots raderingsbesked kunde inte bekräftas.")
+        return "uncertain"
+    return "accepted" if accepted else "disabled"
 
 
 def delete_person_with_notice(
     status: str, person_id: int, *, version: str, admin: int, notify: bool
 ) -> PersonDeletionResult:
-    summary, recipient = _delete_person(status, person_id, version=version, admin=admin, notify=notify)
+    summary, recipient, deletion_entry_id = _delete_person(
+        status, person_id, version=version, admin=admin, notify=notify,
+    )
     if not notify:
         return PersonDeletionResult(summary, "not_requested")
-    if recipient is None:
-        return PersonDeletionResult(summary, "unavailable")
+
+    outcome: DeletionNoticeStatus = (
+        "unavailable" if recipient is None else _send_deletion_notice(recipient)
+    )
+    result, details = _DELETION_NOTICE_RESULTS[outcome]
     try:
-        accepted = email_service.send_account_deletion_email(recipient)
-    except email_service.EmailDeliveryError as exc:
-        return PersonDeletionResult(summary, "uncertain" if exc.code == "smtp_osakert" else "failed")
-    except Exception:
-        logger.warning("Utfallet för privatkontots raderingsavisering kunde inte bekräftas.")
-        return PersonDeletionResult(summary, "uncertain")
-    return PersonDeletionResult(summary, "accepted" if accepted else "disabled")
+        log_admin_action(
+            str(admin),
+            "Utfall för raderingsbesked",
+            details,
+            object_type="raderingsbesked",
+            object_id=deletion_entry_id,
+            result=result,
+            actor_account_id=admin,
+        )
+    except SQLAlchemyError:
+        # Begäran är redan sparad med raderingen. Gör inget nytt sändningsförsök.
+        logger.warning("Utfallet kunde inte sparas för raderingspost %s.", deletion_entry_id)
+    return PersonDeletionResult(summary, outcome)
 
 
 def _note_subject(

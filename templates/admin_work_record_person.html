@@ -142,8 +142,9 @@
                 <input type="checkbox" name="notify_deletion" value="yes">
                 <span>Skicka raderingsbesked till <strong>{{ item.deletion_notice_email }}</strong></span>
             </label>
+            <p>Beskedet skickas till den giltiga adress som är entydigt registrerad på privatkontot.</p>
             {% else %}
-            <p>En verifierad e-postadress saknas för raderingsbesked.</p>
+            <p>Privatkontot saknar en giltig och entydigt registrerad e-postadress för raderingsbesked.</p>
             {% endif %}
             {{ confirm('Jag har granskat konsekvenserna och vill radera privatkontot.') }}
             <button type="submit" class="button danger">Radera privatkonto</button>

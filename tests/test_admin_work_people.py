@@ -44,13 +44,13 @@ def people_db(empty_db):
     return empty_db
 
 
-def _audit_rows(engine):
+def _audit_rows(engine, *, object_types=("person", "company")):
     log = database.admin_audit_log_table.c
     with engine.connect() as conn:
         return conn.execute(
             select(log.admin_id, log.action, log.details, log.object_type, log.object_id)
             .order_by(log.id)
-            .where(log.object_type.in_(("person", "company")))
+            .where(log.object_type.in_(object_types))
         ).all()
 
 
@@ -607,12 +607,14 @@ def test_chosen_deletion_notice_uses_the_stored_address_after_commit(
     expected = [(EMAIL, "Ditt konto har raderats")] if notify else []
     assert [row[:2] for row in in_flight] == expected
     assert people.person_detail(status, person) is None
-    assert EMAIL not in str(_audit_rows(people_db))
+    audit = _audit_rows(people_db, object_types=("person", "raderingsbesked"))
+    assert len(audit) == (2 if notify else 1)
+    assert EMAIL not in str(audit)
 
 
 @pytest.mark.parametrize(
     ("smtp_code", "expected"),
-    [(None, "disabled"), ("smtp_mottagare_avvisad", "failed"), ("smtp_osakert", "uncertain")],
+    [(None, "disabled"), ("smtp_mottagare_avvisad", "rejected"), ("smtp_osakert", "uncertain")],
 )
 def test_saved_deletion_has_a_separate_notice_outcome(people_db, monkeypatch, smtp_code, expected):
     person = _account(people_db)
@@ -693,12 +695,14 @@ def test_deletion_notice_does_not_send_on_an_outdated_form_or_rollback(people_db
     def reject_audit(*args, **kwargs):
         raise RuntimeError("Syntetiskt skrivfel")
 
+    before = _audit_rows(people_db)
     monkeypatch.setattr(people, "log_admin_action", reject_audit)
     with pytest.raises(RuntimeError, match="Syntetiskt skrivfel"):
         people.delete_person_with_notice(
             "active", person, version=current["deletion_version"], admin=15, notify=True
         )
     assert people.person_detail("active", person) == current
+    assert _audit_rows(people_db) == before
 
 
 def test_note_updates_are_scoped_to_company(people_db):

@@ -54,7 +54,10 @@ _DELETION_NOTICE_FEEDBACK = {
     "accepted": "E-posttjänsten accepterade raderingsbeskedet.",
     "disabled": "E-postutskick är avstängda.",
     "failed": "Raderingsbeskedet kunde inte skickas.",
-    "unavailable": "En verifierad e-postadress saknas för raderingsbeskedet.",
+    "rejected": "E-posttjänsten avvisade raderingsbeskedet.",
+    "unavailable": (
+        "Privatkontot saknade en giltig och entydigt registrerad e-postadress för raderingsbeskedet."
+    ),
     "uncertain": "Raderingsbeskedets sändningsutfall är osäkert.",
 }
 _APPLICATION_TYPES = {"foretagskonto": "Företag", "standard": "Äldre privatansökan"}

@@ -25,7 +25,7 @@ def log_admin_action(
     object_id: int | None = None,
     result: str = "sparad",
     actor_account_id: int | None = None,
-) -> None:
+) -> int:
     # Spara en revisionspost för administratörsåtgärder.
     actor = g.get("admin_actor") if has_request_context() else None
     admin_name = actor.display_name if actor else admin or "okänd"
@@ -38,7 +38,7 @@ def log_admin_action(
             object_id = int(match[2])
         details = ""
     with (nullcontext(conn) if conn is not None else get_engine().begin()) as connection:
-        connection.execute(
+        entry = connection.execute(
             insert(admin_audit_log_table).values(
                 admin=admin_name,
                 action=action,
@@ -51,3 +51,4 @@ def log_admin_action(
             )
         )
     logger.info("Administratör %s utförde %s", admin_id, action)
+    return int(entry.inserted_primary_key[0])

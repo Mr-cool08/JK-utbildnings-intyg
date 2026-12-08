@@ -217,7 +217,7 @@ def audit():
     object_id = request.args.get("post", type=int)
     kind = request.args.get("typ", "")[:40]
     query = select(
-        log.admin_id, log.admin, log.action, log.details, log.created_at,
+        log.id, log.admin_id, log.admin, log.action, log.details, log.created_at,
         log.object_type, log.object_id, log.result,
     )
     if actor is not None:
