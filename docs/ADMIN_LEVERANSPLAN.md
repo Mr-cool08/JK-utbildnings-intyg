@@ -23,18 +23,18 @@ med syntetiska konton, PDF-filer och historik.
 
 ## Uppföljning av den integrerade versionen
 
-Faktureringsrättningen i `febc7cf` använder samma företagsurval för
-översiktens antal och den länkade listan. Den lokala sviten gav 1 087
-godkända tester utan överhopp med PostgreSQL 16 och Docker. Två
-skärmbilder i PR #536 visar översikten och den filtrerade listan.
+Den samlade kodgranskningen fortsätter på leveransgrenen. Den lokala sviten
+på revision 080aea1 gav 1 227 godkända tester och inga överhopp. Proven
+kördes med Docker och en isolerad PostgreSQL 16-databas. Slutresultatet,
+versionsbundna kontroller och syntetiska skärmbilder redovisas i PR #536.
 
-| Krav | Ansvar | Status | Beroende och verifiering |
-| --- | --- | --- | --- |
-| 6 C–D, scenario 5–7 | Personer och företag | Integrerad version granskad. Rättningar pågår i separat arbetskopia. | Verifiera företagsåtkomst för äldre referenser, lås vid samtidiga ändringar och bevarat privatkonto efter företagsradering. |
-| 6 E, scenario 3–4 | Intyg och uppladdning | Integrerad version granskad. Rättningar pågår i separat arbetskopia. | Verifiera delresultat för hela uppladdningen, bevarade äldre kategorier och versionskontroll vid radering. |
-| 6 F, manuellt urval och dublettskydd | Utskick och påminnelser | Integrerad version granskad. Migration 0031 reserverad. | Visa samtliga bekräftningsbara poster. Prova beständig intygsidentitet och bevarade leveransspärrar på SQLite och PostgreSQL. |
-| 6 C och F, scenario 1 och 7 | Aktivering och utskicksmottagare, `01a256af-514d-78e3-a8ac-4721e1b05a38` | Rättning pågår i separat arbetskopia. Migration 0030 reserverad vid behov. | Samordna med Personer och företag. Prova engångsaktivering efter adressrättning och validera mottagare vid återförsök. |
-| 7, återställningsmejl | Huvudchatten | Korrekt giltighet och SMTP-utfall verifierade i riktade tester. | Kör hela sviten och GitHub-kontrollerna på den kommande integrerade commiten. |
-| 10–12 | Huvudchatten och Oberoende granskning | Faktureringsrättningen är integrerad. Codacy Static Code Analysis återstår. | Kontrollera alla tillämpliga kontroller mot senaste commit i den gemensamma PR:en. |
+| Krav | Ansvar | Integration och verifiering |
+| --- | --- | --- |
+| 6 C–D, scenario 5–7 | Personer och företag | Bekräftat företagsbyte, organisationsavgränsad åtkomst och återanslutning av fristående företagsinloggningar. Återstående uppföljning gäller äldre referenser och samtidig radering. |
+| 6 E, scenario 3–4 | Intyg och uppladdning | Intygsversion, bevarade kategorier, dubblettvarning och säkert återförsök. Uppgradering 0032 provad tillsammans med leveransspärrar och bevarade data. |
+| 6 F, manuellt urval och dublettskydd | Utskick och påminnelser | Bekräftelse visar hela urvalet. Migration 0031 och bevarade spärrar provade med ett tidigare registrerat utskick. |
+| 6 C och F, scenario 1 och 7 | Aktivering och utskicksmottagare | Migration 0030 och spärrade länkar efter adressrättning, radering och nyregistrering. Mottagare valideras mot aktuell konto- och organisationsstatus. |
+| 6 G, 7 | Huvudchatten | Faktureringslänkens antal och lista använder samma urval. Återställningsmejlens giltighet och kända SMTP-utfall verifierade i riktade tester. |
+| 10–12 | Huvudchatten och Oberoende granskning | Kör hela sviten, migrationsproven, produktionsstarten och GitHub-kontrollerna på slutcommitten. Den PR-specifika Codacy-avvikelsen gäller den uppmätta komplexitetsökningen. |
 
 <!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

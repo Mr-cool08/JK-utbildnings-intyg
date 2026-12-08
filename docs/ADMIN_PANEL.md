@@ -82,6 +82,12 @@ aktiveringslänk när administratören rättar adressen. Administratören kan
 därefter skicka aktiveringen från personvyn. Länken till den gamla adressen
 spärras i samma transaktion som adressen rättas.
 
+Nya väntande privatkonton får en unik aktiveringsgeneration. En nyregistrering
+efter radering får en ny generation, så tidigare utskickade länkar förblir
+spärrade. En befintlig äldre länk kan fortsätta fungera för sin ursprungliga
+kontorad när adressen inte har ändrats. Kör samma nya revision i alla processer
+som skapar privatkonton, även den interna intygsintegrationen.
+
 Migration 0031 knyter påminnelseförsök till en beständig intygsidentitet.
 Verifierbara leveransspärrar följer intyget. Tidigare leveransrader utan
 säker intygskoppling ligger kvar i den äldre historiken. Migration 0032
