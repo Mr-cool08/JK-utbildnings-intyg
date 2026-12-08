@@ -19,6 +19,7 @@ from functions.database import (
     user_pdfs_table,
 )
 from functions.hashing import hash_value, normalize_personnummer
+from services.admin_work_companies import add_login
 
 
 @pytest.fixture
@@ -95,6 +96,40 @@ def test_workspace_search_protects_identifiers_and_scopes_return_link(empty_db, 
     inaccessible = another.get(link).get_data(as_text=True)
     assert "Sökningen har gått ut" in inaccessible
     assert "Rima Sökbar" not in inaccessible
+
+
+def test_billing_work_queue_matches_the_filtered_billing_list(empty_db, operator):
+    client, account = operator
+    with empty_db.begin() as conn:
+        company_ids = [
+            conn.execute(companies_table.insert().values(
+                name=name, orgnr=orgnr, invoice_address="Testgatan 1",
+                invoice_contact="Testkontakt", invoice_reference=reference,
+            )).inserted_primary_key[0]
+            for name, orgnr, reference in (
+                ("Utan referens", "5569668337", None),
+                ("Med blank referens", "5590008831", "   "),
+                ("Med kompletta uppgifter", "5560160680", "Testreferens"),
+            )
+        ]
+        conn.execute(companies_table.insert().values(
+            name="Utan inloggning", orgnr="5561234567",
+        ))
+    for index, company_id in enumerate(company_ids):
+        add_login(company_id, {
+            "name": "Testkontakt", "email": f"faktura{index}@example.test",
+        }, actor=account)
+
+    overview = client.get("/admin").get_data(as_text=True)
+    assert (
+        'href="/admin/fakturering?missing=yes">'
+        '<span>Saknade fakturauppgifter</span><strong>2</strong>'
+    ) in overview
+    billing = client.get("/admin/fakturering?missing=yes").get_data(as_text=True)
+    assert "Utan referens" in billing
+    assert "Med blank referens" in billing
+    assert "Med kompletta uppgifter" not in billing
+    assert "Utan inloggning" not in billing
 
 
 def test_workspace_audit_applies_filters_before_pagination(empty_db, operator):

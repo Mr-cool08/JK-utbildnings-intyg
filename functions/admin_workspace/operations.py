@@ -20,6 +20,7 @@ from functions.hashing import _hash_personnummer
 from functions.internal_activation import internal_activations_table
 from functions.outbound_mail import mail_problem_count_query
 from functions.reminder_tracking import latest_expiry_reminder_run
+from services.admin_work_companies import missing_billing_count_query
 
 from .core import actor_id, admin_timezone, csrf_token, current_admin, workspace
 
@@ -44,7 +45,6 @@ def _saved() -> set[str]:
 def home():
     pending = application_requests_table.c
     docs = user_pdfs_table.c
-    companies = companies_table.c
     today = datetime.now(admin_timezone()).date()
     counts = {
         "ansokningar": select(func.count()).where(
@@ -53,10 +53,7 @@ def home():
         "aktivering": select(func.count()).select_from(pending_users_table),
         "utgang": select(func.count()).where(docs.expires_on.between(today, today + timedelta(days=30))),
         "epost": mail_problem_count_query(),
-        "faktura": select(func.count()).where(or_(
-            func.trim(func.coalesce(companies.invoice_address, "")) == "",
-            func.trim(func.coalesce(companies.invoice_contact, "")) == "",
-        )),
+        "faktura": missing_billing_count_query(),
     }
     audit = admin_audit_log_table.c
     with get_engine().connect() as conn:

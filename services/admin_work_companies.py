@@ -13,6 +13,7 @@ from sqlalchemy import (
     DateTime,
     Integer,
     MetaData,
+    Select,
     String,
     Table,
     delete,
@@ -1172,6 +1173,11 @@ def _billing_query(q: str, missing_only: bool, sort: str):
             )
         )
     return query
+
+
+def missing_billing_count_query() -> Select:
+    missing = _billing_query("", True, "name").order_by(None)
+    return select(func.count()).select_from(missing.subquery())
 
 
 def _billing_rows(conn: Connection, rows) -> list[dict[str, Any]]:
