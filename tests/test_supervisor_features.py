@@ -96,10 +96,18 @@ def second_connected_user(supervisor_setup):
 
 def _supervisor_client(email_hash, name, orgnr=None, csrf_token=None):
     client = app.app.test_client()
+    credential = app.get_supervisor_credential(email_hash)
+    if credential is not None:
+        with app.app.app_context():
+            proof = app._supervisor_session_proof(credential)
+    else:
+        proof = None
     with client.session_transaction() as sess:
         sess["supervisor_logged_in"] = True
         sess["supervisor_email_hash"] = email_hash
         sess["supervisor_name"] = name
+        if proof:
+            sess["supervisor_proof"] = proof
         if orgnr:
             sess["supervisor_orgnr"] = orgnr
         if csrf_token:

@@ -96,7 +96,7 @@ THREADS="${THREADS:-8}"
 GUNICORN_CMD="gunicorn --bind 0.0.0.0:${APP_PORT} \
     --workers ${WEB_CONCURRENCY} --threads ${THREADS} \
     --access-logfile ${LOG_DIR}/gunicorn-access.log \
-    --access-logformat '%(h)s %(t)s %(m)s %(U)s %(H)s %(s)s %(b)s' \
+    --access-logformat '%(h)s %(t)s %(m)s %(H)s %(s)s %(b)s' \
     --error-logfile ${LOG_DIR}/gunicorn-error.log \
     --timeout 60 \
     --user app --group app \

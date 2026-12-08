@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+import hmac
 import importlib
 import importlib.util
 import io
@@ -61,6 +62,7 @@ from functions.notifications import critical_events
 from functions import security as sec
 from functions.dates import add_months_to_date as _add_months_to_date
 from functions.requests import as_bool, get_request_ip, register_public_submission
+from functions.supervisors import SupervisorCredential, get_supervisor_credential
 
 
 load_environment()
@@ -68,10 +70,10 @@ configure_root_logging()
 mimetypes.add_type("image/webp", ".webp")
 
 import functions
-from functions import internal_activation
+from functions import internal_activation, outbound_mail
 from functions.admin_workspace import administrators as admin_identity_routes
 from functions.admin_workspace import certificates as admin_certificates_routes
-from functions.admin_workspace import communications as admin_communications_routes  # noqa: F401
+from functions.admin_workspace import communications as admin_communications_routes
 from functions.admin_workspace import core as admin_core
 from functions.admin_workspace import operations as admin_operations
 from functions.admin_workspace import records as admin_records
@@ -313,7 +315,7 @@ def _request_error_context(extra: dict[str, Any] | None = None) -> dict[str, Any
         mask_hash(session_personnummer) if isinstance(session_personnummer, str) and session_personnummer else None
     )
     context: dict[str, Any] = {
-        "endpoint": request.path,
+        "endpoint": _logging_path(),
         "method": request.method,
         "admin": session.get("admin_username") if session.get("admin_logged_in") else None,
         "user": masked_user,
@@ -628,6 +630,21 @@ app.context_processor(admin_core.admin_context)
 
 
 
+def _is_account_link_path() -> bool:
+    return request.path.rstrip("/") == internal_activation.ACTIVATION_PATH or (
+        request.path.startswith((
+            "/create_user/", "/foretagskonto/skapa/", "/aterstall-losenord/",
+            "/foretagskonto/aterstall-losenord/", "/verify_certificate/",
+        ))
+    )
+
+
+def _logging_path() -> str:
+    if _is_account_link_path():
+        return request.url_rule.rule if request.url_rule else "/skyddad-kontolank"
+    return request.path
+
+
 @app.before_request
 def _before_first_request():
     session.permanent = True
@@ -636,11 +653,11 @@ def _before_first_request():
 
 @app.before_request
 def _log_request_start() -> None:
-    if _is_pytest_running() or admin_core.is_admin_path():
+    if _is_pytest_running() or admin_core.is_admin_path() or _is_account_link_path():
         return
 
     # Skip logging for health check endpoint and other non-essential endpoints
-    if request.endpoint in ("health", "robots_txt", "activate_private_account"):
+    if request.endpoint in ("health", "robots_txt"):
         return
     
     g.request_start = time.monotonic()
@@ -682,18 +699,16 @@ def _log_request_start() -> None:
 
 @app.after_request
 def _log_request_end(response: Response) -> Response:
-    if request.endpoint == "activate_private_account":
+    if _is_account_link_path():
         response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
+    if request.endpoint == "activate_private_account":
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self' 'unsafe-inline'; "
             "style-src 'self' 'unsafe-inline'; form-action 'self'; "
             "base-uri 'none'; frame-ancestors 'none'"
         )
-        return response
-    if _is_pytest_running():
-        return response
-    if admin_core.is_admin_path():
+    if _is_pytest_running() or admin_core.is_admin_path() or _is_account_link_path():
         return response
 
     # Skip logging for health check endpoint and other non-essential endpoints
@@ -741,7 +756,8 @@ def _log_request_end(response: Response) -> Response:
 @app.teardown_request
 def _log_request_exception(exception: BaseException | None) -> None:
     if exception is not None:
-        logger.error("Undantag under begäran: %s", str(exception))
+        detail = type(exception).__name__ if _is_account_link_path() else str(exception)
+        logger.error("Undantag under begäran: %s", detail)
 
 
 
@@ -770,13 +786,37 @@ def _require_admin() -> str:
     return admin_core.actor_name()
 
 
+def _supervisor_session_proof(credential: SupervisorCredential) -> str:
+    key = current_app.secret_key
+    if not key:
+        raise RuntimeError("Sessionsnyckeln saknas.")
+    secret = key.encode() if isinstance(key, str) else key
+    material = f"company-session:{credential.id}:{credential.password_hash}".encode()
+    return hmac.digest(secret, material, "sha256").hex()
+
+
+def _clear_supervisor_session() -> None:
+    for key in (
+        "supervisor_logged_in", "supervisor_email_hash", "supervisor_name",
+        "supervisor_orgnr", "supervisor_proof",
+    ):
+        session.pop(key, None)
+
+
 def _resolve_supervisor_session() -> tuple[str, str] | None:
     if not session.get("supervisor_logged_in"):
         return None
     email_hash = session.get("supervisor_email_hash")
     if not isinstance(email_hash, str) or not email_hash:
         return None
-    active_name = functions.get_supervisor_name_by_hash(email_hash)
+    credential = get_supervisor_credential(email_hash)
+    proof = session.get("supervisor_proof")
+    if (
+        credential is None or not isinstance(proof, str)
+        or not secrets.compare_digest(proof, _supervisor_session_proof(credential))
+    ):
+        _clear_supervisor_session()
+        return None
     orgnr = session.get("supervisor_orgnr")
     organization_valid = True
     if orgnr:
@@ -787,11 +827,10 @@ def _resolve_supervisor_session() -> tuple[str, str] | None:
         organization_valid = login is not None and secrets.compare_digest(
             login["email_hash"].encode(), email_hash.encode(),
         )
-    if active_name is None or not organization_valid:
-        for key in ("supervisor_logged_in", "supervisor_email_hash", "supervisor_name", "supervisor_orgnr"):
-            session.pop(key, None)
+    if not organization_valid:
+        _clear_supervisor_session()
         return None
-    return email_hash, session.get("supervisor_name") or active_name or "Företagskonto"
+    return email_hash, session.get("supervisor_name") or credential.name or "Företagskonto"
 
 
 def _require_supervisor() -> tuple[str, str]:
@@ -857,7 +896,6 @@ def create_user(pnr_hash: str):  # type: ignore[no-untyped-def]
     # Allow a pending user to set a password and activate the account.
     if internal_activation.is_internal_pending_account(pnr_hash):
         return _render_create_supervisor_page(invalid=True), 404
-    logger.info("Hanterar create_user för hash %s", pnr_hash)
     if request.method == "POST":
         password = request.form.get("password", "").strip()
         confirm = request.form.get("confirm", "").strip()
@@ -865,9 +903,8 @@ def create_user(pnr_hash: str):  # type: ignore[no-untyped-def]
             return _render_create_supervisor_page(error="Lösenorden måste matcha.", invalid=False)
         if len(password) < 8:
             return _render_create_supervisor_page(error="Lösenordet måste vara minst 8 tecken långt.", invalid=False)
-        logger.debug("Skapar användare med hash %s", pnr_hash)
         if not functions.user_create_user(password, pnr_hash):
-            logger.warning("Kunde inte skapa användare för hash %s", pnr_hash)
+            logger.warning("Kunde inte aktivera det väntande privatkontot.")
             return _render_create_supervisor_page(
                 error=("Kontot kunde inte aktiveras. Kontrollera att länken är giltig."),
                 invalid=False,
@@ -890,7 +927,7 @@ def create_user(pnr_hash: str):  # type: ignore[no-untyped-def]
             submit_text="Skapa konto",
             invalid_message="Länken är ogiltig eller har redan använts.",
         )
-    logger.warning("Användarhash %s hittades inte under create_user", pnr_hash)
+    logger.warning("Privatkontot hittades inte vid aktivering.")
     abort(404, description="Standardkonto hittades inte")
 
 
@@ -1016,10 +1053,12 @@ def supervisor_login():
                 csrf_token=csrf_token,
             )
 
-        normalized_email = details["email"]
         email_hash = details["email_hash"]
+        credential = get_supervisor_credential(email_hash)
         try:
-            valid = functions.verify_supervisor_credentials(normalized_email, password)
+            valid = credential is not None and functions.verify_password(
+                credential.password_hash, password,
+            )
         except ValueError:
             logger.warning(
                 "Ogiltig kontokonfiguration vid företagskontoinloggning för %s",
@@ -1030,7 +1069,7 @@ def supervisor_login():
                 error="Ogiltiga inloggningsuppgifter.",
                 csrf_token=csrf_token,
             )
-        if not valid:
+        if not valid or credential is None:
             logger.warning(
                 "Felaktigt lösenord för företagskonto %s",
                 mask_hash(functions.hash_value(normalized_orgnr)),
@@ -1044,7 +1083,8 @@ def supervisor_login():
         session["supervisor_logged_in"] = True
         session["supervisor_email_hash"] = email_hash
         session["supervisor_orgnr"] = normalized_orgnr
-        supervisor_name = details.get("name") or functions.get_supervisor_name_by_hash(email_hash)
+        session["supervisor_proof"] = _supervisor_session_proof(credential)
+        supervisor_name = details.get("name") or credential.name
         if supervisor_name:
             session["supervisor_name"] = supervisor_name
         logger.info(
@@ -1875,12 +1915,15 @@ def apply_foretagskonto():
                             mask_hash(functions.hash_value(form_data["email"].lower())),
                         )
                         try:
-                            email_service.new_application_email_to_support(
-                                account_type=account_type
+                            with functions.get_engine().begin() as conn:
+                                job_id = outbound_mail.queue_application_received_mail(conn, request_id)
+                            outbound_mail.dispatch_mail(
+                                job_id, admin_communications_routes.public_mail_url,
                             )
-                        except Exception:  # pragma: no cover - e-postfel ska inte stoppa ansökan
-                            logger.exception(
-                                "Ansökan sparades men supportmejl kunde inte skickas"
+                        except Exception as exc:  # pragma: no cover - e-postfel ska inte stoppa ansökan
+                            logger.warning(
+                                "Ansökan %s sparades men supportmejlet kunde inte hanteras (%s).",
+                                request_id, type(exc).__name__,
                             )
                     except ValueError as exc:
                         message = str(exc)
@@ -3246,10 +3289,7 @@ def logout():
     admin_core.clear_admin_session()
     session.pop("personnummer", None)
     session.pop("personnummer_raw", None)
-    session.pop("supervisor_logged_in", None)
-    session.pop("supervisor_email_hash", None)
-    session.pop("supervisor_name", None)
-    session.pop("supervisor_orgnr", None)
+    _clear_supervisor_session()
     return redirect("/")
 
 
@@ -3263,11 +3303,11 @@ def error():  # pragma: no cover
 
 @app.errorhandler(500)
 def internal_server_error(_):  # pragma: no cover
-    logger.error("500 Internt serverfel: %s", request.path)
+    logger.error("500 Internt serverfel: %s", _logging_path())
 
     try:
         user_ip = get_request_ip()
-        endpoint = request.path
+        endpoint = _logging_path()
         error_msg = f"Endpoint: {endpoint}\nMetod: {request.method}\nIP: {user_ip}"
         critical_events.send_critical_error_notification(
             error_message=error_msg, endpoint=endpoint, user_ip=user_ip
@@ -3290,6 +3330,8 @@ def handle_unexpected_exception(error: Exception):  # pragma: no cover
         return error
     if admin_core.is_admin_path():
         logger.error("Oväntat administrativt fel i %s (%s)", request.endpoint, type(error).__name__)
+    elif _is_account_link_path():
+        logger.error("Oväntat fel i kontolänk (%s)", type(error).__name__)
     else:
         logger.error("Oväntat fel inträffade: %s", str(error))
     return internal_server_error(error)
@@ -3298,7 +3340,7 @@ def handle_unexpected_exception(error: Exception):  # pragma: no cover
 @app.errorhandler(401)
 def unauthorized_error(_):  # pragma: no cover
     # Visa en användarvänlig 401-sida vid obehörig åtkomst.
-    logger.warning("401 Obehörig åtkomst: %s", request.path)
+    logger.warning("401 Obehörig åtkomst: %s", _logging_path())
     error_code = 401
     error_message = "Du måste vara inloggad för att se denna sida."
     return render_template(
@@ -3309,7 +3351,7 @@ def unauthorized_error(_):  # pragma: no cover
 @app.errorhandler(403)
 def forbidden_error(_):  # pragma: no cover
     # Visa en tydlig 403-sida när användaren saknar behörighet.
-    logger.warning("403 Åtkomst nekad: %s", request.path)
+    logger.warning("403 Åtkomst nekad: %s", _logging_path())
     error_code = 403
     error_message = "Du har inte behörighet att se den här sidan."
     return render_template(
@@ -3320,7 +3362,7 @@ def forbidden_error(_):  # pragma: no cover
 @app.errorhandler(409)
 def conflict_error(_):  # pragma: no cover
     # Visa en användarvänlig 409-sida vid konflikt.
-    logger.error("409 Konflikt: %s", request.path)
+    logger.error("409 Konflikt: %s", _logging_path())
     error_code = 409
     error_message = "Det uppstod en konflikt vid hantering av din begäran."
     return render_template(
@@ -3331,7 +3373,7 @@ def conflict_error(_):  # pragma: no cover
 @app.errorhandler(413)
 def request_entity_too_large(_):  # pragma: no cover
     # Visa ett tydligt felmeddelande när uppladdningen överskrider global gräns.
-    logger.warning("413 För stor uppladdning: %s", request.path)
+    logger.warning("413 För stor uppladdning: %s", _logging_path())
     endpoint = request.endpoint or ""
     if endpoint.startswith("admin") or request.path == "/admin" or request.path.startswith(
         "/admin/"
@@ -3360,7 +3402,7 @@ def request_entity_too_large(_):  # pragma: no cover
 @app.errorhandler(404)
 def page_not_found(_):  # pragma: no cover
     # Visa en användarvänlig 404-sida när en sida saknas.
-    logger.warning("Sidan hittades inte: %s", request.path)
+    logger.warning("Sidan hittades inte: %s", _logging_path())
     error_code = 404
     error_message = "Sidan du letade efter kunde inte hittas."
     return render_template(

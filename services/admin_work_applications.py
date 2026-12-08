@@ -8,7 +8,6 @@ from sqlalchemy.exc import IntegrityError
 
 from functions.admin import log_admin_action
 from functions.applications import (
-    ApplicationNotFound as ApplicationNotFound,
     approve_application_request,
     reject_application_request,
 )

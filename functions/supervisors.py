@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import secrets
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 
 from sqlalchemy import delete, func, insert, or_, select, update
 from sqlalchemy.engine import Connection
@@ -239,6 +239,22 @@ def verify_supervisor_credentials(email: str, password: str) -> bool:
     if not row:
         return False
     return verify_password(row.password, password)
+
+
+class SupervisorCredential(NamedTuple):
+    id: int
+    name: str
+    password_hash: str
+
+
+def get_supervisor_credential(reference: str) -> SupervisorCredential | None:
+    """Läs den aktiva inloggningen som hör till en exakt, sparad referens."""
+    with get_engine().connect() as conn:
+        row = conn.execute(
+            select(supervisors_table.c.id, supervisors_table.c.name, supervisors_table.c.password)
+            .where(supervisors_table.c.email == reference)
+        ).one_or_none()
+    return SupervisorCredential(row.id, row.name, row.password) if row is not None else None
 
 
 def get_supervisor_login_details_for_orgnr(

@@ -136,7 +136,11 @@ def test_supervisor_login_paths(monkeypatch, client):
         "get_supervisor_login_details_for_orgnr",
         lambda _orgnr: {"email": "e@example.com", "email_hash": "hash"},
     )
-    monkeypatch.setattr(app.functions, "verify_supervisor_credentials", lambda *_: False)
+    monkeypatch.setattr(
+        app, "get_supervisor_credential",
+        lambda _: app.SupervisorCredential(1, "Bossen", "provhash"),
+    )
+    monkeypatch.setattr(app.functions, "verify_password", lambda *_: False)
     resp_bad_pw = client.post(
         "/foretagskonto/login",
         data={"orgnr": "123", "password": "pw", "csrf_token": "test-token"},
@@ -146,7 +150,7 @@ def test_supervisor_login_paths(monkeypatch, client):
     # Ogiltig kontokonfiguration kastar fel.
     monkeypatch.setattr(
         app.functions,
-        "verify_supervisor_credentials",
+        "verify_password",
         lambda *_: (_ for _ in ()).throw(ValueError("felaktig konfiguration")),
     )
     resp_config_error = client.post(
@@ -156,8 +160,7 @@ def test_supervisor_login_paths(monkeypatch, client):
     assert "ogiltiga" in resp_config_error.text.lower()
 
     # Lyckad inloggning.
-    monkeypatch.setattr(app.functions, "verify_supervisor_credentials", lambda *_: True)
-    monkeypatch.setattr(app.functions, "get_supervisor_name_by_hash", lambda _hash: "Bossen")
+    monkeypatch.setattr(app.functions, "verify_password", lambda *_: True)
     resp_ok = client.post(
         "/foretagskonto/login",
         data={"orgnr": "123", "password": "pw", "csrf_token": "test-token"},

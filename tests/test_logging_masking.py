@@ -3,6 +3,7 @@ import io
 import logging
 import os
 import re
+from secrets import token_urlsafe
 import sys
 
 import pytest
@@ -127,3 +128,38 @@ def test_admin_upload_logging_masks_sensitive_data(empty_db, caplog):
     assert email not in log_text
     assert normalized_email not in log_text
     assert hashed_email not in log_text
+
+
+@pytest.mark.parametrize(
+    "link_template",
+    [
+        "/create_user/{token}", "/foretagskonto/skapa/{token}",
+        "/aktivera-privatkonto?token={token}", "/aterstall-losenord/{token}",
+        "/foretagskonto/aterstall-losenord/{token}",
+        "/foretagskonto/skapa/{token}/saknas",
+    ],
+)
+def test_account_link_value_omitted_from_access_and_error_logs(
+    empty_db, caplog, monkeypatch, link_template,
+):
+    monkeypatch.setattr(app, "_is_pytest_running", lambda: False)
+    caplog.set_level(logging.DEBUG, logger="app")
+    token = token_urlsafe(24)
+    response = app.app.test_client().get(link_template.format(token=token))
+
+    assert response.status_code in {200, 404}
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["Referrer-Policy"] == "no-referrer"
+    assert token not in caplog.text
+
+
+def test_account_link_is_omitted_from_referrer_logs(empty_db, caplog, monkeypatch):
+    monkeypatch.setattr(app, "_is_pytest_running", lambda: False)
+    caplog.set_level(logging.DEBUG, logger="app")
+    token = token_urlsafe(24)
+    response = app.app.test_client().get("/", headers={
+        "Referer": f"https://example.test/aterstall-losenord/{token}",
+    })
+    assert response.status_code == 200
+    assert "Begäran headers" in caplog.text
+    assert token not in caplog.text

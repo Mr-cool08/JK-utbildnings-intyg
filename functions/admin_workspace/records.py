@@ -19,7 +19,7 @@ from flask import (
 from sqlalchemy import select
 
 from functions import outbound_mail
-from functions.applications import ApplicationAlreadyDecided
+from functions.applications import ApplicationAlreadyDecided, ApplicationNotFound
 from functions.database import admin_audit_log_table, get_engine
 from services import (
     admin_work_applications as applications,
@@ -286,7 +286,7 @@ def application_detail(application_id: int) -> Any:
                 actor_id=actor_id(), actor_name=actor_name(),
                 queue_mail=_queue_application_mail,
             )
-        except applications.ApplicationNotFound:
+        except ApplicationNotFound:
             abort(404)
         except ApplicationAlreadyDecided as error:
             return _application_detail(application_id, **_error_fields(error)), 409

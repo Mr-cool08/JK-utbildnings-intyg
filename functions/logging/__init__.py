@@ -141,6 +141,7 @@ _SENSITIVE_KEYS = {
     "apikey",
     "key",
 }
+_SENSITIVE_HEADERS = _SENSITIVE_KEYS | {"referer", "referrer", "location", "x-csrf-token"}
 
 
 def _looks_like_email(value: str) -> bool:
@@ -202,7 +203,7 @@ def mask_headers(headers: Mapping[str, str]) -> dict[str, str]:
     # Mask sensitive headers for logging.
     masked: dict[str, str] = {}
     for key, value in headers.items():
-        if key.lower() in _SENSITIVE_KEYS:
+        if key.lower() in _SENSITIVE_HEADERS:
             masked[key] = "***"
         else:
             masked[key] = value

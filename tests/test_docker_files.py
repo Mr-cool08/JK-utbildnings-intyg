@@ -341,8 +341,7 @@ def test_entrypoint_access_log_excludes_activation_token_from_requests():
 
     assert format_match is not None
     access_format = format_match[1]
-    assert "%(U)s" in access_format
-    for atom in ("%(r)s", "%(q)s", "%(f)s"):
+    for atom in ("%(U)s", "%(r)s", "%(q)s", "%(f)s"):
         assert atom not in access_format
     assert "%({referer}i)s" not in access_format.casefold()
 

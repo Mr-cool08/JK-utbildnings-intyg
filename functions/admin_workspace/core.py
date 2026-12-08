@@ -23,22 +23,24 @@ _SESSION_FIELDS = (
 )
 _PUBLIC = {"login_admin", "admin_work.recover", "admin_work.reset"}
 _TABLE_WRITES = {"admin_advanced_create", "admin_advanced_update", "admin_advanced_delete"}
+_REPLACEMENT_VIEWS = {
+    "admin_work.certificate_upload": ("admin",),
+    "admin_work.applications_list": (
+        "admin_applications", "admin_approve_application", "admin_reject_application",
+    ),
+    "admin_work.certificates": ("admin_delete_pdf", "admin_update_pdf"),
+    "admin_work.people_list": (
+        "admin_delete_account", "admin_update_account", "admin_send_create_password_link",
+    ),
+    "admin_work.mail_history": ("admin_send_password_reset",),
+    "admin_work.companies_list": (
+        "admin_create_supervisor_route", "admin_link_supervisor_route",
+        "admin_remove_supervisor_connection", "admin_change_supervisor_connection",
+        "admin_delete_supervisor_account_route",
+    ),
+}
 _RETIRED_ADMIN_WRITES = {
-    "admin": "admin_work.certificate_upload",
-    "admin_applications": "admin_work.applications_list",
-    "admin_approve_application": "admin_work.applications_list",
-    "admin_reject_application": "admin_work.applications_list",
-    "admin_delete_pdf": "admin_work.certificates",
-    "admin_update_pdf": "admin_work.certificates",
-    "admin_delete_account": "admin_work.people_list",
-    "admin_update_account": "admin_work.people_list",
-    "admin_send_create_password_link": "admin_work.people_list",
-    "admin_send_password_reset": "admin_work.mail_history",
-    "admin_create_supervisor_route": "admin_work.companies_list",
-    "admin_link_supervisor_route": "admin_work.companies_list",
-    "admin_remove_supervisor_connection": "admin_work.companies_list",
-    "admin_change_supervisor_connection": "admin_work.companies_list",
-    "admin_delete_supervisor_account_route": "admin_work.companies_list",
+    endpoint: view for view, endpoints in _REPLACEMENT_VIEWS.items() for endpoint in endpoints
 }
 
 
