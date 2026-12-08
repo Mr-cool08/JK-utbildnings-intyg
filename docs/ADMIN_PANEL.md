@@ -67,14 +67,30 @@ kontaktvägar.
 
 Migrationerna 0026–0029 lägger till administrativ historik och separata
 tabeller för identiteter, stödanteckningar, uppladdningskvitton, utskick och
-påminnelsekörningar. Ett äldre aktiveringsärende som var reserverat när
-migreringen kördes får status Osäkert. Kontrollera utskicket innan någon
-försöker skicka det igen. Vid återgång till äldre kod behöver appen och utskicksjobben
-hanteras tillsammans. En gammal revision använder sin tidigare
-inloggningsmodell, vilket innebär att återställning av den revisionen
-kräver åtkomst till de tidigare bootstrapuppgifterna. Om databasåterställning
-behövs används en kontrollerad backup med plan för verksamhetsdata som
-har tillkommit sedan backupen skapades.
+påminnelsekörningar. Ett äldre aktiveringsärende som var reserverat vid
+migreringen får status Osäkert. Kontrollera utskicket före ett nytt försök.
+
+Migration 0030 gör att ett väntande privatkonto kan få en ny giltig
+aktiveringslänk när administratören rättar adressen. Administratören kan
+därefter skicka aktiveringen från personvyn. Länken till den gamla adressen
+spärras i samma transaktion som adressen rättas.
+
+Migration 0031 knyter påminnelseförsök till en beständig intygsidentitet.
+Verifierbara leveransspärrar följer intyget. Tidigare leveransrader utan
+säker intygskoppling ligger kvar i den äldre historiken. Migration 0032
+skyddar uppladdningskvitton i SQLite när ett intyg raderas. I PostgreSQL
+bryter den befintliga främmande nyckeln länken från kvittot vid radering.
+
+Vid återgång till äldre kod behöver appen och utskicksjobben hanteras
+tillsammans. En gammal revision använder sin tidigare inloggningsmodell
+och behöver de tidigare bootstrapuppgifterna. Den kan även godta äldre
+aktiveringslänkar som har spärrats genom en adressrättning. Håll då den
+äldre aktiveringsvägen stängd tills berörda väntande konton har hanterats.
+Pausa det äldre påminnelsejobbet tills utfallet i den nya
+leveranshistoriken har kontrollerats, eftersom det gamla jobbet använder
+den tidigare historiktabellen. Om databasåterställning behövs används en
+kontrollerad backup med plan för verksamhetsdata som har tillkommit sedan
+backupen skapades.
 
 Personer med aktiva företagssessioner behöver logga in igen efter införandet.
 Inloggningen knyts då till kontots aktuella
