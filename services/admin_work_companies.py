@@ -1024,17 +1024,22 @@ def _reason(text: str) -> str:
 
 def _active_login(
     conn: Connection, company_id: int, login_id: int | None, *, lock: bool = True
-) -> tuple[Row[Any], SupervisorPortalLogin]:
+) -> tuple[Row[Any], SupervisorPortalLogin, tuple[str, ...]]:
     selected = get_company_portal_logins(conn, (company_id,)).get(company_id)
     if selected is None:
         raise CompanyError("Företaget saknar en aktiv inloggning i portalen.", 409)
     if login_id is not None and login_id != selected.login_id:
         raise CompanyError("Välj den inloggning som företaget använder i portalen.", 409)
     login = _login_row(conn, company_id, selected.login_id)
+    references = portal_access_references(
+        conn, selected.email_reference, company_id=company_id, lock=lock,
+    )
+    if not references:
+        raise CompanyError("Företagets portalinloggning behöver utredas.", 409)
     _, active, _ = _confirmed_login_email(conn, login, lock=lock)
     if selected.email_reference not in active:
         raise CompanyError("Företagets inloggning har ändrats. Ladda om sidan.", 409)
-    return login, selected
+    return login, selected, references
 
 
 def get_connection_destination(company_id: int, login_id: int | None = None) -> dict[str, Any]:
@@ -1042,7 +1047,7 @@ def get_connection_destination(company_id: int, login_id: int | None = None) -> 
         company = _find_company_rows(conn, (company_id,)).get(company_id)
         if company is None:
             raise CompanyError("Företaget finns inte längre.", 404)
-        login, selected = _active_login(conn, company_id, login_id, lock=False)
+        login, selected, _ = _active_login(conn, company_id, login_id, lock=False)
         return {
             "company_id": company.id,
             "company_name": company.name,
@@ -1163,10 +1168,9 @@ def change_connection(
         if operation != "remove":
             if not person_exists:
                 raise CompanyError("Privatkontot finns inte längre.", 409)
-            login, selected = _active_login(conn, target, target_login_id)
+            login, selected, refs = _active_login(conn, target, target_login_id)
             if target_login_version is not None:
                 _check_version(login, target_login_version, *_LOGIN_VERSION_FIELDS)
-            refs = selected.access_references
             if origin_login is not None and login.id == origin_login.id:
                 raise CompanyError("Välj en annan företagsinloggning.")
             conn.execute(
@@ -1257,10 +1261,10 @@ def resolve_request(
         if decision == "approve":
             if not person_exists:
                 raise CompanyError("Privatkontot finns inte längre.", 409)
-            login, selected = _active_login(conn, company_id, login_id)
+            login, selected, refs = _active_login(conn, company_id, login_id)
             if target_login_version is not None:
                 _check_version(login, target_login_version, *_LOGIN_VERSION_FIELDS)
-            login_reference, refs = selected.email_reference, selected.access_references
+            login_reference = selected.email_reference
             login_id = login.id
         handled_at = datetime.now(timezone.utc)
         if source == "person":

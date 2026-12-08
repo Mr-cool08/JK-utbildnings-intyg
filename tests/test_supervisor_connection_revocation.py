@@ -4,9 +4,11 @@ from threading import Event
 import pytest
 from sqlalchemy import select, update
 
+from app import app
 from functions.database import (
     companies_table,
     company_users_table,
+    organization_link_requests_table,
     pending_users_table,
     users_table,
 )
@@ -222,7 +224,6 @@ def test_company_portal_denies_shared_credential_across_two_memberships(empty_db
     plain, hashed = email_lookup_values(ADDRESS)
     with empty_db.begin() as conn:
         _insert_membership(conn, ORGNR.replace("-", ""), "Klartext AB", plain)
-        _insert_membership(conn, SECOND_ORGNR, "Hashbolaget AB", hashed)
         conn.execute(
             supervisors_table.insert().values(
                 email=hashed,
@@ -232,12 +233,35 @@ def test_company_portal_denies_shared_credential_across_two_memberships(empty_db
         )
         _insert_private_identity(conn, "active")
         link_id = _insert_link(conn, PERSON, hashed)
-    pdf_id = store_pdf_blob(PERSON, CERTIFICATE, b"%PDF-1.4 test")
+    current_session = _supervisor_client(hashed, "Testkontakt", ORGNR)
+    assert current_session.get("/foretagskonto").status_code == 200
+
+    with empty_db.begin() as conn:
+        _insert_membership(conn, SECOND_ORGNR, "Hashbolaget AB", hashed)
+        conn.execute(organization_link_requests_table.insert().values(
+            orgnr_normalized=SECOND_ORGNR,
+            user_personnummer=PERSON,
+            user_name="Skyddat testärende",
+            user_email="arendets.kontakt@example.test",
+        ))
+
     for orgnr in (ORGNR, SECOND_ORGNR):
-        client = _supervisor_client(hashed, "Testkontakt", orgnr)
-        _certificate_visibility(client, pdf_id, False)
-        response = client.post(f"/foretagskonto/kopplingar/{PERSON}/ta-bort")
-        assert response.status_code == 302
+        client = app.test_client()
+        assert client.get("/foretagskonto/login").status_code == 200
+        with client.session_transaction() as state:
+            csrf = state["csrf_token"]
+        response = client.post("/foretagskonto/login", data={
+            "orgnr": orgnr, "password": "Testlösenord 1", "csrf_token": csrf,
+        })
+        assert response.status_code == 200
+        assert "Ogiltiga inloggningsuppgifter" in response.get_data(as_text=True)
+        assert client.get("/foretagskonto").location == "/foretagskonto/login"
+
+    dashboard = current_session.get("/foretagskonto")
+    assert dashboard.location == "/foretagskonto/login"
+    assert "Skyddat testärende" not in dashboard.get_data(as_text=True)
+    response = current_session.post(f"/foretagskonto/kopplingar/{PERSON}/ta-bort")
+    assert response.status_code == 403
     with empty_db.connect() as conn:
         assert conn.scalars(select(connections.c.id)).all() == [link_id]
 

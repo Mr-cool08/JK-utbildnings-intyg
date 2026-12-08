@@ -434,9 +434,11 @@ def get_supervisor_login_details_for_orgnr(
         if company_id is None:
             return None
         selected = get_company_portal_logins(conn, (company_id,)).get(company_id)
+        if selected is None or not portal_access_references(
+            conn, selected.email_reference, company_id=company_id,
+        ):
+            return None
 
-    if selected is None:
-        return None
     return {
         "email": selected.email,
         "email_hash": selected.email_reference,

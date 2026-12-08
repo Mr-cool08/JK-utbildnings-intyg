@@ -476,7 +476,8 @@ def send_organization_link_approved_email(to_email: str, company_name: str) -> b
     content = (
         "<p>Hej,</p>"
         f"<p>Din koppling till {safe_company} har godk\u00e4nts.</p>"
-        "<p>Du kan nu logga in och forts\u00e4tta anv\u00e4nda ditt privatkonto som vanligt.</p>"
+        "<p>Logga in p\u00e5 ditt privatkonto f\u00f6r att se kopplingen. Om kontot v\u00e4ntar p\u00e5 "
+        "aktivering beh\u00f6ver du aktivera det f\u00f6rst.</p>"
         "<p>Har du fr\u00e5gor \u00e4r du v\u00e4lkommen att kontakta support.</p>"
     )
     body = format_email_html(

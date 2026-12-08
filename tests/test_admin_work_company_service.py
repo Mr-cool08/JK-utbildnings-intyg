@@ -499,6 +499,48 @@ def test_move_requires_current_destination_login_version(company_db):
     assert companies.get_company(target)["connections"] == []
 
 
+def test_move_preserves_source_when_destination_has_no_unique_portal_owner(company_db):
+    engine, audits = company_db
+    origin = _company(FIRST_ORG, "first@example.com")
+    address = "second@example.com"
+    with engine.begin() as conn:
+        target = conn.scalar(
+            companies_table.insert().values(orgnr=SECOND_ORG, name="Andra företaget")
+            .returning(companies_table.c.id)
+        )
+    _seed_legacy_login(engine, target, address)
+    person_id, _ = _person(engine)
+    _link(origin, person_id)
+    source = companies.get_company(origin)["connections"][0]
+    destination = companies.get_connection_destination(target)
+    with engine.begin() as conn:
+        another_owner = conn.scalar(
+            companies_table.insert().values(orgnr="5566778899", name="Tredje företaget")
+            .returning(companies_table.c.id)
+        )
+        conn.execute(company_users_table.insert().values(
+            company_id=another_owner, role="foretagskonto", email=address, name="Annan kontakt",
+        ))
+    before = len(audits)
+    with pytest.raises(companies.CompanyError, match="portalinloggning behöver utredas"):
+        companies.get_connection_destination(target)
+    with pytest.raises(companies.CompanyError, match="portalinloggning behöver utredas"):
+        companies.change_connection(
+            origin,
+            operation="move",
+            actor=ACTOR,
+            reason="Dokumenterad rättelse",
+            connection_id=source["id"],
+            connection_version=source["version"],
+            target_company_id=target,
+            target_login_id=destination["login_id"],
+            target_login_version=destination["login_version"],
+        )
+    assert companies.get_company(origin)["connections"] == [source]
+    assert companies.get_company(target)["connections"] == []
+    assert len(audits) == before
+
+
 def test_delete_company_revokes_login_and_keeps_private_data(company_db):
     engine, _ = company_db
     email = "first@example.com"
