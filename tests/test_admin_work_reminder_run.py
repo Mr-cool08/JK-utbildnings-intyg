@@ -523,9 +523,11 @@ def test_document_key_migration_only_rebinds_unambiguous_legacy_receipts(
     applied_version = select(schema_migrations_table.c.version).where(
         schema_migrations_table.c.version == migration_version,
     )
-    changed_at = NOW if db.dialect.name == "postgresql" else NOW.replace(microsecond=250_000)
-    same_upload_time = changed_at.replace(microsecond=0)
-    run_id = start_expiry_reminder_run(changed_at, manual=False, actor_id=None)
+    started_at = NOW if db.dialect.name == "postgresql" else NOW.replace(microsecond=250_000)
+    changed_at = started_at + timedelta(minutes=5)
+    same_upload_time = started_at.replace(microsecond=0)
+    run_id = start_expiry_reminder_run(started_at, manual=False, actor_id=None)
+    missing_run_id = run_id + 10_000
     with db.begin() as conn:
         assert conn.execute(select(reminder_deliveries_table)).first() is None
         reminder_deliveries_table.drop(conn)
@@ -542,9 +544,11 @@ def test_document_key_migration_only_rebinds_unambiguous_legacy_receipts(
         assert conn.execute(applied_version).first() is None
 
         prior_rows = []
+        # SQLite's whole-second upload time cannot show whether it preceded this run.
         for index, uploaded_at in enumerate((
-            changed_at - timedelta(minutes=1), same_upload_time,
-            changed_at + timedelta(minutes=1), changed_at - timedelta(minutes=1),
+            started_at - timedelta(minutes=1), same_upload_time,
+            started_at + timedelta(minutes=1), changed_at + timedelta(minutes=1),
+            started_at - timedelta(minutes=1), started_at - timedelta(minutes=1),
         ), start=1):
             owner = f"upgrade-owner-{index}"
             recipient_id = conn.execute(
@@ -561,7 +565,9 @@ def test_document_key_migration_only_rebinds_unambiguous_legacy_receipts(
                 ).returning(old_certificates.c.id)
             ).scalar_one()
             prior_rows.append((pdf_id, recipient_id))
-        older, equal, newer, gone = (pdf_id for pdf_id, _ in prior_rows)
+        older, equal, replacement, newer, missing_run, gone = (
+            pdf_id for pdf_id, _ in prior_rows
+        )
         marker_only = conn.scalar(
             old_certificates.insert().values(
                 personnummer="upgrade-owner-1", filename="Intyg med äldre månadsmarkör.pdf",
@@ -574,7 +580,8 @@ def test_document_key_migration_only_rebinds_unambiguous_legacy_receipts(
             {
                 "period": "2026-12", "pdf_id": pdf_id, "recipient_type": "private",
                 "recipient_id": recipient_id, "attempts": 1, "status": "accepted",
-                "changed_at": changed_at, "run_id": run_id,
+                "changed_at": changed_at,
+                "run_id": missing_run_id if pdf_id == missing_run else run_id,
             }
             for pdf_id, recipient_id in prior_rows
         ])
@@ -591,13 +598,25 @@ def test_document_key_migration_only_rebinds_unambiguous_legacy_receipts(
             upgraded_certificates.c.id, upgraded_certificates.c.reminder_key,
         )).tuples().all()
         live_keys = dict(reminder_keys)
-        assert set(live_keys) == {older, equal, newer, marker_only}
+        assert set(live_keys) == {older, equal, replacement, newer, missing_run, marker_only}
         assert all(key and len(key) == 32 for key in live_keys.values())
-        assert len(set(live_keys.values())) == 4
-        markers = dict(conn.execute(select(
-            upgraded_certificates.c.id, upgraded_certificates.c.last_expiry_reminder_month,
-        )).tuples().all())
-        assert markers == {older: "2026-12", equal: None, newer: None, marker_only: "2026-12"}
+        assert len(set(live_keys.values())) == len(live_keys)
+        markers = {
+            row.id: (row.last_expiry_reminder_month, row.last_expiry_reminder_sent_at)
+            for row in conn.execute(select(
+                upgraded_certificates.c.id, upgraded_certificates.c.last_expiry_reminder_month,
+                upgraded_certificates.c.last_expiry_reminder_sent_at,
+            ))
+        }
+        stored_changed_at = changed_at if db.dialect.name == "postgresql" else changed_at.replace(tzinfo=None)
+        assert markers == {
+            older: ("2026-12", stored_changed_at),
+            equal: (None, None),
+            replacement: (None, None),
+            newer: (None, None),
+            missing_run: (None, None),
+            marker_only: ("2026-12", stored_changed_at),
+        }
 
         # A reflected insert has no Python-side key default and exercises the DB default/trigger.
         fresh_id = conn.execute(

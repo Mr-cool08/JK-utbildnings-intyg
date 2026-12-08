@@ -1698,10 +1698,15 @@ def _migration_0029_admin_delivery_history(conn: Connection) -> None:
 
 
 def _migration_0031_expiry_reminder_document_keys(conn: Connection) -> None:
-    from functions.reminder_tracking import legacy_reminder_deliveries_table, reminder_deliveries_table
+    from functions.reminder_tracking import (
+        legacy_reminder_deliveries_table,
+        reminder_deliveries_table,
+        reminder_runs_table,
+    )
 
     pdf = user_pdfs_table.c
     legacy = legacy_reminder_deliveries_table.c
+    run = reminder_runs_table.c
     _add_column_if_missing(conn, user_pdfs_table.name, pdf.reminder_key.name, "VARCHAR(32)")
     if conn.dialect.name == "postgresql":
         conn.exec_driver_sql(
@@ -1709,9 +1714,10 @@ def _migration_0031_expiry_reminder_document_keys(conn: Connection) -> None:
             "SET DEFAULT replace(gen_random_uuid()::text, '-', '')"
         )
         new_key = func.replace(cast(func.gen_random_uuid(), String), "-", "")
-        original_upload = pdf.uploaded_at < legacy.changed_at
-        marker_time = pdf.last_expiry_reminder_sent_at
         upload_time = pdf.uploaded_at
+        run_start = run.started_at
+        receipt_time = legacy.changed_at
+        marker_time = pdf.last_expiry_reminder_sent_at
         insert_deliveries = postgresql_insert(reminder_deliveries_table)
     else:
         conn.exec_driver_sql(
@@ -1724,18 +1730,31 @@ def _migration_0031_expiry_reminder_document_keys(conn: Connection) -> None:
         # SQLite lagrar ordinarie uppladdningstid med sekundprecision.
         timestamp_format = "%Y-%m-%d %H:%M:%S"
         upload_time = func.strftime(timestamp_format, pdf.uploaded_at)
-        original_upload = upload_time < func.strftime(timestamp_format, legacy.changed_at)
+        run_start = func.strftime(timestamp_format, run.started_at)
+        receipt_time = func.strftime(timestamp_format, legacy.changed_at)
         marker_time = func.strftime(timestamp_format, pdf.last_expiry_reminder_sent_at)
         insert_deliveries = sqlite_insert(reminder_deliveries_table)
 
-    has_legacy_delivery = (
+    legacy_with_run = legacy_reminder_deliveries_table.outerjoin(
+        reminder_runs_table, legacy.run_id == run.id,
+    )
+    # Ändringstiden kan vara från slutet av utskicket, efter att ID:t redan återanvänts.
+    belongs_to_document = (
+        run.id.is_not(None) & (upload_time < run_start) & (run_start <= receipt_time)
+    )
+    has_unbound_delivery = (
         select(legacy.pdf_id)
-        .where(legacy.pdf_id == pdf.id, legacy.period == pdf.last_expiry_reminder_month)
+        .select_from(legacy_with_run)
+        .where(
+            legacy.pdf_id == pdf.id,
+            legacy.period == pdf.last_expiry_reminder_month,
+            belongs_to_document.is_not(True),
+        )
         .exists()
     )
-    stale_marker = (marker_time < upload_time) | (
-        (marker_time == upload_time) & has_legacy_delivery
-    )
+    # Ett gammalt jobb kan ha märkt ersättningsintyget trots en senare markeringsklocka.
+    # Giltiga delutskick bevaras i den nya mottagarhistoriken.
+    stale_marker = (marker_time < upload_time) | has_unbound_delivery
 
     conn.execute(
         user_pdfs_table.update()
@@ -1757,8 +1776,8 @@ def _migration_0031_expiry_reminder_document_keys(conn: Connection) -> None:
             legacy.period, pdf.reminder_key, legacy.pdf_id, legacy.recipient_type,
             legacy.recipient_id, legacy.attempts, legacy.status, legacy.changed_at, legacy.run_id,
         )
-        .select_from(legacy_reminder_deliveries_table.join(user_pdfs_table, pdf.id == legacy.pdf_id))
-        .where(original_upload)
+        .select_from(legacy_with_run.join(user_pdfs_table, pdf.id == legacy.pdf_id))
+        .where(belongs_to_document)
     )
     # Den gamla tabellen bevaras även när leveransen saknar en säker intygsreferens.
     conn.execute(
