@@ -985,6 +985,176 @@ def legacy_company_references_db(request):
     return request.getfixturevalue(request.param)
 
 
+@pytest.mark.parametrize("operation", ["remove", "move", "delete_company"])
+@pytest.mark.parametrize("hashed_membership", [False, True], ids=["email-member", "hash-member"])
+def test_legacy_connection_selection_matches_company_deletion(
+    legacy_company_references_db, operation, hashed_membership
+):
+    engine = legacy_company_references_db
+    address = "mål@example.test"
+    other_address = "mal@example.test"
+    destination_address = "flytt@example.test"
+    reference = hash_value(address)
+    legacy_email = "\t\u00a0MÅL@EXAMPLE.TEST\u2003\t"
+    legacy_hash = f"\t {reference.upper()} \u00a0"
+    origin = _company(FIRST_ORG, address)
+    unrelated = _company(SECOND_ORG, other_address)
+    person_id, pnr_hash = _person(engine)
+
+    if operation == "move":
+        destination = _company("5566778899", destination_address)
+    with engine.begin() as conn:
+        if hashed_membership:
+            conn.execute(company_users_table.update().where(
+                company_users_table.c.company_id == origin
+            ).values(email=reference))
+            conn.execute(supervisors_table.update().where(
+                supervisors_table.c.email == address
+            ).values(email=reference))
+        links = supervisor_connections_table
+        email_id = conn.execute(links.insert().values(
+            supervisor_email=legacy_email, user_personnummer=pnr_hash,
+        )).inserted_primary_key[0]
+        hash_id = conn.execute(links.insert().values(
+            supervisor_email=legacy_hash, user_personnummer=pnr_hash,
+        )).inserted_primary_key[0]
+        unrelated_id = conn.execute(links.insert().values(
+            supervisor_email=other_address, user_personnummer=pnr_hash,
+        )).inserted_primary_key[0]
+        requests = supervisor_link_requests_table
+        origin_request = conn.execute(requests.insert().values(
+            supervisor_email=legacy_email, user_personnummer=pnr_hash,
+        )).inserted_primary_key[0]
+        unrelated_request = conn.execute(requests.insert().values(
+            supervisor_email="\t\u00a0MAL@EXAMPLE.TEST\u2003\t", user_personnummer=pnr_hash,
+        )).inserted_primary_key[0]
+
+    first = companies.get_company(origin, per_page=1)
+    second = companies.get_company(origin, people_page=2, per_page=1)
+    after_last = companies.get_company(origin, people_page=3, per_page=1)
+    assert first["connection_total"] == second["connection_total"] == 2
+    assert after_last["connection_total"] == 2
+    assert after_last["connections"] == []
+    first_connection, = first["connections"]
+    second_connection, = second["connections"]
+    assert {first_connection["id"], second_connection["id"]} == {email_id, hash_id}
+    for record in (first_connection, second_connection):
+        assert record["login_id"] == first["logins"][0]["id"]
+        assert record["user_id"] == person_id
+        assert not record["access_confirmed"]
+    assert first["request_total"] == 1
+    selected_request, = first["requests"]
+    assert selected_request["id"] == origin_request
+    assert selected_request["status"] == "pending"
+    assert selected_request["login_id"] == first["logins"][0]["id"]
+    unrelated_page = companies.get_company(unrelated, per_page=1)
+    assert unrelated_page["connection_total"] == 1
+    unrelated_connection, = unrelated_page["connections"]
+    assert unrelated_connection["id"] == unrelated_id
+    assert unrelated_page["request_total"] == 1
+    assert unrelated_page["requests"][0]["id"] == unrelated_request
+
+    with pytest.raises(companies.CompanyError) as conflict:
+        companies.change_connection(
+            origin, actor=ACTOR, operation="remove", reason="Verifierad rättelse",
+            connection_id=unrelated_id, connection_version=unrelated_connection["version"],
+        )
+    assert conflict.value.status == 409
+    with pytest.raises(companies.CompanyError) as request_conflict:
+        companies.resolve_request(
+            origin, "company", unrelated_request, actor=ACTOR, decision="reject",
+            reason="Verifierad rättelse",
+        )
+    assert request_conflict.value.status == 404
+
+    if operation == "delete_company":
+        companies.delete_company(origin, actor=ACTOR, version=first["version"])
+        assert companies.get_company(origin) is None
+    else:
+        selected = first_connection if operation == "move" else second_connection
+        target = {}
+        if operation == "move":
+            selected_destination = companies.get_connection_destination(destination)
+            target = {
+                "target_company_id": destination,
+                "target_login_id": selected_destination["login_id"],
+                "target_login_version": selected_destination["login_version"],
+            }
+        companies.change_connection(
+            origin, actor=ACTOR, operation=operation, reason="Verifierad rättelse",
+            connection_id=selected["id"], connection_version=selected["version"], **target,
+        )
+        assert companies.get_company(origin)["connection_total"] == 0
+        companies.resolve_request(
+            origin, "company", selected_request["id"], actor=ACTOR, decision="reject",
+            reason="Verifierad rättelse",
+        )
+        assert companies.get_company(origin)["request_total"] == 0
+
+    expected_references = {other_address}
+    if operation == "move":
+        expected_references.add(destination_address)
+        assert companies.get_company(destination)["connection_total"] == 1
+    with engine.connect() as conn:
+        assert set(conn.scalars(select(links.c.supervisor_email))) == expected_references
+        assert conn.scalar(select(links.c.id).where(links.c.id == unrelated_id)) == unrelated_id
+        assert conn.scalars(select(requests.c.id)).all() == [unrelated_request]
+        assert conn.scalar(select(users_table.c.personnummer)) == pnr_hash
+        assert conn.scalar(select(user_pdfs_table.c.filename)) == "Testintyg.pdf"
+
+
+def test_legacy_company_request_approval_uses_selected_portal_login(
+    legacy_company_references_db,
+):
+    engine = legacy_company_references_db
+    address = "mål@example.test"
+    other_address = "mal@example.test"
+    company_id = _company_without_login(engine)
+    login_id = _seed_legacy_login(engine, company_id, address)
+    unrelated = _company(SECOND_ORG, other_address)
+    _, pnr_hash = _person(engine)
+    requests = supervisor_link_requests_table
+    with engine.begin() as conn:
+        request_id = conn.execute(requests.insert().values(
+            supervisor_email="\t\u00a0MÅL@EXAMPLE.TEST\u2003\t", user_personnummer=pnr_hash,
+        )).inserted_primary_key[0]
+        unrelated_id = conn.execute(requests.insert().values(
+            supervisor_email="\t\u00a0MAL@EXAMPLE.TEST\u2003\t", user_personnummer=pnr_hash,
+        )).inserted_primary_key[0]
+
+    portal = get_supervisor_login_details_for_orgnr(FIRST_ORG)
+    assert portal["email_hash"] == hash_value(address)
+    target = companies.get_connection_destination(company_id)
+    assert target["login_id"] == login_id
+    request, = companies.get_company(company_id)["requests"]
+    assert request["id"] == request_id
+    assert request["login_id"] == login_id
+    assert not supervisor_has_access(portal["email_hash"], pnr_hash, FIRST_ORG)
+
+    def unexpected_mail(*args, **kwargs):
+        pytest.fail("Godkännande av företagets förfrågan ska inte köa e-post.")
+
+    result = companies.resolve_request(
+        company_id, "company", request["id"], actor=ACTOR, decision="approve",
+        reason="Verifierat godkännande", target_login_version=target["login_version"],
+        queue_mail=unexpected_mail,
+    )
+
+    assert result is None
+    detail = companies.get_company(company_id)
+    assert detail["request_total"] == 0
+    connection, = detail["connections"]
+    assert connection["login_id"] == login_id
+    assert connection["access_confirmed"]
+    assert supervisor_has_access(portal["email_hash"], pnr_hash, FIRST_ORG)
+    assert not supervisor_has_access(other_address, pnr_hash, SECOND_ORG)
+    assert companies.get_company(unrelated)["requests"][0]["id"] == unrelated_id
+    links = supervisor_connections_table
+    with engine.connect() as conn:
+        assert conn.scalars(select(links.c.supervisor_email)).all() == [portal["email_hash"]]
+        assert conn.scalars(select(requests.c.id)).all() == [unrelated_id]
+
+
 def test_canonical_unicode_reference_matches_after_legacy_lookup(legacy_company_references_db):
     table = pending_supervisors_table
     address = "mål@example.test"

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
+from functools import cache
 from typing import Any
 
 from sqlalchemy import delete, func, insert, literal, or_, select, update
 from sqlalchemy.engine import Connection, Row
+from sqlalchemy.sql import ColumnElement
 
 from functions.admin import log_admin_action
 from functions.database import (
@@ -20,15 +22,18 @@ from functions.database import (
 )
 from functions.hashing import validate_orgnr
 from functions.supervisors import (
+    CompanyEmailSpellingLookup,
     _email_reference_values,
     _new_activation_token,
     company_credential_rows,
+    company_email_legacy_spellings,
     company_email_reference_matches,
     company_login_dependencies,
     get_company_portal_logins,
 )
 from services.admin_work_companies import (
     CompanyError,
+    _administrative_login_reference_sets,
     _administrative_login_references,
     _check_version,
     _email,
@@ -54,16 +59,12 @@ _RELATED_FIELDS = {
 _COMPANY_VERSION_FIELDS = ("updated_at", "name", "orgnr")
 
 
-def _normalized(field):
-    return func.lower(func.trim(field))
-
-
-def _sql_references(field, references: tuple[str, ...]):
-    return _normalized(field).in_({reference.strip().lower() for reference in references})
-
-
 def _memberships(
-    conn: Connection, references: tuple[str, ...], *, lock: bool = False
+    conn: Connection,
+    references: tuple[str, ...],
+    *,
+    lock: bool = False,
+    legacy_lookup: CompanyEmailSpellingLookup | None = None,
 ) -> list[Row[Any]]:
     users = company_users_table.c
     query = (
@@ -74,7 +75,8 @@ def _memberships(
         .where(
             users.role == "foretagskonto",
             company_email_reference_matches(
-                conn, users.email, references, include_legacy_spellings=lock
+                conn, users.email, references,
+                include_legacy_spellings=True, legacy_lookup=legacy_lookup,
             ),
         )
     )
@@ -89,10 +91,18 @@ def _legacy_membership(memberships: list[Row[Any]]) -> Row[Any] | None:
     return None
 
 
-def _account_rows(conn: Connection, references: tuple[str, ...], *, lock: bool = False):
+def _account_rows(
+    conn: Connection,
+    references: tuple[str, ...],
+    *,
+    lock: bool = False,
+    legacy_lookup: CompanyEmailSpellingLookup | None = None,
+):
     if lock:
         return _lock_company_credentials(conn, references)
-    return company_credential_rows(conn, references)
+    return company_credential_rows(
+        conn, references, include_legacy_spellings=True, legacy_lookup=legacy_lookup,
+    )
 
 
 def _detail(
@@ -103,9 +113,11 @@ def _detail(
     *,
     conflicting: bool,
     membership: Row[Any] | None,
+    legacy_lookup: CompanyEmailSpellingLookup | None = None,
 ) -> dict[str, Any]:
     dependencies = company_login_dependencies(
         conn, references, active_account=row if status == "active" else None,
+        include_legacy_spellings=True, legacy_lookup=legacy_lookup,
     )
     counts = {
         "connection_count": dependencies.connection_count,
@@ -145,13 +157,18 @@ def _detail(
 
 
 def _read_detail(
-    conn: Connection, status: str, row: Row[Any], references: tuple[str, ...]
+    conn: Connection,
+    status: str,
+    row: Row[Any],
+    references: tuple[str, ...],
+    memberships: list[Row[Any]],
+    *,
+    legacy_lookup: CompanyEmailSpellingLookup | None = None,
 ) -> dict[str, Any] | None:
-    memberships = _memberships(conn, references)
     if any(member.owner_id is not None for member in memberships):
         return None
     membership = _legacy_membership(memberships)
-    matches = _account_rows(conn, references)
+    matches = _account_rows(conn, references, legacy_lookup=legacy_lookup)
     return _detail(
         conn,
         status,
@@ -163,6 +180,7 @@ def _read_detail(
             or sum(map(len, matches.values())) != 1
         ),
         membership=membership,
+        legacy_lookup=legacy_lookup,
     )
 
 
@@ -175,48 +193,66 @@ def list_logins(
         search_refs = _email_reference_values(term) if "@" in term else ()
     except ValueError:
         search_refs = ()
-    queries = []
-    members = company_users_table.c
-    for status, table in _ACCOUNTS.items():
-        fields = table.c
-        owned = (
-            select(members.id)
-            .select_from(
-                company_users_table.join(
-                    companies_table, companies_table.c.id == members.company_id
-                )
-            )
-            .where(members.role == "foretagskonto", members.email == fields.email)
-            .exists()
-        )
-        query = select(
-            fields.id, fields.name, fields.email, fields.created_at, literal(status).label("status")
-        ).where(~owned)
-        if term:
-            filters = [fields.name.icontains(term, autoescape=True)]
-            if term.isascii() and term.isdecimal() and len(term) <= 9:
-                filters.append(fields.id == int(term))
-            if search_refs:
-                filters.append(_sql_references(fields.email, search_refs))
-            query = query.where(or_(*filters))
-        queries.append(query)
-    credentials = queries[0].union_all(queries[1]).subquery()
-    statement = select(credentials).order_by(
-        func.lower(credentials.c.name), credentials.c.status, credentials.c.id
-    )
     items = []
     total = 0
     with get_engine().connect() as conn:
+        @cache
+        def legacy_lookup(field: ColumnElement[str]) -> dict[str, tuple[str, ...]]:
+            return company_email_legacy_spellings(conn, field)
+
+        queries = []
+        members = company_users_table.c
+        for status, table in _ACCOUNTS.items():
+            fields = table.c
+            owned = (
+                select(members.id)
+                .select_from(
+                    company_users_table.join(
+                        companies_table, companies_table.c.id == members.company_id
+                    )
+                )
+                .where(members.role == "foretagskonto", members.email == fields.email)
+                .exists()
+            )
+            query = select(
+                fields.id, fields.name, fields.email, fields.created_at,
+                literal(status).label("status"),
+            ).where(~owned)
+            if term:
+                filters = [fields.name.icontains(term, autoescape=True)]
+                if term.isascii() and term.isdecimal() and len(term) <= 9:
+                    filters.append(fields.id == int(term))
+                if search_refs:
+                    filters.append(
+                        company_email_reference_matches(
+                            conn, fields.email, search_refs,
+                            include_legacy_spellings=True, legacy_lookup=legacy_lookup,
+                        )
+                    )
+                query = query.where(or_(*filters))
+            queries.append(query)
+        credentials = queries[0].union_all(queries[1]).subquery()
+        statement = select(credentials).order_by(
+            func.lower(credentials.c.name), credentials.c.status, credentials.c.id
+        )
         with conn.execute(statement.execution_options(yield_per=100)) as rows:
-            for row in rows:
-                references = _administrative_login_references(conn, row)
-                if any(member.owner_id is not None for member in _memberships(conn, references)):
-                    continue
-                total += 1
-                if offset < total <= offset + limit:
-                    detail = _read_detail(conn, row.status, row, references)
-                    if detail is not None:
-                        items.append(detail)
+            for batch in rows.partitions():
+                reference_sets = _administrative_login_reference_sets(
+                    conn, (row.email for row in batch),
+                )
+                for row in batch:
+                    references = reference_sets[row.email]
+                    memberships = _memberships(conn, references, legacy_lookup=legacy_lookup)
+                    if any(member.owner_id is not None for member in memberships):
+                        continue
+                    total += 1
+                    if offset < total <= offset + limit:
+                        detail = _read_detail(
+                            conn, row.status, row, references, memberships,
+                            legacy_lookup=legacy_lookup,
+                        )
+                        if detail is not None:
+                            items.append(detail)
     return items, total
 
 
@@ -236,7 +272,8 @@ def get_login(status: str, login_id: int) -> dict[str, Any] | None:
         row = _read_account(conn, status, login_id)
         if row is None:
             return None
-        return _read_detail(conn, status, row, _administrative_login_references(conn, row))
+        references = _administrative_login_references(conn, row)
+        return _read_detail(conn, status, row, references, _memberships(conn, references))
 
 
 def _writable_login(
@@ -384,12 +421,10 @@ def attach_login(
         company = _lock_companies(conn, company_id)[company_id]
         _check_version(company, company_version, *_COMPANY_VERSION_FIELDS)
         _assert_target_free(conn, company_id)
-        row, references, detail = _writable_login(
+        row, _, detail = _writable_login(
             conn, status, login_id, version, allow_legacy_membership=True
         )
-        if not detail["can_attach"] or company_login_dependencies(
-            conn, references, include_legacy_spellings=True
-        ).blocks_attachment:
+        if not detail["can_attach"]:
             raise CompanyError(
                 "Kontrollera e-postadressen och äldre kopplingar, förfrågningar eller "
                 "återställningar före anknytning.",

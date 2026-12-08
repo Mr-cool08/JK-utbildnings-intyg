@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import secrets
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, NamedTuple, Optional
@@ -60,42 +60,65 @@ def _email_reference_values(value: str) -> tuple[str, ...]:
     return email_lookup_values(reference)
 
 
+CompanyEmailSpellingLookup = Callable[[ColumnElement[str]], Mapping[str, Sequence[str]]]
+
+
+def _company_email_sql_scope(
+    conn: Connection, field: ColumnElement[str]
+) -> tuple[ColumnElement[str], ColumnElement[bool]]:
+    # SQL hanterar vanliga blanksteg och ASCII. Övriga stavningar
+    # bedöms av samma Python-normalisering som skapar referenserna.
+    if conn.dialect.name == "sqlite":
+        byte_length = func.length(cast(field, LargeBinary))
+    else:
+        byte_length = func.octet_length(func.convert_to(field, "UTF8"))
+        field = field.collate("C")
+    exceptional = or_(
+        byte_length != func.length(field),
+        func.trim(field, " \t\n\v\f\r\x1c\x1d\x1e\x1f") != func.trim(field),
+    )
+    return field, exceptional
+
+
+def company_email_legacy_spellings(
+    conn: Connection, field: ColumnElement[str], references: set[str] | None = None
+) -> dict[str, tuple[str, ...]]:
+    field, exceptional = _company_email_sql_scope(conn, field)
+    candidates = select(field).where(exceptional).distinct().execution_options(yield_per=100)
+    if references is not None:
+        candidates = candidates.where(~field.in_(references))
+    spellings: dict[str, list[str]] = {}
+    with conn.execute(candidates) as rows:
+        for value in rows.scalars():
+            try:
+                canonical = normalize_email_reference(value)
+            except ValueError:
+                continue
+            if value != canonical and (references is None or canonical in references):
+                spellings.setdefault(canonical, []).append(value)
+    return {canonical: tuple(values) for canonical, values in spellings.items()}
+
+
 def company_email_reference_matches(
     conn: Connection,
     field: ColumnElement[str],
     references: Sequence[str],
     *,
     include_legacy_spellings: bool = False,
+    legacy_lookup: CompanyEmailSpellingLookup | None = None,
 ) -> ColumnElement[bool]:
     normalized = {reference.strip().lower() for reference in references}
-    ordinary_match = func.lower(func.trim(field)).in_(normalized)
     if not include_legacy_spellings or not normalized:
-        return ordinary_match
+        return func.lower(func.trim(field)).in_(normalized)
 
-    # SQL hanterar vanliga blanksteg och ASCII. Verifiera övriga stavningar
-    # med samma Python-normalisering som används när e-postreferenser skapas.
-    if conn.dialect.name == "sqlite":
-        byte_length = func.length(cast(field, LargeBinary))
-    else:
-        byte_length = func.octet_length(func.convert_to(field, "UTF8"))
-        field = field.collate("C")
-        ordinary_match = func.lower(func.trim(field)).in_(normalized)
-    exceptional = or_(
-        byte_length != func.length(field),
-        func.trim(field, " \t\n\v\f\r\x1c\x1d\x1e\x1f") != func.trim(field),
+    spellings = (
+        legacy_lookup(field)
+        if legacy_lookup is not None
+        else company_email_legacy_spellings(conn, field, normalized)
     )
-    exact_match = field.in_(normalized)
-    candidates = (
-        select(field).where(exceptional, ~exact_match).distinct().execution_options(yield_per=100)
-    )
-    matches = set()
-    with conn.execute(candidates) as rows:
-        for value in rows.scalars():
-            try:
-                if normalize_email_reference(value) in normalized:
-                    matches.add(value)
-            except ValueError:
-                continue
+    matches = {value for reference in normalized for value in spellings.get(reference, ())}
+    field, exceptional = _company_email_sql_scope(conn, field)
+    ordinary_match = func.lower(func.trim(field)).in_(normalized)
     return or_(and_(~exceptional, ordinary_match), field.in_(normalized | matches))
 
 
@@ -106,6 +129,7 @@ def company_credential_rows(
     lock: bool = False,
     nowait: bool = False,
     include_legacy_spellings: bool = False,
+    legacy_lookup: CompanyEmailSpellingLookup | None = None,
 ) -> dict[str, Sequence[Row[Any]]]:
     matches = {}
     # Ta eventuella lås på aktiva konton före väntande konton.
@@ -113,7 +137,8 @@ def company_credential_rows(
         fields = table.c
         query = select(fields.id, fields.name, fields.email, fields.created_at).where(
             company_email_reference_matches(
-                conn, fields.email, references, include_legacy_spellings=include_legacy_spellings
+                conn, fields.email, references,
+                include_legacy_spellings=include_legacy_spellings, legacy_lookup=legacy_lookup,
             ),
         )
         if lock:
@@ -139,13 +164,16 @@ def company_login_dependencies(
     *,
     active_account: Row[Any] | None = None,
     include_legacy_spellings: bool = False,
+    legacy_lookup: CompanyEmailSpellingLookup | None = None,
 ) -> CompanyLoginDependencies:
     resets = supervisor_password_resets_table.c
     connection_count, request_count, reset_count = (
         conn.scalar(
             select(func.count()).where(
                 company_email_reference_matches(
-                    conn, field, references, include_legacy_spellings=include_legacy_spellings
+                    conn, field, references,
+                    include_legacy_spellings=include_legacy_spellings,
+                    legacy_lookup=legacy_lookup,
                 )
             )
         ) or 0

@@ -116,6 +116,45 @@ def test_standalone_list_includes_both_statuses_and_hides_attached_identity(lega
     assert legacy.get_login("active", owned) is None
 
 
+@pytest.mark.parametrize("db_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgres"])
+def test_list_normalizes_older_spellings_once_per_column(request, db_fixture, monkeypatch):
+    engine = request.getfixturevalue(db_fixture)
+    visible = {
+        _account(engine, email="mål@example.test"): "mål@example.test",
+        _account(engine, email="mal@example.test"): "mal@example.test",
+    }
+    hidden = _account(engine, email="ägd@example.test")
+    company = _company(engine)
+    memberships = {
+        address: _unassigned_membership(engine, f"\t {address.upper()} \t")
+        for address in visible.values()
+    }
+    _unassigned_membership(engine, "\t ÄGD@EXAMPLE.TEST \t", company_id=company)
+    original_lookup = legacy.company_email_legacy_spellings
+    scanned_fields = []
+
+    def record_lookup(conn, field):
+        scanned_fields.append(field)
+        return original_lookup(conn, field)
+
+    monkeypatch.setattr(legacy, "company_email_legacy_spellings", record_lookup)
+    rows, total = legacy.list_logins(per_page=2)
+    assert total == 2
+    assert {row["id"]: row["email"] for row in rows} == visible
+    assert hidden not in {row["id"] for row in rows}
+    assert [row["legacy_membership_id"] for row in rows] == [
+        memberships[row["email"]] for row in rows
+    ]
+    assert len(scanned_fields) == len(set(scanned_fields))
+    assert company_users_table.c.email in scanned_fields
+    assert legacy.get_login("active", hidden) is None
+
+    first, first_total = legacy.list_logins(per_page=1)
+    second, second_total = legacy.list_logins(page=2, per_page=1)
+    assert first_total == second_total == 2
+    assert first + second == rows
+
+
 def test_standalone_legacy_contact_accepts_only_matching_address(legacy_db):
     engine, audits = legacy_db
     account = _account(engine, pending=True, email=hash_value(ADDRESS))
@@ -407,6 +446,8 @@ def test_unicode_legacy_dependency_blocks_standalone_attachment(request, db_fixt
             )
         )
     login = legacy.get_login("active", login_id)
+    assert login["connection_count"] == 1
+    assert not login["can_attach"]
 
     with pytest.raises(companies.CompanyError, match="före anknytning") as conflict:
         _attach("active", login_id, company_id, login=login)

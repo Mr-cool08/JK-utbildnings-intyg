@@ -89,6 +89,72 @@ def test_admin_legacy_login_requires_verified_address_and_confirmed_company(empt
     assert verify_supervisor_credentials(details["email_hash"], _PASSWORD)
 
 
+@pytest.mark.parametrize("db_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgres"])
+def test_admin_legacy_attachment_previews_and_reuses_tabbed_membership(request, db_fixture):
+    engine = request.getfixturevalue(db_fixture)
+    address = "mål@example.test"
+    legacy_email = "\t MÅL@EXAMPLE.TEST \t"
+    with engine.begin() as conn:
+        company_id = conn.execute(
+            companies_table.insert().values(name="Exempelföretaget", orgnr=_ORGNR)
+        ).inserted_primary_key[0]
+        login_id = conn.execute(
+            supervisors_table.insert().values(
+                name="Äldre kontakt", email=address, password=hash_password(_PASSWORD),
+            )
+        ).inserted_primary_key[0]
+        membership_id = conn.execute(
+            company_users_table.insert().values(
+                role="foretagskonto", name="Historisk kontakt", email=legacy_email,
+                created_via_application_id=42,
+            )
+        ).inserted_primary_key[0]
+
+    client = app.test_client()
+    sign_in_admin(client)
+    url = f"{_LIST}/active/{login_id}"
+
+    def preview():
+        detail = client.get(url)
+        assert detail.status_code == 200
+        assert (
+            f"Befintlig företagsmedlemsrad</dt><dd>Internt ID {membership_id}"
+            in detail.get_data(as_text=True)
+        )
+        result = client.post(url, data={
+            **_CSRF, "action": "preview_attach", "version": _hidden(detail, "version"),
+            "orgnr": _ORGNR,
+        })
+        assert result.status_code == 200
+        assert "Exempelföretaget" in result.get_data(as_text=True)
+        return {
+            **_CSRF, "action": "attach", "confirm": "yes", "reason": "Verifierad återanslutning.",
+            "attachment_confirmation": _hidden(result, "attachment_confirmation"),
+        }
+
+    stale = preview()
+    with engine.begin() as conn:
+        conn.execute(
+            company_users_table.update().where(company_users_table.c.id == membership_id)
+            .values(name="Granskad kontakt")
+        )
+    assert client.post(url, data=stale).status_code == 409
+    with engine.connect() as conn:
+        original = conn.execute(select(company_users_table)).one()
+        assert original.id == membership_id and original.company_id is None
+        assert original.email == legacy_email
+
+    result = client.post(url, data=preview())
+    assert result.status_code == 303
+    assert result.location == f"/admin/foretag/{company_id}#inloggningar"
+    assert client.get(url).status_code == 404
+    with engine.connect() as conn:
+        membership = conn.execute(select(company_users_table)).one()
+        assert membership.id == membership_id and membership.company_id == company_id
+        assert membership.email == address and membership.name == "Granskad kontakt"
+        assert membership.created_via_application_id == 42
+
+
 def test_admin_legacy_login_only_deletes_after_confirmation(empty_db):
     with empty_db.begin() as conn:
         login_id = conn.execute(supervisors_table.insert().values(
