@@ -18,6 +18,7 @@ from scripts.send_expiry_reminders import (
     ReminderJobResult,
     ReminderPreview,
     ReminderSelectionChanged,
+    diagnose_expiry_reminder_certificate,
     preview_expiry_reminder_job,
     run_expiry_reminder_job,
 )
@@ -334,11 +335,19 @@ def _render_reminders(
     status_code: int = 200,
 ):
     page = min(_positive_id(request.args.get("page")) or 1, 100000)
+    requested_id = request.args.get("certificate_id")
+    certificate_id = _positive_id(requested_id)
+    diagnostic = None
+    if requested_id is not None and certificate_id is None and error is None:
+        error = "Ange ett giltigt intygs-ID."
+        status_code = 400
     try:
         preview = preview_expiry_reminder_job(
             confirmation_key=_reminder_confirmation_key(),
             page=page,
         )
+        if certificate_id is not None:
+            diagnostic = diagnose_expiry_reminder_certificate(certificate_id)
     except ReminderConfigurationError:
         preview = ReminderPreview(
             enabled=True,
@@ -362,6 +371,8 @@ def _render_reminders(
         csrf_token=csrf_token(),
         format_time=local_admin_time,
         admin_section="admin_work.reminders",
+        certificate_id=certificate_id,
+        diagnostic=diagnostic,
         result=result,
         error=error,
     ), status_code

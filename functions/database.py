@@ -25,6 +25,7 @@ from sqlalchemy import (
     Table,
     UniqueConstraint,
     case,
+    cast,
     create_engine as sqlalchemy_create_engine,
     event,
     false,
@@ -34,6 +35,8 @@ from sqlalchemy import (
     select,
     text,
 )
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.exc import OperationalError
@@ -99,12 +102,14 @@ user_pdfs_table = Table(
     Column("last_expiry_reminder_month", String, nullable=True),
     Column("last_expiry_reminder_sent_at", DateTime(timezone=True), nullable=True),
     Column("internal_import_id", String(36), nullable=True),
+    Column("reminder_key", String(32), default=lambda: secrets.token_hex(16)),
     Column(
         "uploaded_at",
         DateTime(timezone=True),
         server_default=func.now(),
         nullable=False,
     ),
+    Index("ix_user_pdfs_reminder_key", "reminder_key", unique=True),
 )
 
 certificate_imports_table = Table(
@@ -1666,11 +1671,11 @@ def _migration_0028_admin_upload_receipts(conn: Connection) -> None:
 def _migration_0029_admin_delivery_history(conn: Connection) -> None:
     from functions.internal_activation import internal_activations_table
     from functions.outbound_mail import mail_deliveries_table
-    from functions.reminder_tracking import reminder_deliveries_table, reminder_runs_table
+    from functions.reminder_tracking import legacy_reminder_deliveries_table, reminder_runs_table
 
     mail_deliveries_table.create(conn, checkfirst=True)
     reminder_runs_table.create(conn, checkfirst=True)
-    reminder_deliveries_table.create(conn, checkfirst=True)
+    legacy_reminder_deliveries_table.create(conn, checkfirst=True)
     datetime_type = "TIMESTAMP WITH TIME ZONE" if conn.dialect.name == "postgresql" else "DATETIME"
     for column, sql_type in (
         ("queued_at", datetime_type),
@@ -1689,6 +1694,81 @@ def _migration_0029_admin_delivery_history(conn: Connection) -> None:
         activation.update().where(
             activation.c.state == "koat", activation.c.claim_id.is_not(None),
         ).values(state="osakert", error_code="smtp_osakert", claim_id=None, claimed_until=None)
+    )
+
+
+def _migration_0031_expiry_reminder_document_keys(conn: Connection) -> None:
+    from functions.reminder_tracking import legacy_reminder_deliveries_table, reminder_deliveries_table
+
+    pdf = user_pdfs_table.c
+    legacy = legacy_reminder_deliveries_table.c
+    _add_column_if_missing(conn, user_pdfs_table.name, pdf.reminder_key.name, "VARCHAR(32)")
+    if conn.dialect.name == "postgresql":
+        conn.exec_driver_sql(
+            "ALTER TABLE user_pdfs ALTER COLUMN reminder_key "
+            "SET DEFAULT replace(gen_random_uuid()::text, '-', '')"
+        )
+        new_key = func.replace(cast(func.gen_random_uuid(), String), "-", "")
+        original_upload = pdf.uploaded_at < legacy.changed_at
+        marker_time = pdf.last_expiry_reminder_sent_at
+        upload_time = pdf.uploaded_at
+        insert_deliveries = postgresql_insert(reminder_deliveries_table)
+    else:
+        conn.exec_driver_sql(
+            "CREATE TRIGGER IF NOT EXISTS trg_user_pdfs_reminder_key "
+            "AFTER INSERT ON user_pdfs WHEN NEW.reminder_key IS NULL "
+            "BEGIN UPDATE user_pdfs SET reminder_key = lower(hex(randomblob(16))) "
+            "WHERE id = NEW.id; END"
+        )
+        new_key = func.lower(func.hex(func.randomblob(16)))
+        # SQLite lagrar ordinarie uppladdningstid med sekundprecision.
+        timestamp_format = "%Y-%m-%d %H:%M:%S"
+        upload_time = func.strftime(timestamp_format, pdf.uploaded_at)
+        original_upload = upload_time < func.strftime(timestamp_format, legacy.changed_at)
+        marker_time = func.strftime(timestamp_format, pdf.last_expiry_reminder_sent_at)
+        insert_deliveries = sqlite_insert(reminder_deliveries_table)
+
+    has_legacy_delivery = (
+        select(legacy.pdf_id)
+        .where(legacy.pdf_id == pdf.id, legacy.period == pdf.last_expiry_reminder_month)
+        .exists()
+    )
+    stale_marker = (marker_time < upload_time) | (
+        (marker_time == upload_time) & has_legacy_delivery
+    )
+
+    conn.execute(
+        user_pdfs_table.update()
+        .where(pdf.reminder_key.is_(None))
+        .values(reminder_key=new_key)
+    )
+    conn.exec_driver_sql(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ix_user_pdfs_reminder_key "
+        "ON user_pdfs (reminder_key)"
+    )
+    conn.execute(
+        user_pdfs_table.update()
+        .where(stale_marker)
+        .values(last_expiry_reminder_month=None, last_expiry_reminder_sent_at=None)
+    )
+    reminder_deliveries_table.create(conn, checkfirst=True)
+    legacy_deliveries = (
+        select(
+            legacy.period, pdf.reminder_key, legacy.pdf_id, legacy.recipient_type,
+            legacy.recipient_id, legacy.attempts, legacy.status, legacy.changed_at, legacy.run_id,
+        )
+        .select_from(legacy_reminder_deliveries_table.join(user_pdfs_table, pdf.id == legacy.pdf_id))
+        .where(original_upload)
+    )
+    # Den gamla tabellen bevaras även när leveransen saknar en säker intygsreferens.
+    conn.execute(
+        insert_deliveries.from_select(
+            (
+                "period", "certificate_key", "pdf_id", "recipient_type",
+                "recipient_id", "attempts", "status", "changed_at", "run_id",
+            ),
+            legacy_deliveries,
+        ).on_conflict_do_nothing()
     )
 
 
@@ -1768,6 +1848,7 @@ MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0027_admin_case_notes", _migration_0027_admin_case_notes),
     ("0028_admin_upload_receipts", _migration_0028_admin_upload_receipts),
     ("0029_admin_delivery_history", _migration_0029_admin_delivery_history),
+    ("0031_expiry_reminder_document_keys", _migration_0031_expiry_reminder_document_keys),
     ("0032_admin_upload_receipt_sqlite_unlink", _migration_0032_admin_upload_receipt_sqlite_unlink),
 ]
 

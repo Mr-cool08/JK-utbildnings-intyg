@@ -12,6 +12,7 @@ import os
 from typing import TypedDict
 
 from sqlalchemy import or_, select, update
+from sqlalchemy.engine import Row
 
 from config_loader import load_environment
 from course_categories import labels_for_slugs
@@ -54,6 +55,8 @@ class ReminderJobResult:
     suppressed_emails: int = 0
     skipped_changed: int = 0
     error_codes: tuple[str, ...] = ()
+    new_uncertain_emails: int = 0
+    previous_uncertain_emails: int = 0
 
     @property
     def had_failures(self) -> bool:
@@ -95,6 +98,17 @@ class ReminderPreview:
     page: int
     page_size: int
     manual_block_reason: str | None
+    confirmation_recipients: tuple[ReminderPreviewRecipient, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReminderCertificateDiagnostic:
+    certificate_id: int
+    display_name: str | None
+    expires_on: date | None
+    reason: str
+    recipients: tuple[ReminderPreviewRecipient, ...] = ()
+    recipient_count: int = 0
 
 
 class ReminderSelectionChanged(ValueError):
@@ -107,6 +121,7 @@ class ReminderConfigurationError(ValueError):
 
 @dataclass(frozen=True)
 class ReminderCertificate:
+    key: str
     owner_hash: str
     owner_name: str
     preview: ReminderPreviewCertificate
@@ -134,19 +149,19 @@ class ReminderRecipient:
     certificates: list[ReminderCertificate]
 
     def ready_certificates(
-        self, states: dict[tuple[int, str, int], DeliveryState],
+        self, states: dict[tuple[str, str, int], DeliveryState],
     ) -> list[ReminderCertificate]:
         if self.recipient_id is None or self.resolved_email is None:
             return []
         return [
             certificate for certificate in self.certificates
-            if self.state(certificate.preview.id, states) == "ready"
+            if self.state(certificate.key, states) == "ready"
         ]
 
-    def state(self, pdf_id: int, states: dict[tuple[int, str, int], DeliveryState]) -> str:
+    def state(self, certificate_key: str, states: dict[tuple[str, str, int], DeliveryState]) -> str:
         if self.resolved_email is None or self.recipient_id is None:
             return "unresolved"
-        entry = states.get((pdf_id, self.recipient_type, self.recipient_id))
+        entry = states.get((certificate_key, self.recipient_type, self.recipient_id))
         if not entry:
             return "ready"
         if entry.status == "failed":
@@ -155,10 +170,10 @@ class ReminderRecipient:
             return "uncertain"
         return entry.status
 
-    def attempts(self, pdf_id: int, states: dict[tuple[int, str, int], DeliveryState]) -> int:
+    def attempts(self, certificate_key: str, states: dict[tuple[str, str, int], DeliveryState]) -> int:
         if self.recipient_id is None:
             return 0
-        entry = states.get((pdf_id, self.recipient_type, self.recipient_id))
+        entry = states.get((certificate_key, self.recipient_type, self.recipient_id))
         return entry.attempts if entry else 0
 
 
@@ -170,7 +185,7 @@ class ReminderSelection:
     duplicate_guard_minutes: int
     rows_by_owner: dict[str, list]
     recipients: list[ReminderRecipient]
-    states: dict[tuple[int, str, int], DeliveryState]
+    states: dict[tuple[str, str, int], DeliveryState]
     skipped_current_month: int
     skipped_duplicate_guard: int
     invalid_email_references: dict[tuple[str, str], InvalidEmailReference]
@@ -777,6 +792,45 @@ def _send_admin_issue_report(
             )
 
 
+_CERTIFICATE_EXCLUSION_REASONS = {
+    "missing_date": "Intyget saknar utgångsdatum.",
+    "expired": "Intyget har redan gått ut.",
+    "outside_interval": "Intyget går ut på eller efter gränsdatumet.",
+    "inactive_owner": "Intyget saknar en aktiv ägare.",
+    "missing_key": "Intygets utskickshistorik behöver kompletteras.",
+    "current_month": "Intyget har redan påmints den här månaden.",
+    "duplicate_guard": "Intyget ligger ännu inom spärrintervallet för nyligen skickade påminnelser.",
+}
+
+
+def _certificate_exclusion(
+    row: Row,
+    today: date,
+    cutoff_date: date,
+    now: datetime,
+    duplicate_guard_window: timedelta,
+) -> str | None:
+    if row.expires_on is None:
+        return "missing_date"
+    if row.expires_on < today:
+        return "expired"
+    if row.expires_on >= cutoff_date:
+        return "outside_interval"
+    if row.user_id is None:
+        return "inactive_owner"
+    if not row.reminder_key:
+        return "missing_key"
+    if row.last_expiry_reminder_month == _current_reminder_month(today):
+        return "current_month"
+    if _was_recently_reminded(
+        row.last_expiry_reminder_sent_at,
+        now=now,
+        duplicate_guard_window=duplicate_guard_window,
+    ):
+        return "duplicate_guard"
+    return None
+
+
 def _fetch_expiring_certificate_rows(
     today: date,
     cutoff_date: date,
@@ -785,10 +839,10 @@ def _fetch_expiring_certificate_rows(
     duplicate_guard_window: timedelta,
     pdf_ids: tuple[int, ...] | None = None,
 ) -> tuple[list, int, int]:
-    current_month = _current_reminder_month(today)
     query = (
         select(
             user_pdfs_table.c.id,
+            user_pdfs_table.c.reminder_key,
             user_pdfs_table.c.personnummer,
             user_pdfs_table.c.filename,
             user_pdfs_table.c.categories,
@@ -809,6 +863,7 @@ def _fetch_expiring_certificate_rows(
             )
         )
         .where(
+            user_pdfs_table.c.reminder_key.is_not(None),
             user_pdfs_table.c.expires_on.is_not(None),
             user_pdfs_table.c.expires_on >= today,
             user_pdfs_table.c.expires_on < cutoff_date,
@@ -828,21 +883,13 @@ def _fetch_expiring_certificate_rows(
     skipped_current_month = 0
     skipped_duplicate_guard = 0
     for row in rows:
-        # Skicka aldrig påminnelser för intyg som redan har gått ut,
-        # även om en rad av någon anledning skulle slinka igenom SQL-filtret.
-        if row.expires_on is None or row.expires_on < today:
-            continue
-        if row.last_expiry_reminder_month == current_month:
+        reason = _certificate_exclusion(row, today, cutoff_date, now, duplicate_guard_window)
+        if reason == "current_month":
             skipped_current_month += 1
-            continue
-        if _was_recently_reminded(
-            row.last_expiry_reminder_sent_at,
-            now=now,
-            duplicate_guard_window=duplicate_guard_window,
-        ):
+        elif reason == "duplicate_guard":
             skipped_duplicate_guard += 1
-            continue
-        eligible_rows.append(row)
+        elif reason is None:
+            eligible_rows.append(row)
     return eligible_rows, skipped_current_month, skipped_duplicate_guard
 
 
@@ -980,22 +1027,22 @@ def _sort_supervisor_user_groups(
 
 
 def _update_last_reminder_month(
-    pdf_ids: list[int],
+    certificate_keys: list[str],
     current_month: str,
     sent_at: datetime,
 ) -> int:
-    if not pdf_ids:
+    if not certificate_keys:
         return 0
 
     updated_count = 0
     chunk_size = 500
     with get_engine().begin() as conn:
-        for index in range(0, len(pdf_ids), chunk_size):
-            chunk = pdf_ids[index : index + chunk_size]
+        for index in range(0, len(certificate_keys), chunk_size):
+            chunk = certificate_keys[index : index + chunk_size]
             result = conn.execute(
                 update(user_pdfs_table)
                 .where(
-                    user_pdfs_table.c.id.in_(tuple(chunk)),
+                    user_pdfs_table.c.reminder_key.in_(chunk),
                     or_(
                         user_pdfs_table.c.last_expiry_reminder_month.is_(None),
                         user_pdfs_table.c.last_expiry_reminder_month < current_month,
@@ -1052,6 +1099,7 @@ def _build_reminder_selection(
 
     for row in expiring_rows:
         certificate = ReminderCertificate(
+            key=row.reminder_key,
             owner_hash=row.personnummer,
             owner_name=row.username,
             preview=ReminderPreviewCertificate(
@@ -1099,7 +1147,7 @@ def _build_reminder_selection(
 
     states = load_delivery_states(
         _current_reminder_month(today),
-        [row.id for row in expiring_rows],
+        [row.reminder_key for row in expiring_rows],
         earliest_recent=now - duplicate_guard_window,
     )
     return ReminderSelection(
@@ -1112,22 +1160,24 @@ def _build_reminder_selection(
 
 def _manual_confirmation(
     selection: ReminderSelection, key: str | bytes,
-) -> tuple[str | None, str | None]:
+) -> tuple[str | None, str | None, tuple[ReminderPreviewRecipient, ...]]:
     ready = [
         (recipient, certificates)
         for recipient in selection.recipients
         if (certificates := recipient.ready_certificates(selection.states))
     ]
     if email_service.should_disable_email_sending():
-        return None, "E-postutskick är avstängda i driftmiljön."
+        return None, "E-postutskick är avstängda i driftmiljön.", ()
     if not ready:
-        return None, "Det finns inga påminnelser som kan skickas nu."
+        return None, "Det finns inga påminnelser som kan skickas nu.", ()
     if (
         len(ready) > MAX_MANUAL_RECIPIENTS
         or sum(len(certificates) for _, certificates in ready) > MAX_MANUAL_CERTIFICATES
     ):
-        return None, (
-            "Urvalet är för stort för manuell körning. Det ordinarie jobbet hanterar urvalet."
+        return (
+            None,
+            "Urvalet är för stort för manuell körning. Det ordinarie jobbet hanterar urvalet.",
+            (),
         )
     payload = [
         selection.today.isoformat(),
@@ -1141,9 +1191,9 @@ def _manual_confirmation(
                 recipient.recipient_name,
                 tuple(sorted(
                     (
-                        item.preview.id, item.preview.expires_on,
+                        item.key, item.preview.id, item.preview.expires_on,
                         item.preview.display_name, item.owner_name,
-                        recipient.attempts(item.preview.id, selection.states),
+                        recipient.attempts(item.key, selection.states),
                     )
                     for item in certificates
                 )),
@@ -1156,23 +1206,37 @@ def _manual_confirmation(
         json.dumps(payload, ensure_ascii=False).encode(),
         "sha256",
     ).hexdigest()
-    return confirmation, None
+    confirmation_recipients = tuple(
+        ReminderPreviewRecipient(
+            recipient.recipient_type,
+            mask_email(recipient.resolved_email) if recipient.resolved_email else None,
+            tuple(item.preview for item in certificates),
+            len(certificates),
+            "ready",
+        )
+        for recipient, certificates in ready
+    )
+    return confirmation, None, confirmation_recipients
 
 
 def _preview_recipient(
-    recipient: ReminderRecipient, states: dict[tuple[int, str, int], DeliveryState],
+    recipient: ReminderRecipient, states: dict[tuple[str, str, int], DeliveryState],
 ) -> ReminderPreviewRecipient:
     certificates = tuple(
-        replace(item.preview, status=recipient.state(item.preview.id, states))
+        replace(item.preview, status=recipient.state(item.key, states))
         for item in recipient.certificates[:30]
     )
-    statuses = {recipient.state(item.preview.id, states) for item in recipient.certificates}
+    statuses = {recipient.state(item.key, states) for item in recipient.certificates}
+    if len(statuses) == 1:
+        status = next(iter(statuses))
+    else:
+        status = "partial" if "ready" in statuses else "blocked"
     return ReminderPreviewRecipient(
         recipient.recipient_type,
         mask_email(recipient.resolved_email) if recipient.resolved_email else None,
         certificates,
         len(recipient.certificates),
-        next(iter(statuses)) if len(statuses) == 1 else "partial",
+        status,
     )
 
 
@@ -1200,7 +1264,9 @@ def preview_expiry_reminder_job(
         reminder_months=_get_reminder_months(),
         duplicate_guard_minutes=_get_duplicate_guard_minutes(),
     )
-    confirmation, block_reason = _manual_confirmation(selection, confirmation_key)
+    confirmation, block_reason, confirmation_recipients = _manual_confirmation(
+        selection, confirmation_key,
+    )
     start = (page - 1) * page_size
     return ReminderPreview(
         True, sending_enabled, selection.reminder_months, selection.cutoff_date,
@@ -1210,7 +1276,71 @@ def preview_expiry_reminder_job(
             _preview_recipient(recipient, selection.states)
             for recipient in selection.recipients[start : start + page_size]
         ),
-        confirmation, page, page_size, block_reason,
+        confirmation, page, page_size, block_reason, confirmation_recipients,
+    )
+
+
+def diagnose_expiry_reminder_certificate(
+    certificate_id: int, *, today: date | None = None, now: datetime | None = None,
+) -> ReminderCertificateDiagnostic:
+    pdf = user_pdfs_table.c
+    user = users_table.c
+    with get_engine().connect() as conn:
+        row = conn.execute(
+            select(
+                pdf.filename,
+                pdf.categories,
+                pdf.expires_on,
+                pdf.reminder_key,
+                pdf.last_expiry_reminder_month,
+                pdf.last_expiry_reminder_sent_at,
+                user.id.label("user_id"),
+            )
+            .select_from(user_pdfs_table.outerjoin(users_table, pdf.personnummer == user.personnummer))
+            .where(pdf.id == certificate_id)
+        ).one_or_none()
+    if row is None:
+        return ReminderCertificateDiagnostic(certificate_id, None, None, "Intyget hittades inte.")
+
+    display_name = _certificate_display_name(row.filename, row.categories)
+    if not _reminders_enabled():
+        return ReminderCertificateDiagnostic(
+            certificate_id, display_name, row.expires_on,
+            "Utgångspåminnelser är avstängda i driftmiljön.",
+        )
+
+    today = today or date.today()
+    now = now or datetime.now(timezone.utc)
+    months = _get_reminder_months()
+    guard_minutes = _get_duplicate_guard_minutes()
+    exclusion = _certificate_exclusion(
+        row, today, _add_months_to_date(today, months), now, timedelta(minutes=guard_minutes),
+    )
+    if exclusion is not None:
+        return ReminderCertificateDiagnostic(
+            certificate_id, display_name, row.expires_on, _CERTIFICATE_EXCLUSION_REASONS[exclusion],
+        )
+
+    selection = _build_reminder_selection(
+        today=today, now=now, reminder_months=months,
+        duplicate_guard_minutes=guard_minutes, pdf_ids=(certificate_id,),
+    )
+    recipients = [
+        recipient for recipient in selection.recipients
+        if any(certificate.key == row.reminder_key for certificate in recipient.certificates)
+    ]
+    if not recipients:
+        reason = "Intygets urval har ändrats. Läs in sidan och kontrollera igen."
+    elif email_service.should_disable_email_sending():
+        reason = "Intyget ingår i urvalet. E-postutskick är avstängda i driftmiljön."
+    elif any(recipient.ready_certificates(selection.states) for recipient in recipients):
+        reason = "Intyget ingår i urvalet och har minst en mottagare som kan få en påminnelse."
+    else:
+        reason = "Ingen mottagare kan få ett nytt utskick nu. Se orsaken per mottagare."
+    return ReminderCertificateDiagnostic(
+        certificate_id, display_name, row.expires_on, reason,
+        tuple(_preview_recipient(recipient, selection.states) for recipient in recipients[:30]),
+        len(recipients),
     )
 
 
@@ -1319,6 +1449,7 @@ def _execute_reminder_selection(
     sent_emails = {"private": 0, "supervisor": 0}
     unresolved = {"private": 0, "supervisor": 0}
     failed = uncertain = exhausted = skipped_concurrent = suppressed = skipped_changed = 0
+    new_uncertain = previous_uncertain = 0
 
     _log_invalid_email_references(selection.invalid_email_references)
     for recipient in selection.recipients:
@@ -1328,23 +1459,23 @@ def _execute_reminder_selection(
                 admin_issues.append(_recipient_issue(selection, recipient))
             continue
         prior_states = {
-            recipient.state(item.preview.id, selection.states)
+            recipient.state(item.key, selection.states)
             for item in recipient.certificates
         }
         if "exhausted" in prior_states:
             exhausted += 1
         if "uncertain" in prior_states:
+            previous_uncertain += 1
             uncertain += 1
-            error_codes.add("smtp_osakert")
         certificates = recipient.ready_certificates(selection.states)
         if not certificates:
             continue
-        expected_attempts = {
-            item.preview.id: recipient.attempts(item.preview.id, selection.states)
+        expected_certificates = {
+            item.key: (item.preview.id, recipient.attempts(item.key, selection.states))
             for item in certificates
         }
         if not claim_deliveries(
-            period, expected_attempts, recipient.recipient_type, recipient.recipient_id, run_id, now,
+            period, expected_certificates, recipient.recipient_type, recipient.recipient_id, run_id, now,
             guard_since=guard_since,
         ):
             skipped_concurrent += 1
@@ -1362,8 +1493,10 @@ def _execute_reminder_selection(
             status = "failed" if code in _RETRYABLE_DELIVERY_CODES else "uncertain"
             error_codes.add(code if status == "failed" else "smtp_osakert")
             failed += 1
-            if status == "uncertain" and "uncertain" not in prior_states:
-                uncertain += 1
+            if status == "uncertain":
+                new_uncertain += 1
+                if "uncertain" not in prior_states:
+                    uncertain += 1
             if not manual:
                 admin_issues.append(_recipient_issue(
                     selection, recipient,
@@ -1385,18 +1518,18 @@ def _execute_reminder_selection(
 
     # Reload claims because another process can complete other recipients of
     # these same certificates while our run is active.
-    ids = list({
-        item.preview.id for recipient in selection.recipients for item in recipient.certificates
+    keys = list({
+        item.key for recipient in selection.recipients for item in recipient.certificates
     })
-    final_states = load_delivery_states(period, ids, earliest_recent=now)
-    incomplete_ids = {
-        item.preview.id
+    final_states = load_delivery_states(period, keys, earliest_recent=now)
+    incomplete_keys = {
+        item.key
         for recipient in selection.recipients
         for item in recipient.certificates
-        if recipient.state(item.preview.id, final_states) != "accepted"
+        if recipient.state(item.key, final_states) != "accepted"
     }
     updated = _update_last_reminder_month(
-        [pdf_id for pdf_id in ids if pdf_id not in incomplete_ids], period, now,
+        [key for key in keys if key not in incomplete_keys], period, now,
     )
     if not manual:
         _send_admin_issue_report(
@@ -1409,6 +1542,8 @@ def _execute_reminder_selection(
         unresolved["private"], unresolved["supervisor"], selection.skipped_duplicate_guard,
         uncertain, exhausted, skipped_concurrent, suppressed, skipped_changed,
         tuple(sorted(error_codes)),
+        new_uncertain_emails=new_uncertain,
+        previous_uncertain_emails=previous_uncertain,
     )
 
 
@@ -1448,7 +1583,7 @@ def run_expiry_reminder_job(
         if run_id is None:
             if confirmation_key is None or expected_confirmation is None:
                 raise ReminderSelectionChanged("Förhandsgranska urvalet innan du kör utskicket.")
-            confirmation, _ = _manual_confirmation(selection, confirmation_key)
+            confirmation, _, _ = _manual_confirmation(selection, confirmation_key)
             if confirmation is None or not hmac.compare_digest(
                 confirmation.encode(), expected_confirmation.encode(),
             ):

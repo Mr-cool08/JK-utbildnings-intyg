@@ -2,8 +2,11 @@
 {% block title %}Utgångspåminnelser{% endblock %}
 
 {% macro run_counts(outcome) %}
-{% set failed_count = outcome.failed_emails - outcome.uncertain_emails %}
-{% set problem_count = outcome.failed_emails + outcome.unresolved_private_recipients + outcome.unresolved_supervisor_recipients + outcome.exhausted_recipients %}
+{% set separate_uncertainty = outcome.new_uncertain_emails is defined and outcome.previous_uncertain_emails is defined %}
+{% set new_uncertain = outcome.new_uncertain_emails|default(0) %}
+{% set previous_uncertain = outcome.previous_uncertain_emails|default(0) %}
+{% set legacy_uncertain = outcome.uncertain_emails|default(0) if not separate_uncertainty else 0 %}
+{% set failed_count = outcome.failed_emails - new_uncertain %}
 {% set changed_count = outcome.skipped_changed|default(0) %}
 <dl class="facts">
     <div>
@@ -20,13 +23,22 @@
         <dd>{{ outcome.skipped_current_month }} intyg påminda denna månad och {{ outcome.skipped_duplicate_guard }} skyddade utskick</dd>
     </div>
     {% endif %}
-    {% if problem_count or outcome.skipped_concurrent or outcome.suppressed_emails or changed_count %}
+    {% if failed_count or new_uncertain or previous_uncertain or legacy_uncertain
+          or outcome.unresolved_private_recipients or outcome.unresolved_supervisor_recipients
+          or outcome.exhausted_recipients or outcome.skipped_concurrent or outcome.suppressed_emails
+          or changed_count %}
     <div>
         <dt>Övriga utfall</dt>
         <dd>
             <ul>
-                {% if failed_count > 0 %}<li>{{ failed_count }} misslyckade utskick</li>{% endif %}
-                {% if outcome.uncertain_emails %}<li>{{ outcome.uncertain_emails }} utskick med osäkert utfall</li>{% endif %}
+                {% if separate_uncertainty %}
+                    {% if failed_count > 0 %}<li>{{ failed_count }} utskicksförsök misslyckades under körningen</li>{% endif %}
+                    {% if new_uncertain %}<li>{{ new_uncertain }} utskicksförsök fick osäkert utfall under körningen</li>{% endif %}
+                    {% if previous_uncertain %}<li>{{ previous_uncertain }} mottagare hade redan utskick med osäkert utfall</li>{% endif %}
+                {% else %}
+                    {% if failed_count %}<li>{{ failed_count }} utskicksförsök misslyckades eller fick osäkert utfall under körningen</li>{% endif %}
+                    {% if legacy_uncertain %}<li>{{ legacy_uncertain }} mottagare hade osäkert utfall från den här eller en tidigare körning</li>{% endif %}
+                {% endif %}
                 {% if outcome.unresolved_private_recipients %}<li>{{ outcome.unresolved_private_recipients }} privatmottagare saknade användbar adress</li>{% endif %}
                 {% if outcome.unresolved_supervisor_recipients %}<li>{{ outcome.unresolved_supervisor_recipients }} företagsmottagare saknade användbar adress</li>{% endif %}
                 {% if outcome.exhausted_recipients %}<li>{{ outcome.exhausted_recipients }} mottagare hade nått gränsen för utskicksförsök</li>{% endif %}
@@ -42,7 +54,7 @@
 
 {% macro run_errors(error_codes) %}
 {% set explanations = {
-    'smtp_osakert': 'Kontakten med e-postservern bröts under utskicket. Utfallet är osäkert.',
+    'smtp_osakert': 'E-postserverns besked saknas. Ett meddelande kan ha accepterats.',
     'smtp_konfigurationsfel': 'E-posttjänstens inställningar eller inloggning behöver kontrolleras.',
     'smtp_mottagare_avvisad': 'E-postservern avvisade mottagaren.',
     'smtp_utskicksfel': 'E-postservern avvisade utskicket.',
@@ -60,11 +72,52 @@
 {% endif %}
 {% endmacro %}
 
+{% macro recipient_table(recipients, heading, labels, show_status=true) %}
+<div class="table-region" tabindex="0" role="region" aria-labelledby="{{ heading }}">
+    <table>
+        <thead>
+            <tr>
+                <th scope="col">Aktuell mottagare</th>
+                <th scope="col">Intyg och utgångsdatum</th>
+                {% if show_status %}<th scope="col">Status</th>{% endif %}
+            </tr>
+        </thead>
+        <tbody>
+            {% for recipient in recipients %}
+            <tr>
+                <th scope="row">
+                    {{ recipient.masked_email or 'Aktuell adress saknas' }}<br>
+                    <small>{{ 'Företagskonto' if recipient.recipient_type == 'supervisor' else 'Privatkonto' }}</small>
+                </th>
+                <td>
+                    <ul>
+                        {% for certificate in recipient.certificates %}
+                        <li>
+                            {{ certificate.display_name }} · <time datetime="{{ certificate.expires_on }}">{{ certificate.expires_on }}</time>
+                            <small>(intyg {{ certificate.id }}){% if show_status and recipient.status in ('partial', 'blocked') %} · {{ labels.get(certificate.status, 'Okänt') }}{% endif %}</small>
+                        </li>
+                        {% endfor %}
+                    </ul>
+                    {% if recipient.certificate_count > recipient.certificates|length %}
+                    <small>Visar {{ recipient.certificates|length }} av {{ recipient.certificate_count }} intyg.</small>
+                    {% endif %}
+                </td>
+                {% if show_status %}
+                <td><span class="status{% if recipient.status == 'ready' %} status-active{% endif %}">{{ labels.get(recipient.status, 'Okänt') }}</span></td>
+                {% endif %}
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% endmacro %}
+
 {% block content %}
 {% set run_labels = {'started': 'Startad', 'complete': 'Slutförd', 'partial': 'Slutförd med avvikelser', 'failed': 'Misslyckad'} %}
 {% set recipient_labels = {
     'ready': 'Klar för utskick',
     'partial': 'Delar av urvalet kan skickas',
+    'blocked': 'Inget intyg kan skickas nu',
     'unresolved': 'Användbar e-postadress saknas',
     'uncertain': 'Tidigare försök har osäkert utfall',
     'accepted': 'Redan accepterat av e-postservern',
@@ -87,9 +140,12 @@
 {% if error %}<p class="notice notice-error" role="alert">{{ error }}</p>{% endif %}
 
 {% if result %}
+{% set has_deviations = result.had_failures or result.unresolved_private_recipients
+    or result.unresolved_supervisor_recipients or result.skipped_concurrent
+    or result.suppressed_emails or result.skipped_changed %}
 <section class="panel" aria-labelledby="manual-reminder-result-heading">
     <h2 id="manual-reminder-result-heading">Resultat av manuell körning</h2>
-    <p class="notice{% if result.had_failures %} notice-warning{% endif %}" role="status">{{ 'Körningen är klar med avvikelser.' if result.had_failures else 'Körningen är klar.' }}</p>
+    <p class="notice{% if has_deviations %} notice-warning{% endif %}" role="status">{{ 'Körningen är klar med avvikelser.' if has_deviations else 'Körningen är klar.' }}</p>
     {{ run_counts(result) }}
     {{ run_errors(result.error_codes|default(())) }}
 </section>
@@ -127,6 +183,31 @@
     {% endif %}
 </section>
 
+<section class="panel" aria-labelledby="reminder-diagnostic-heading">
+    <h2 id="reminder-diagnostic-heading">Kontrollera ett intyg</h2>
+    <form method="get" action="{{ url_for('admin_work.reminders') }}" class="admin-filters">
+        <label for="reminder-certificate-id">
+            Intygs-ID
+            <input id="reminder-certificate-id" name="certificate_id" type="number" inputmode="numeric"
+                min="1" max="2147483647" step="1" value="{{ certificate_id|default('', true) }}" required>
+        </label>
+        <button class="button secondary" type="submit">Visa påminnelsestatus</button>
+    </form>
+    {% if diagnostic %}
+    <h3>Intyg {{ diagnostic.certificate_id }}{% if diagnostic.display_name %} · {{ diagnostic.display_name }}{% endif %}</h3>
+    {% if diagnostic.expires_on %}
+    <p>Utgångsdatum <time datetime="{{ diagnostic.expires_on.isoformat() }}">{{ diagnostic.expires_on.isoformat() }}</time></p>
+    {% endif %}
+    <p class="notice" role="status">{{ diagnostic.reason }}</p>
+    {% if diagnostic.recipients %}
+    {{ recipient_table(diagnostic.recipients, 'reminder-diagnostic-heading', recipient_labels) }}
+    {% if diagnostic.recipient_count|default(diagnostic.recipients|length) > diagnostic.recipients|length %}
+    <p>Visar {{ diagnostic.recipients|length }} av {{ diagnostic.recipient_count }} mottagare.</p>
+    {% endif %}
+    {% endif %}
+    {% endif %}
+</section>
+
 <section class="panel" aria-labelledby="reminder-preview-heading">
     <h2 id="reminder-preview-heading">Förhandsgranskning</h2>
     <p>Urvalet använder ordinarie mottagarregler, påminnelseintervall och dublettskydd.</p>
@@ -139,7 +220,7 @@
         </div>
         {% endif %}
         <div>
-            <dt>Intyg med utgångsdatum till och med</dt>
+            <dt>Utgångsdatum före</dt>
             <dd>{{ preview.cutoff_date.isoformat() }}</dd>
         </div>
         <div>
@@ -162,41 +243,7 @@
     {% endif %}
 
     {% if preview.recipients %}
-    <div class="table-region" tabindex="0" role="region" aria-labelledby="reminder-preview-heading">
-        <table>
-            <thead>
-                <tr>
-                    <th scope="col">Aktuell mottagare</th>
-                    <th scope="col">Intyg och utgångsdatum</th>
-                    <th scope="col">Status</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for recipient in preview.recipients %}
-                <tr>
-                    <th scope="row">
-                        {{ recipient.masked_email or 'Aktuell adress saknas' }}<br>
-                        <small>{{ 'Företagskonto' if recipient.recipient_type == 'supervisor' else 'Privatkonto' }}</small>
-                    </th>
-                    <td>
-                        <ul>
-                            {% for certificate in recipient.certificates %}
-                            <li>
-                                {{ certificate.display_name }} · <time datetime="{{ certificate.expires_on }}">{{ certificate.expires_on }}</time>
-                                <small>(intyg {{ certificate.id }}){% if recipient.status == 'partial' %} · {{ recipient_labels.get(certificate.status, 'Okänd') }}{% endif %}</small>
-                            </li>
-                            {% endfor %}
-                        </ul>
-                        {% if recipient.certificate_count > recipient.certificates|length %}
-                        <small>Visar {{ recipient.certificates|length }} av {{ recipient.certificate_count }} intyg.</small>
-                        {% endif %}
-                    </td>
-                    <td><span class="status{% if recipient.status == 'ready' %} status-active{% endif %}">{{ recipient_labels.get(recipient.status, 'Okänd') }}</span></td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
-    </div>
+    {{ recipient_table(preview.recipients, 'reminder-preview-heading', recipient_labels) }}
     {% elif preview.enabled and preview.cutoff_date %}
     <p class="empty-state">Inga mottagare omfattas av förhandsgranskningen.</p>
     {% endif %}
@@ -204,22 +251,29 @@
     {% set total_pages = ((preview.total_recipients + preview.page_size - 1) // preview.page_size) %}
     {% if total_pages > 1 %}
     <nav class="pagination" aria-label="Förhandsgranskningens sidor">
-        {% if preview.page > 1 %}<a href="{{ url_for('admin_work.reminders', page=preview.page-1) }}" rel="prev">Föregående sida</a>{% endif %}
+        {% if preview.page > 1 %}<a href="{{ url_for('admin_work.reminders', page=preview.page-1, certificate_id=certificate_id|default(none, true)) }}" rel="prev">Föregående sida</a>{% endif %}
         <span>Sida {{ preview.page }} av {{ total_pages }}</span>
-        {% if preview.page < total_pages %}<a href="{{ url_for('admin_work.reminders', page=preview.page+1) }}" rel="next">Nästa sida</a>{% endif %}
+        {% if preview.page < total_pages %}<a href="{{ url_for('admin_work.reminders', page=preview.page+1, certificate_id=certificate_id|default(none, true)) }}" rel="next">Nästa sida</a>{% endif %}
     </nav>
     {% endif %}
 
     {% if preview.manual_block_reason %}
     <p class="notice notice-warning">{{ preview.manual_block_reason }}</p>
-    {% elif preview.confirmation %}
-    <form method="post" action="{{ url_for('admin_work.reminders_run') }}">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="hidden" name="confirmation" value="{{ preview.confirmation }}">
-        <p id="manual-reminder-help">Starta en manuell körning för hela förhandsgranskningens urval. Jobbet kontrollerar urvalet igen innan det skickar påminnelser.</p>
-        <button class="button" type="submit" aria-describedby="manual-reminder-help">Bekräfta manuell körning</button>
-    </form>
     {% endif %}
 </section>
+
+{% if preview.confirmation and preview.confirmation_recipients %}
+<section class="panel" aria-labelledby="reminder-confirmation-heading">
+    <h2 id="reminder-confirmation-heading">Utskick vid manuell körning</h2>
+    <p>Granska alla mottagare och intyg nedan innan du bekräftar körningen.</p>
+    {{ recipient_table(preview.confirmation_recipients, 'reminder-confirmation-heading', recipient_labels, show_status=false) }}
+    <form method="post" action="{{ url_for('admin_work.reminders_run', certificate_id=certificate_id|default(none, true)) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="confirmation" value="{{ preview.confirmation }}">
+        <p id="manual-reminder-help">Vid bekräftelse kontrollerar jobbet urvalet igen innan det skickar påminnelserna.</p>
+        <button class="button" type="submit" aria-describedby="manual-reminder-help">Bekräfta manuell körning</button>
+    </form>
+</section>
+{% endif %}
 {% endblock %}
 {# Copyright (c) Liam Suorsa and Mika Suorsa #}

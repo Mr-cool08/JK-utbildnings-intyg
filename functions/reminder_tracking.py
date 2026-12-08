@@ -28,7 +28,7 @@ reminder_runs_table = Table(
     Column("result", JSON),
 )
 
-reminder_deliveries_table = Table(
+legacy_reminder_deliveries_table = Table(
     "certificate_expiry_reminder_deliveries",
     metadata,
     Column("period", String(7), primary_key=True),
@@ -41,6 +41,23 @@ reminder_deliveries_table = Table(
     Column("run_id", Integer, nullable=False),
     Index("ix_expiry_reminder_deliveries_pdf_id", "pdf_id"),
     Index("ix_expiry_reminder_deliveries_run_id", "run_id"),
+)
+
+
+reminder_deliveries_table = Table(
+    "certificate_expiry_reminder_document_deliveries",
+    metadata,
+    Column("period", String(7), primary_key=True),
+    Column("certificate_key", String(32), primary_key=True),
+    Column("pdf_id", Integer, nullable=False),
+    Column("recipient_type", String(12), primary_key=True),
+    Column("recipient_id", Integer, primary_key=True),
+    Column("attempts", Integer, nullable=False),
+    Column("status", String(20), nullable=False),
+    Column("changed_at", DateTime(timezone=True), nullable=False),
+    Column("run_id", Integer, nullable=False),
+    Index("ix_expiry_reminder_document_deliveries_key", "certificate_key"),
+    Index("ix_expiry_reminder_document_deliveries_run", "run_id"),
 )
 
 
@@ -97,22 +114,22 @@ def finish_expiry_reminder_run(
 
 def load_delivery_states(
     period: str,
-    pdf_ids: list[int],
+    certificate_keys: list[str],
     *,
     earliest_recent: datetime,
-) -> dict[tuple[int, str, int], DeliveryState]:
+) -> dict[tuple[str, str, int], DeliveryState]:
     delivery = reminder_deliveries_table.c
-    states: dict[tuple[int, str, int], DeliveryState] = {}
+    states: dict[tuple[str, str, int], DeliveryState] = {}
     with get_engine().connect() as conn:
-        for offset in range(0, len(pdf_ids), 500):
+        for offset in range(0, len(certificate_keys), 500):
             rows = conn.execute(
                 select(reminder_deliveries_table).where(
-                    delivery.pdf_id.in_(pdf_ids[offset : offset + 500]),
+                    delivery.certificate_key.in_(certificate_keys[offset : offset + 500]),
                     or_(delivery.period == period, delivery.changed_at > earliest_recent),
                 )
             )
             for row in rows:
-                key = (row.pdf_id, row.recipient_type, row.recipient_id)
+                key = (row.certificate_key, row.recipient_type, row.recipient_id)
                 if row.period == period:
                     states[key] = DeliveryState(row.status, row.attempts)
                 elif row.status in ("accepted", "sending", "uncertain"):
@@ -128,7 +145,7 @@ class _DeliveryAlreadyClaimed(Exception):
 
 def claim_deliveries(
     period: str,
-    expected_attempts: dict[int, int],
+    expected_certificates: dict[str, tuple[int, int]],
     recipient_type: str,
     recipient_id: int,
     run_id: int,
@@ -139,6 +156,8 @@ def claim_deliveries(
     delivery = reminder_deliveries_table.c
     try:
         with get_engine().begin() as conn:
+            if conn.dialect.name == "sqlite":
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
             dialect_insert = (
                 postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
             )
@@ -146,7 +165,7 @@ def claim_deliveries(
             claim = insert_claim.on_conflict_do_update(
                 index_elements=[
                     delivery.period,
-                    delivery.pdf_id,
+                    delivery.certificate_key,
                     delivery.recipient_type,
                     delivery.recipient_id,
                 ],
@@ -162,42 +181,47 @@ def claim_deliveries(
                     & (delivery.attempts + 1 == insert_claim.excluded.attempts)
                 ),
             )
-            ordered_ids = sorted(expected_attempts)
-            for offset in range(0, len(ordered_ids), 100):
-                ids = ordered_ids[offset : offset + 100]
-                if guard_since is not None and conn.dialect.name == "postgresql":
-                    # Serialize adjacent periods on the same certificate. SQLite
-                    # serializes writers before the conflict check below.
-                    pdf_id = user_pdfs_table.c.id
-                    conn.execute(
-                        select(pdf_id).where(pdf_id.in_(ids)).order_by(pdf_id).with_for_update()
-                    ).all()
+            ordered_keys = sorted(expected_certificates, key=lambda key: expected_certificates[key][0])
+            pdf = user_pdfs_table.c
+            for offset in range(0, len(ordered_keys), 100):
+                keys = ordered_keys[offset : offset + 100]
+                expected_pairs = {(expected_certificates[key][0], key) for key in keys}
+                # Lås intygen i samma ordning före anspråket, även över periodgränsen.
+                actual_pairs = set(conn.execute(
+                    select(pdf.id, pdf.reminder_key)
+                    .where(pdf.id.in_([pdf_id for pdf_id, _key in expected_pairs]))
+                    .order_by(pdf.id)
+                    .with_for_update()
+                ))
+                if actual_pairs != expected_pairs:
+                    raise _DeliveryAlreadyClaimed
                 rows = conn.execute(
                     claim.values(
                         [
                             {
                                 "period": period,
-                                "pdf_id": pdf_id,
+                                "pdf_id": expected_certificates[key][0],
+                                "certificate_key": key,
                                 "recipient_type": recipient_type,
                                 "recipient_id": recipient_id,
-                                "attempts": expected_attempts[pdf_id] + 1,
+                                "attempts": expected_certificates[key][1] + 1,
                                 "status": "sending",
                                 "changed_at": now,
                                 "run_id": run_id,
                             }
-                            for pdf_id in ids
+                            for key in keys
                         ]
-                    ).returning(delivery.pdf_id)
+                    ).returning(delivery.certificate_key)
                 ).all()
-                if len(rows) != len(ids):
+                if len(rows) != len(keys):
                     # Roll back the entire batch to keep the confirmed group intact.
                     raise _DeliveryAlreadyClaimed
                 if (
                     guard_since is not None
                     and conn.execute(
-                        select(delivery.pdf_id)
+                        select(delivery.certificate_key)
                         .where(
-                            delivery.pdf_id.in_(ids),
+                            delivery.certificate_key.in_(keys),
                             delivery.period != period,
                             delivery.recipient_type == recipient_type,
                             delivery.recipient_id == recipient_id,
