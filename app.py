@@ -1274,7 +1274,12 @@ def supervisor_link_request_route():
         flash("Personnumret är ogiltigt.", "error")
         return redirect(url_for("supervisor_dashboard"))
 
-    success, reason = functions.create_supervisor_link_request(email_hash, normalized)
+    success, reason = functions.create_supervisor_link_request(
+        email_hash,
+        normalized,
+        supervisor_id=g.supervisor_credential.id,
+        supervisor_password_hash=g.supervisor_credential.password_hash,
+    )
     if success:
         flash("Kopplingsförfrågan har skickats.", "success")
     elif reason == "missing_user":
@@ -1595,7 +1600,12 @@ def supervisor_remove_connection_route(person_hash: str):
         flash("Formuläret är inte längre giltigt. Ladda om sidan och försök igen.", "error")
         return redirect(redirect_target)
 
-    if functions.supervisor_remove_connection(email_hash, person_hash):
+    if functions.supervisor_remove_connection(
+        email_hash,
+        person_hash,
+        supervisor_id=g.supervisor_credential.id,
+        supervisor_password_hash=g.supervisor_credential.password_hash,
+    ):
         logger.info(
             "Handledare %s tog bort åtkomst till %s",
             mask_email_reference(email_hash),

@@ -16,6 +16,7 @@ from flask import (
     stream_with_context,
     url_for,
 )
+from itsdangerous import BadData, URLSafeTimedSerializer
 from sqlalchemy import select
 
 from functions import outbound_mail
@@ -87,6 +88,7 @@ _NAVIGATION = {
     "person_lookup": "admin_accounts",
     "companies": "admin_company_accounts",
     "company": "admin_company_accounts",
+    "company_move": "admin_company_accounts",
     "company_new": "admin_company_accounts",
     "billing": "admin_invoicing",
 }
@@ -536,6 +538,58 @@ def _company_detail(company_id: int, **context: Any) -> str:
     )
 
 
+def _move_signer() -> URLSafeTimedSerializer:
+    return URLSafeTimedSerializer(current_app.secret_key, salt="admin-foretagskoppling-flytt")
+
+
+def _preview_company_move(company_id: int) -> str:
+    connection_id = _form_id("connection_id")
+    target_id = _form_id("target_company_id")
+    people_page, requests_page = _page("people_page"), _page("requests_page")
+    company = companies.get_company(
+        company_id, people_page=people_page, requests_page=requests_page, per_page=PAGE_SIZE,
+    )
+    if company is None:
+        abort(404)
+    connection = next(
+        (row for row in company["connections"] if row["id"] == connection_id), None
+    )
+    if connection is None or connection["version"] != request.form.get("connection_version"):
+        raise companies.CompanyError("Kopplingen har ändrats. Öppna den igen.", 409)
+
+    destination = companies.get_connection_destination(target_id)
+    if connection["login_id"] == destination["login_id"]:
+        raise _FormError("Välj ett företag med en annan portalinloggning.")
+    confirmation = _move_signer().dumps({
+        "actor": actor_id(),
+        "company": company_id,
+        "connection_id": connection_id,
+        "connection_version": connection["version"],
+        "target_company_id": destination["company_id"],
+        "target_login_id": destination["login_id"],
+        "target_login_version": destination["login_version"],
+    })
+    return _render(
+        "company_move", item=company, connection=connection, destination=destination,
+        confirmation=confirmation, state=_list_state("companies"),
+        people_page=people_page, requests_page=requests_page,
+    )
+
+
+def _confirmed_company_move(company_id: int) -> dict[str, Any]:
+    try:
+        move = _move_signer().loads(request.form.get("move_confirmation", ""), max_age=600)
+    except BadData as error:
+        raise _FormError("Förhandsgranska flytten på nytt innan du bekräftar.") from error
+    if (
+        not isinstance(move, dict)
+        or move.get("actor") != actor_id()
+        or move.get("company") != company_id
+    ):
+        raise _FormError("Förhandsgranskningen gäller ett annat ärende.")
+    return move
+
+
 def _send_company_message(
     company_id: int, login_id: int, action: str,
 ) -> outbound_mail.DeliveryResult | str:
@@ -576,15 +630,28 @@ def _company_action(company_id: int, action: str) -> None:
         _require_confirmation()
         companies.delete_login(company_id, _form_id("login_id"), actor=actor, version=version)
         flash("Företagsinloggningen och dess åtkomst har tagits bort.", "status")
-    elif action in {"add", "move", "remove"}:
+    elif action == "move":
+        _require_confirmation()
+        move = _confirmed_company_move(company_id)
+        companies.change_connection(
+            company_id, actor=actor, operation=action,
+            reason=request.form.get("reason", ""),
+            connection_id=move["connection_id"], connection_version=move["connection_version"],
+            target_company_id=move["target_company_id"], target_login_id=move["target_login_id"],
+            target_login_version=move["target_login_version"],
+        )
+        flash("Kopplingen har flyttats till den bekräftade portalinloggningen.", "status")
+    elif action in {"add", "remove"}:
         _require_confirmation()
         companies.change_connection(
             company_id, actor=actor, operation=action,
             reason=request.form.get("reason", ""),
             person_id=_form_id("person_id", optional=action != "add"),
             connection_id=_form_id("connection_id", optional=action == "add"),
-            target_company_id=_form_id("target_company_id", optional=action != "move"),
-            target_login_id=_form_id("target_login_id", optional=True),
+            target_login_id=_form_id("target_login_id", optional=action != "add"),
+            target_login_version=(
+                request.form.get("target_login_version", "") if action == "add" else None
+            ),
             connection_version=request.form.get("connection_version", ""),
         )
         flash("Kopplingen har uppdaterats.", "status")
@@ -593,7 +660,10 @@ def _company_action(company_id: int, action: str) -> None:
         job_id = companies.resolve_request(
             company_id, request.form.get("source", ""), _form_id("request_id"),
             actor=actor, decision=action, reason=request.form.get("reason", ""),
-            login_id=_form_id("login_id", optional=True),
+            login_id=_form_id("login_id", optional=action != "approve"),
+            target_login_version=(
+                request.form.get("target_login_version", "") if action == "approve" else None
+            ),
             queue_mail=outbound_mail.queue_organization_link_mail,
         )
         flash(
@@ -616,6 +686,8 @@ def company_detail(company_id: int) -> Any:
     if request.method == "POST":
         action = request.form.get("action", "")
         try:
+            if action == "preview_move":
+                return _preview_company_move(company_id)
             if action == "delete":
                 _require_confirmation()
                 companies.delete_company(

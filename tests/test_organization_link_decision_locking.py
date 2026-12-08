@@ -96,6 +96,41 @@ def test_private_portal_accepts_company_requested_link(empty_db):
         assert conn.scalar(select(supervisor_link_requests_table.c.id)) is None
 
 
+@pytest.mark.parametrize("company_decides", (False, True), ids=("private", "company"))
+def test_portal_approval_keeps_request_when_private_identity_conflicts(empty_db, company_decides):
+    if company_decides:
+        _, login, request_id = _pending_request(empty_db)
+        request_table = organization_link_requests_table
+        duplicate_table = users_table
+        extra_columns = {"password": hash_password("Tillfälligt testlösenord 2")}
+    else:
+        _company_requested_link()
+        request_table = supervisor_link_requests_table
+        duplicate_table = pending_users_table
+        extra_columns = {}
+    with empty_db.begin() as conn:
+        original_request = conn.execute(select(request_table)).one()
+        conn.execute(
+            duplicate_table.insert().values(
+                username="Avvikande äldre konto",
+                email="annan@example.test",
+                personnummer=original_request.user_personnummer,
+                **extra_columns,
+            )
+        )
+
+    if company_decides:
+        assert approve_organization_link_request(
+            request_id, ADDRESS, ORGNR, supervisor_id=login["supervisor_id"]
+        ) == (False, None, "missing_user")
+    else:
+        assert not user_accept_link_request(original_request.user_personnummer, ADDRESS)
+
+    with empty_db.connect() as conn:
+        assert conn.execute(select(request_table)).one() == original_request
+        assert conn.scalar(select(supervisor_connections_table.c.id)) is None
+
+
 @pytest.mark.parametrize(("decide", "status"), DECISIONS, ids=("approve", "reject"))
 def test_portal_decides_pending_request_for_current_supervisor(empty_db, decide, status):
     _, login, request_id = _pending_request(empty_db)
@@ -351,7 +386,7 @@ def test_postgres_portal_decision_waits_for_company_lock(
     def pause_deletion(conn, logins):
         deletion_in_progress.set()
         assert finish_deletion.wait(timeout=10)
-        delete_login_data(conn, logins)
+        return delete_login_data(conn, logins)
 
     def delete():
         if remove_company:

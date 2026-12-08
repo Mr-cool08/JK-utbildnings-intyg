@@ -1,15 +1,19 @@
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from secrets import token_urlsafe
 from threading import Barrier
 from types import ModuleType
 
 import pytest
 from sqlalchemy import insert, select, update
 
+from admin_test_helpers import sign_in_admin
+from app import app
 from functions import database, users
 from functions.hashing import hash_value
 from functions.internal_activation import internal_activations_table, queue_activation
 from functions.password_resets import create_password_reset_token, reset_password_with_token
+from functions.supervisors import get_supervisor_login_details_for_orgnr, supervisor_has_access
 from services import admin_work_people as people
 
 PERSONNUMMER = "9001011234"
@@ -60,6 +64,249 @@ def _account(engine, *, pending=False, email=EMAIL, personnummer=PERSONNUMMER):
         fields["password"] = "mock-password-hash"
     with engine.begin() as conn:
         return conn.execute(insert(table).values(**fields)).inserted_primary_key[0]
+
+
+def _company(conn, orgnr, name, reference, *, role="foretagskonto"):
+    company_id = conn.execute(
+        insert(database.companies_table).values(name=name, orgnr=orgnr)
+    ).inserted_primary_key[0]
+    _company_login(conn, company_id, reference, role=role)
+    return company_id
+
+
+def _company_login(conn, company_id, reference, *, role="foretagskonto"):
+    conn.execute(
+        insert(database.company_users_table).values(
+            company_id=company_id, role=role, name="Testinloggning", email=reference
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("membership_hashed", "credential_hashed", "connection_hashed", "expected_access"),
+    [
+        (False, False, False, True),
+        (False, False, True, True),
+        (False, True, True, True),
+        (False, True, False, False),
+        (True, True, False, False),
+        (True, True, True, True),
+    ],
+)
+def test_person_company_links_follow_the_selected_portal_credential(
+    people_db, membership_hashed, credential_hashed, connection_hashed, expected_access
+):
+    orgnr = "5569668337"
+    address = "inloggning@example.net"
+    hashed = hash_value(address)
+    identity = hash_value(PERSONNUMMER)
+    person_id = _account(people_db)
+    reference = hashed if connection_hashed else address
+    with people_db.begin() as conn:
+        company_id = _company(
+            conn, orgnr, "Exempelföretaget", hashed if membership_hashed else address
+        )
+        conn.execute(
+            insert(database.supervisors_table).values(
+                name="Portalens testinloggning",
+                email=hashed if credential_hashed else address,
+                password=token_urlsafe(24),
+            )
+        )
+        for table in (database.supervisor_connections_table, database.supervisor_link_requests_table):
+            conn.execute(
+                insert(table).values(supervisor_email=reference, user_personnummer=identity)
+            )
+
+    portal = get_supervisor_login_details_for_orgnr(orgnr)
+    assert portal
+    assert supervisor_has_access(portal["email_hash"], identity) is expected_access
+    detail = people.person_detail("active", person_id)
+    connection, = detail["connections"]
+    request, = detail["supervisor_requests"]
+    for relation in (connection, request):
+        assert relation["company_id"] == company_id
+        assert relation["company_name"] == "Exempelföretaget"
+        assert "supervisor_email" not in relation
+    assert connection["access_confirmed"] is expected_access
+    assert request["access_confirmed"] is False
+
+
+def test_person_company_links_dont_use_an_older_login_or_wrong_role(people_db):
+    orgnr = "5569668337"
+    prior = "tidigare@example.net"
+    current = "aktuell@example.net"
+    unrelated = "annan@example.net"
+    person_id = _account(people_db)
+    identity = hash_value(PERSONNUMMER)
+    with people_db.begin() as conn:
+        company_id = _company(conn, orgnr, "Exempelföretaget", prior)
+        _company_login(conn, company_id, current)
+        _company(conn, "5566778890", "Orelaterad organisation", unrelated, role="supervisor")
+        for email in (prior, current, unrelated):
+            conn.execute(
+                insert(database.supervisors_table).values(
+                    name="Testinloggning",
+                    email=email,
+                    password=token_urlsafe(24),
+                )
+            )
+            conn.execute(
+                insert(database.supervisor_connections_table).values(
+                    supervisor_email=email, user_personnummer=identity
+                )
+            )
+
+    portal = get_supervisor_login_details_for_orgnr(orgnr)
+    assert portal and portal["email_hash"] == current
+    detail = people.person_detail("active", person_id)
+    ignored_role, active, older = detail["connections"]
+    assert ignored_role["company_id"] is None
+    assert ignored_role["access_confirmed"] is False
+    assert active["company_id"] == older["company_id"] == company_id
+    assert active["access_confirmed"] is True
+    assert older["access_confirmed"] is False
+
+
+@pytest.mark.parametrize("both_references", [False, True])
+def test_person_company_links_do_not_guess_between_companies_with_matching_aliases(
+    people_db, both_references
+):
+    address = "delad@example.net"
+    hashed = hash_value(address)
+    identity = hash_value(PERSONNUMMER)
+    person_id = _account(people_db)
+    with people_db.begin() as conn:
+        _company(conn, "5569668337", "Första testföretaget", address)
+        _company(conn, "5566778890", "Andra testföretaget", hashed)
+        conn.execute(
+            insert(database.supervisors_table).values(
+                name="Testinloggning",
+                email=hashed,
+                password=token_urlsafe(24),
+            )
+        )
+        for reference in (hashed, address) if both_references else (hashed,):
+            conn.execute(
+                insert(database.supervisor_connections_table).values(
+                    supervisor_email=reference, user_personnummer=identity
+                )
+            )
+
+    detail = people.person_detail("active", person_id)
+    assert len(detail["connections"]) == (2 if both_references else 1)
+    for relation in detail["connections"]:
+        assert relation["company_id"] is None
+        assert relation["company_name"] is None
+        assert relation["access_confirmed"] is False
+
+
+def test_person_company_link_resolves_a_legacy_hash_across_many_companies(people_db):
+    orgnr = "5569668337"
+    address = "inloggning@example.net"
+    hashed = hash_value(address)
+    identity = hash_value(PERSONNUMMER)
+    person_id = _account(people_db)
+    with people_db.begin() as conn:
+        for index in range(30):
+            _company(
+                conn, f"559000{index:04}", "Orelaterad organisation", f"annan{index}@example.net"
+            )
+        company_id = _company(conn, orgnr, "Exempelföretaget", address)
+        conn.execute(
+            insert(database.supervisors_table).values(
+                name="Portalens testinloggning",
+                email=address,
+                password=token_urlsafe(24),
+            )
+        )
+        conn.execute(
+            insert(database.supervisor_connections_table).values(
+                supervisor_email=hashed, user_personnummer=identity
+            )
+        )
+
+    detail = people.person_detail("active", person_id)
+    connection, = detail["connections"]
+    assert connection["company_id"] == company_id
+    assert connection["access_confirmed"] is True
+
+    with people_db.begin() as conn:
+        _company(conn, "5566778890", "Motstridig äldre registrering", hashed)
+
+    detail = people.person_detail("active", person_id)
+    connection, = detail["connections"]
+    assert connection["company_id"] is None
+    assert connection["access_confirmed"] is False
+
+
+@pytest.mark.parametrize(
+    "duplicate_table",
+    [database.supervisors_table, database.pending_supervisors_table],
+    ids=["active-credential", "pending-credential"],
+)
+def test_person_company_link_with_conflicting_credentials_has_unconfirmed_access(
+    people_db, duplicate_table
+):
+    orgnr = "5569668337"
+    address = "inloggning@example.net"
+    person_id = _account(people_db)
+    identity = hash_value(PERSONNUMMER)
+    with people_db.begin() as conn:
+        company_id = _company(conn, orgnr, "Exempelföretaget", address)
+        conn.execute(
+            insert(database.supervisors_table).values(
+                name="Portalens testinloggning",
+                email=address,
+                password=token_urlsafe(24),
+            )
+        )
+        duplicate = {"name": "Motstridig testinloggning", "email": hash_value(address)}
+        if duplicate_table is database.supervisors_table:
+            duplicate["password"] = token_urlsafe(24)
+        conn.execute(insert(duplicate_table).values(**duplicate))
+        conn.execute(
+            insert(database.supervisor_connections_table).values(
+                supervisor_email=address, user_personnummer=identity
+            )
+        )
+
+    portal = get_supervisor_login_details_for_orgnr(orgnr)
+    assert portal and supervisor_has_access(portal["email_hash"], identity)
+    connection, = people.person_detail("active", person_id)["connections"]
+    assert connection["company_id"] == company_id
+    assert connection["access_confirmed"] is False
+
+
+def test_pending_person_page_does_not_confirm_portal_access(people_db):
+    address = "inloggning@example.net"
+    person_id = _account(people_db, pending=True)
+    with people_db.begin() as conn:
+        company_id = _company(conn, "5569668337", "Exempelföretaget", address)
+        conn.execute(
+            insert(database.supervisors_table).values(
+                name="Portalens testinloggning",
+                email=address,
+                password=token_urlsafe(24),
+            )
+        )
+        conn.execute(
+            insert(database.supervisor_connections_table).values(
+                supervisor_email=address, user_personnummer=hash_value(PERSONNUMMER)
+            )
+        )
+
+    connection, = people.person_detail("pending", person_id)["connections"]
+    assert connection["company_id"] == company_id
+    assert connection["access_confirmed"] is False
+    client = app.test_client()
+    sign_in_admin(client)
+    response = client.get(f"/admin/konton/pending/{person_id}")
+    assert response.status_code == 200
+    body = response.get_data(as_text=True)
+    assert f'href="/admin/foretag/{company_id}#kopplingar"' in body
+    assert "Portalåtkomst kan inte bekräftas" in body
+    assert "Aktiv åtkomst i företagsportalen" not in body
 
 
 def test_contact_updates_coupled_data_and_retires_old_reset(people_db):

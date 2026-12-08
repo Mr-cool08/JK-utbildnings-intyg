@@ -385,7 +385,7 @@ def approve_organization_link_request(
             return False, None, "missing_request"
         if request_row.status != "pending":
             return False, None, "handled_request"
-        account_exists = conn.execute(
+        accounts = conn.scalars(
             select(users_table.c.id)
             .where(users_table.c.personnummer == request_row.user_personnummer)
             .union_all(
@@ -393,8 +393,8 @@ def approve_organization_link_request(
                     pending_users_table.c.personnummer == request_row.user_personnummer
                 )
             )
-        ).first()
-        if not account_exists:
+        ).all()
+        if len(accounts) != 1:
             return False, None, "missing_user"
 
         handled = conn.execute(

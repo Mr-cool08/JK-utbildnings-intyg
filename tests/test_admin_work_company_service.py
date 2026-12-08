@@ -1,6 +1,7 @@
 import csv
 import io
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from threading import Barrier
 
 import pytest
@@ -12,7 +13,9 @@ from functions.database import (
     company_users_table,
     organization_link_requests_table,
     pending_supervisors_table,
+    pending_users_table,
     supervisor_connections_table,
+    supervisor_link_requests_table,
     supervisor_password_resets_table,
     supervisors_table,
     user_pdfs_table,
@@ -21,7 +24,12 @@ from functions.database import (
 from functions.hashing import hash_password, hash_value
 from functions.organization_links import approve_organization_link_request
 from functions.password_resets import create_supervisor_password_reset_token
-from functions.supervisors import supervisor_activate_account, verify_supervisor_credentials
+from functions.supervisors import (
+    get_supervisor_login_details_for_orgnr,
+    supervisor_activate_account,
+    supervisor_has_access,
+    verify_supervisor_credentials,
+)
 from services import admin_work_companies as companies
 
 
@@ -75,7 +83,7 @@ def _seed_legacy_login(engine, company_id, email):
         login = conn.execute(
             company_users_table.insert().values(
                 company_id=company_id, role="foretagskonto",
-                name="Äldre kontakt", email=reference,
+                name="Äldre kontakt", email=reference, updated_at=datetime.now(timezone.utc),
             )
         ).inserted_primary_key[0]
         conn.execute(
@@ -121,9 +129,17 @@ def test_company_move_rolls_back_after_writes(company_db, monkeypatch):
     engine, audits = company_db
     origin = _company(FIRST_ORG, "first@example.com")
     target = _company(SECOND_ORG, "second@example.com")
-    person_id, _ = _person(engine)
+    person_id, pnr_hash = _person(engine)
     _link(origin, person_id)
-    connection = companies.get_company(origin)["connections"][0]
+    with engine.begin() as conn:
+        conn.execute(
+            supervisor_connections_table.insert().values(
+                supervisor_email=hash_value("first@example.com"), user_personnummer=pnr_hash
+            )
+        )
+    original = companies.get_company(origin)["connections"]
+    assert len(original) == 2
+    connection = original[0]
 
     with monkeypatch.context() as patch:
 
@@ -142,7 +158,7 @@ def test_company_move_rolls_back_after_writes(company_db, monkeypatch):
                 target_company_id=target,
             )
 
-    assert companies.get_company(origin)["connections"] == [connection]
+    assert companies.get_company(origin)["connections"] == original
     assert companies.get_company(target)["connections"] == []
     companies.change_connection(
         origin,
@@ -160,6 +176,262 @@ def test_company_move_rolls_back_after_writes(company_db, monkeypatch):
         target,
     }
     assert "Dokumenterad rättelse" not in str(audits)
+
+
+@pytest.mark.parametrize("legacy_membership", [False, True])
+def test_remove_connection_revokes_verified_aliases(company_db, legacy_membership):
+    engine, _ = company_db
+    address = "first@example.com"
+    reference = hash_value(address)
+    company_id = _company(FIRST_ORG, address)
+    unrelated = _company(SECOND_ORG, "second@example.com")
+    person_id, pnr_hash = _person(engine)
+    _link(company_id, person_id)
+    _link(unrelated, person_id)
+    with engine.begin() as conn:
+        alias = conn.execute(
+            supervisor_connections_table.insert().values(
+                supervisor_email=reference, user_personnummer=pnr_hash
+            )
+        ).inserted_primary_key[0]
+        if legacy_membership:
+            conn.execute(company_users_table.update().where(
+                company_users_table.c.company_id == company_id
+            ).values(email=reference))
+            conn.execute(
+                supervisors_table.update()
+                .where(supervisors_table.c.email == address)
+                .values(email=reference)
+            )
+
+    selected = get_supervisor_login_details_for_orgnr(FIRST_ORG)
+    assert selected["email_hash"] == (reference if legacy_membership else address)
+    assert supervisor_has_access(selected["email_hash"], pnr_hash)
+    detail = companies.get_company(company_id)
+    connection = next(row for row in detail["connections"] if row["id"] == alias)
+    assert connection["access_confirmed"]
+    companies.change_connection(
+        company_id,
+        operation="remove",
+        actor=ACTOR,
+        reason="Dokumenterad återkallelse",
+        connection_id=alias,
+        connection_version=connection["version"],
+    )
+
+    assert not supervisor_has_access(selected["email_hash"], pnr_hash)
+    with engine.connect() as conn:
+        assert set(conn.scalars(select(supervisor_connections_table.c.supervisor_email))) == {
+            "second@example.com"
+        }
+        assert conn.scalar(select(users_table.c.id)) == person_id
+        assert conn.scalar(select(user_pdfs_table.c.filename)) == "Testintyg.pdf"
+
+
+@pytest.mark.parametrize("operation", ["remove", "delete_company"])
+def test_legacy_hashed_membership_exposes_plaintext_only_relation(company_db, operation):
+    engine, _ = company_db
+    address = "first@example.com"
+    reference = hash_value(address)
+    company_id = _company(FIRST_ORG, address)
+    person_id, pnr_hash = _person(engine)
+    _link(company_id, person_id)
+    with engine.begin() as conn:
+        conn.execute(supervisors_table.update().values(email=reference))
+        conn.execute(company_users_table.update().values(email=reference))
+    assert not supervisor_has_access(reference, pnr_hash)
+    detail = companies.get_company(company_id)
+    assert detail["connection_total"] == 1
+    connection = detail["connections"][0]
+    assert connection["user_id"] == person_id
+    assert not connection["access_confirmed"]
+
+    if operation == "remove":
+        companies.change_connection(
+            company_id,
+            operation="remove",
+            actor=ACTOR,
+            reason="Dokumenterad återkallelse",
+            connection_id=connection["id"],
+            connection_version=connection["version"],
+        )
+    else:
+        companies.delete_company(company_id, actor=ACTOR, version=detail["version"])
+
+    with engine.connect() as conn:
+        assert conn.scalar(select(supervisor_connections_table.c.id)) is None
+        assert conn.scalar(select(users_table.c.id)) == person_id
+        assert conn.scalar(select(user_pdfs_table.c.filename)) == "Testintyg.pdf"
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    ["private_account", "company_credential", "membership", "legacy_membership", "legacy_credential"],
+)
+def test_remove_connection_preserves_rows_on_identity_conflict(company_db, conflict):
+    engine, audits = company_db
+    address = "first@example.com"
+    reference = hash_value(address)
+    company_id = _company(FIRST_ORG, address)
+    unrelated = _company(SECOND_ORG, "second@example.com")
+    person_id, pnr_hash = _person(engine)
+    _link(company_id, person_id)
+    connection = companies.get_company(company_id)["connections"][0]
+    with engine.begin() as conn:
+        if conflict == "private_account":
+            conn.execute(
+                pending_users_table.insert().values(
+                    username="Väntande testperson", email="pending@example.com",
+                    personnummer=pnr_hash,
+                )
+            )
+        elif conflict in {"company_credential", "legacy_credential"}:
+            pending_email = reference
+            if conflict == "legacy_credential":
+                conn.execute(
+                    supervisor_connections_table.insert().values(
+                        supervisor_email=reference, user_personnummer=pnr_hash
+                    )
+                )
+                conn.execute(
+                    supervisors_table.update()
+                    .where(supervisors_table.c.email == address)
+                    .values(email=reference)
+                )
+                conn.execute(
+                    company_users_table.update()
+                    .where(company_users_table.c.company_id == company_id)
+                    .values(email=reference)
+                )
+                pending_email = address
+            conn.execute(
+                pending_supervisors_table.insert().values(
+                    email=pending_email, name="Väntande kontakt"
+                )
+            )
+        else:
+            alternate = reference
+            if conflict == "legacy_membership":
+                conn.execute(
+                    supervisor_connections_table.update().values(supervisor_email=reference)
+                )
+                conn.execute(
+                    supervisors_table.update()
+                    .where(supervisors_table.c.email == address)
+                    .values(email=reference)
+                )
+                conn.execute(
+                    company_users_table.update()
+                    .where(company_users_table.c.company_id == company_id)
+                    .values(email=reference)
+                )
+                alternate = address
+            conn.execute(
+                company_users_table.insert().values(
+                    company_id=unrelated, role="foretagskonto", email=alternate,
+                    name="Äldre kontakt",
+                )
+            )
+
+    detail = companies.get_company(company_id)
+    connection = detail["connections"][0]
+    assert not connection["access_confirmed"]
+    audit_before = list(audits)
+    with pytest.raises(companies.CompanyError) as error:
+        companies.change_connection(
+            company_id,
+            operation="remove",
+            actor=ACTOR,
+            reason="Dokumenterad återkallelse",
+            connection_id=connection["id"],
+            connection_version=connection["version"],
+        )
+
+    assert error.value.status == 409
+    assert audits == audit_before
+    assert supervisor_has_access(address, pnr_hash)
+    if conflict != "private_account":
+        login = detail["logins"][0]
+        with pytest.raises(companies.CompanyError):
+            companies.delete_login(company_id, login["id"], actor=ACTOR, version=login["version"])
+        assert companies.get_company(company_id)["connections"] == detail["connections"]
+        assert audits == audit_before
+
+
+def test_portal_selection_survives_contact_edits_and_restricts_new_access(company_db):
+    engine, _ = company_db
+    company_id = _company(FIRST_ORG, "first@example.com")
+    first = companies.get_company(company_id)["logins"][0]
+    person_id, pnr_hash = _person(engine)
+    _link(company_id, person_id, first["id"])
+    selected_id = _seed_legacy_login(engine, company_id, "second@example.com")
+    with engine.begin() as conn:
+        for login_id, year in ((first["id"], 2020), (selected_id, 2021)):
+            conn.execute(
+                company_users_table.update()
+                .where(company_users_table.c.id == login_id)
+                .values(updated_at=datetime(year, 1, 1, tzinfo=timezone.utc))
+            )
+
+    detail = companies.get_company(company_id)
+    first, selected = detail["logins"]
+    assert not first["portal_selected"]
+    assert selected["id"] == selected_id and selected["portal_selected"]
+    assert not detail["connections"][0]["access_confirmed"]
+    with pytest.raises(companies.CompanyError, match="använder i portalen"):
+        _link(company_id, person_id, first["id"])
+
+    before = get_supervisor_login_details_for_orgnr(FIRST_ORG)
+    companies.update_login(
+        company_id,
+        first["id"],
+        {"name": "Ny kontakt", "email": "new@example.com"},
+        version=first["version"],
+        actor=ACTOR,
+    )
+
+    assert get_supervisor_login_details_for_orgnr(FIRST_ORG) == before
+    assert not supervisor_has_access(before["email_hash"], pnr_hash)
+    assert companies.get_connection_destination(company_id)["login_id"] == selected_id
+    _link(company_id, person_id, selected_id)
+    assert supervisor_has_access(before["email_hash"], pnr_hash)
+    assert {
+        row["login_id"]: row["access_confirmed"]
+        for row in companies.get_company(company_id)["connections"]
+    } == {first["id"]: False, selected_id: True}
+
+
+def test_move_requires_current_destination_login_version(company_db):
+    engine, _ = company_db
+    origin = _company(FIRST_ORG, "first@example.com")
+    target = _company(SECOND_ORG, "second@example.com")
+    person_id, _ = _person(engine)
+    _link(origin, person_id)
+    source = companies.get_company(origin)["connections"][0]
+    destination = companies.get_connection_destination(target)
+    companies.update_login(
+        target,
+        destination["login_id"],
+        {"name": "Ny kontakt", "email": "second@example.com"},
+        version=destination["login_version"],
+        actor=ACTOR,
+    )
+
+    with pytest.raises(companies.CompanyError, match="har ändrats"):
+        companies.change_connection(
+            origin,
+            operation="move",
+            actor=ACTOR,
+            reason="Dokumenterad rättelse",
+            connection_id=source["id"],
+            connection_version=source["version"],
+            target_company_id=target,
+            target_login_id=destination["login_id"],
+            target_login_version=destination["login_version"],
+        )
+
+    assert companies.get_company(origin)["connections"] == [source]
+    assert companies.get_company(target)["connections"] == []
 
 
 def test_delete_company_revokes_login_and_keeps_private_data(company_db):
@@ -192,9 +464,9 @@ def test_delete_login_preserves_company_and_other_login(company_db):
     engine, _ = company_db
     company_id = _company(FIRST_ORG, "first@example.com")
     first_login = companies.get_company(company_id)["logins"][0]
-    second_login = _seed_legacy_login(engine, company_id, "second@example.com")
     person_id, _ = _person(engine)
     _link(company_id, person_id, first_login["id"])
+    second_login = _seed_legacy_login(engine, company_id, "second@example.com")
     _link(company_id, person_id, second_login)
 
     companies.delete_login(
@@ -353,6 +625,98 @@ def test_company_login_validates_updates_and_repairs_only_matching_legacy_identi
         )
 
 
+def test_update_company_contact_merges_already_effective_aliases(company_db):
+    engine, _ = company_db
+    address = "first@example.com"
+    revised_address = "revised@example.com"
+    company_id = _company(FIRST_ORG, address)
+    person_id, pnr_hash = _person(engine)
+    _link(company_id, person_id)
+    with engine.begin() as conn:
+        conn.execute(
+            supervisor_connections_table.insert().values(
+                supervisor_email=hash_value(address), user_personnummer=pnr_hash
+            )
+        )
+        conn.execute(
+            supervisor_link_requests_table.insert(),
+            [
+                {"supervisor_email": reference, "user_personnummer": pnr_hash}
+                for reference in (address, hash_value(address))
+            ],
+        )
+    before = companies.get_company(company_id)
+    assert before["connection_total"] == 2
+    assert before["request_total"] == 2
+    assert all(row["access_confirmed"] for row in before["connections"])
+    login = before["logins"][0]
+    companies.update_login(
+        company_id, login["id"], {"name": "Ny kontakt", "email": revised_address},
+        version=login["version"], actor=ACTOR,
+    )
+
+    after = companies.get_company(company_id)
+    assert after["connection_total"] == 1
+    assert after["request_total"] == 1
+    assert after["connections"][0]["access_confirmed"]
+    assert supervisor_has_access(revised_address, pnr_hash)
+    assert not supervisor_has_access(address, pnr_hash)
+
+
+def test_update_company_contact_does_not_restore_dormant_access(company_db):
+    engine, audits = company_db
+    address = "first@example.com"
+    company_id = _company(FIRST_ORG, address)
+    person_id, linked = _person(engine)
+    dormant = hash_value("9002011234")
+    _link(company_id, person_id)
+    reference = hash_value(address)
+    with engine.begin() as conn:
+        conn.execute(
+            users_table.insert().values(
+                username="Äldre privatkonto", email="legacy-person@example.com",
+                password="unused", personnummer=dormant,
+            )
+        )
+        conn.execute(supervisors_table.update().values(email=reference))
+        conn.execute(supervisor_connections_table.update().values(supervisor_email=reference))
+        conn.execute(
+            supervisor_connections_table.insert().values(
+                supervisor_email=address, user_personnummer=dormant
+            )
+        )
+
+    login = companies.get_company(company_id)["logins"][0]
+    companies.update_login(
+        company_id,
+        login["id"],
+        {"name": "Ny kontakt", "email": address},
+        version=login["version"],
+        actor=ACTOR,
+    )
+    selected = get_supervisor_login_details_for_orgnr(FIRST_ORG)
+    assert selected["name"] == "Ny kontakt"
+    assert selected["email_hash"] == reference
+    assert supervisor_has_access(selected["email_hash"], linked)
+    assert not supervisor_has_access(selected["email_hash"], dormant)
+
+    detail = companies.get_company(company_id)
+    assert sorted(row["access_confirmed"] for row in detail["connections"]) == [False, True]
+    login = detail["logins"][0]
+    audit_before = list(audits)
+    with pytest.raises(companies.CompanyError, match="återaktivera"):
+        companies.update_login(
+            company_id,
+            login["id"],
+            {"name": "Ny kontakt", "email": "revised@example.com"},
+            version=login["version"],
+            actor=ACTOR,
+        )
+    assert audits == audit_before
+    assert get_supervisor_login_details_for_orgnr(FIRST_ORG) == selected
+    assert companies.get_company(company_id)["connections"] == detail["connections"]
+
+
 def test_request_decision_cannot_be_overwritten_by_stale_admin_or_public_action(company_db):
     engine, _ = company_db
     email = "first@example.com"
@@ -386,6 +750,32 @@ def test_request_decision_cannot_be_overwritten_by_stale_admin_or_public_action(
     assert len(detail["link_history"]) == 1
     assert detail["link_history"][0]["actor_id"] == ACTOR
     assert detail["requests"][0]["handled_by"] == f"Administratör {ACTOR}"
+
+
+def test_rejection_keeps_request_with_conflicting_company_identity(company_db):
+    engine, _ = company_db
+    address = "first@example.com"
+    company_id = _company(FIRST_ORG, address)
+    _, pnr_hash = _person(engine)
+    with engine.begin() as conn:
+        other = conn.execute(companies_table.insert().values(
+            name="Annat testföretag", orgnr=SECOND_ORG,
+        )).inserted_primary_key[0]
+        conn.execute(company_users_table.insert().values(
+            company_id=other, role="foretagskonto", name="Äldre kontakt",
+            email=hash_value(address),
+        ))
+        request_id = conn.execute(supervisor_link_requests_table.insert().values(
+            user_personnummer=pnr_hash, supervisor_email=address,
+        )).inserted_primary_key[0]
+
+    with pytest.raises(companies.CompanyError, match="annan företagsinloggning"):
+        companies.resolve_request(
+            company_id, "company", request_id, actor=ACTOR, decision="reject",
+            reason="Syntetisk verifiering",
+        )
+    with engine.connect() as conn:
+        assert conn.scalar(select(supervisor_link_requests_table.c.id)) == request_id
 
 
 def test_concurrent_request_decisions_queue_once(company_db):

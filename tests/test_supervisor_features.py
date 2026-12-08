@@ -1424,11 +1424,20 @@ def test_admin_link_supervisor_from_company_record(supervisor_setup):
         supervisor_setup["email_hash"], supervisor_setup["personnummer_hash"],
     )
     companies, _ = admin_work_companies.list_companies(q=supervisor_setup["orgnr"])
+    company = admin_work_companies.get_company(companies[0]["id"])
+    login = next(row for row in company["logins"] if row["portal_selected"])
     person = admin_work_people.lookup_person(supervisor_setup["personnummer"])
-    response = client.post(f"/admin/foretag/{companies[0]['id']}", data={
+    url = f"/admin/foretag/{companies[0]['id']}"
+    form = {
         "csrf_token": "test-token", "action": "add", "confirm": "yes",
         "person_id": person["id"], "reason": "Manuellt handlagt kopplingsärende.",
-    })
+        "target_login_id": login["id"], "target_login_version": login["version"],
+    }
+    assert client.post(url, data={**form, "target_login_version": "inaktuell"}).status_code == 409
+    assert not functions.supervisor_has_access(
+        supervisor_setup["email_hash"], supervisor_setup["personnummer_hash"],
+    )
+    response = client.post(url, data=form)
     assert response.status_code == 303
     assert functions.supervisor_has_access(
         supervisor_setup["email_hash"], supervisor_setup["personnummer_hash"]

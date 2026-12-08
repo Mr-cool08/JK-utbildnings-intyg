@@ -91,15 +91,22 @@
         {% if item.connections %}
         <ul>
             {% for connection in item.connections %}
-            <li>{% if connection.company_id %}<a href="{{ url_for('admin_work.company_detail', company_id=connection.company_id) }}">{{ connection.company_name or connection.login_name or 'Företag' }}</a>{% else %}{{ connection.company_name or connection.login_name or 'Företagsinloggning' }}{% endif %} · {{ 'Aktiv åtkomst' if connection.access_confirmed else 'Företagsinloggningen behöver kontrolleras' }}</li>
+            <li>
+                {% if connection.company_id %}
+                <a href="{{ url_for('admin_work.company_detail', company_id=connection.company_id, _anchor='kopplingar') }}">{{ connection.company_name or 'Företag' }}</a>
+                {% else %}{{ connection.login_name or 'Företagsinloggning' }}{% endif %}
+                {% if item.status == 'active' and connection.access_confirmed and not item.conflict %}
+                · Aktiv åtkomst i företagsportalen
+                {% else %}· Portalåtkomst kan inte bekräftas{% endif %}
+            </li>
             {% endfor %}
         </ul>
-        {% else %}<p>Inga aktiva företagskopplingar.</p>{% endif %}
+        {% else %}<p>Inga företagskopplingar är registrerade.</p>{% endif %}
         {% if item.requests or item.supervisor_requests %}
         <h3>Väntande förfrågningar</h3>
         <ul>
             {% for request_item in (item.requests|selectattr('status', 'equalto', 'pending')|list + item.supervisor_requests) %}
-            <li>{% if request_item.company_id %}<a href="{{ url_for('admin_work.company_detail', company_id=request_item.company_id) }}">{{ request_item.company_name or 'Företag' }}</a>{% else %}{{ request_item.login_name or 'Företagsinloggning' }}{% endif %}</li>
+            <li>{% if request_item.company_id %}<a href="{{ url_for('admin_work.company_detail', company_id=request_item.company_id, _anchor='forfragningar') }}">{{ request_item.company_name or 'Företag' }}</a>{% else %}{{ request_item.login_name or 'Företagsinloggning' }}{% endif %}</li>
             {% endfor %}
         </ul>
         {% endif %}
@@ -121,7 +128,7 @@
         {% if item.deletion_counts %}
         <ul>
             <li>{{ item.deletion_counts.pdfs }} intyg</li>
-            <li>{{ item.deletion_counts.supervisor_connections }} aktiva kopplingar</li>
+            <li>{{ item.deletion_counts.supervisor_connections }} registrerade kopplingar</li>
             <li>{{ item.deletion_counts.supervisor_link_requests + item.deletion_counts.organization_link_requests }} kopplingsärenden</li>
             <li>{{ item.deletion_counts.notes }} interna stödanteckningar</li>
         </ul>

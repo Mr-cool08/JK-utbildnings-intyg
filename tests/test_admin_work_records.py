@@ -11,10 +11,12 @@ from functions.database import (
     admin_audit_log_table,
     admin_case_notes_table,
     companies_table,
+    company_users_table,
     pending_supervisors_table,
     users_table,
 )
 from functions.hashing import hash_value
+from functions.supervisors import supervisor_activate_account, supervisor_has_access
 from services import admin_work_companies, admin_work_people
 
 
@@ -157,6 +159,104 @@ def test_company_detail_offers_login_creation_only_without_login(records_db):
     assert stale_form.status_code == 409
     assert "Företaget har redan en inloggning." in stale_form.get_data(as_text=True)
     assert 'value="add_login"' not in stale_form.get_data(as_text=True)
+
+
+def test_company_detail_surfaces_portal_identity_conflict(records_db):
+    client = app.test_client()
+    actor = sign_in_admin(client)
+    address = "verifiering@example.test"
+    company_id = admin_work_companies.create_company({
+        "name": "Testbolag", "orgnr": "5566778899", "invoice_address": "Testgatan 1",
+        "invoice_contact": "Testkontakt", "invoice_reference": "Prov",
+        "login_name": "Portalkontakt", "email": address,
+    }, actor=actor)
+    assert supervisor_activate_account(address, "Tillfälligt testlösenord 1")
+    with records_db.begin() as conn:
+        duplicate_id = conn.execute(companies_table.insert().values(
+            name="Annat testbolag", orgnr="5569668337",
+        )).inserted_primary_key[0]
+        conn.execute(company_users_table.insert().values(
+            company_id=duplicate_id, role="foretagskonto",
+            name="Annan kontakt", email=hash_value(address),
+        ))
+
+    company = client.get(f"/admin/foretag/{company_id}")
+    assert company.status_code == 200
+    body = company.get_data(as_text=True)
+    assert "Portalinloggning med identitetskonflikt" in body
+    assert "Utred portalinloggningens identitet" in body
+    assert 'name="action" value="add"' not in body
+
+
+@pytest.mark.parametrize("recipient_changes", [False, True])
+def test_company_move_confirms_current_portal_recipient(records_db, recipient_changes):
+    client = app.test_client()
+    actor = sign_in_admin(client)
+    addresses = ("kalla@example.test", "mal@example.test")
+    company_ids = []
+    for label, orgnr, email in (
+        ("Källbolaget", "5566778899", addresses[0]),
+        ("Målbolaget", "5569668337", addresses[1]),
+    ):
+        company_ids.append(admin_work_companies.create_company({
+            "name": label, "orgnr": orgnr, "invoice_address": "Testgatan 1",
+            "invoice_contact": "Testkontakt", "invoice_reference": "Prov",
+            "login_name": f"Portalkontakt {label}", "email": email,
+        }, actor=actor))
+        assert supervisor_activate_account(email, "Tillfälligt testlösenord 1")
+    source_id, target_id = company_ids
+    identity = hash_value("9001011234")
+    with records_db.begin() as conn:
+        person_id = conn.execute(users_table.insert().values(
+            username="Syntetisk privatperson", email="person@example.test",
+            password="testhash", personnummer=identity,
+        )).inserted_primary_key[0]
+    admin_work_companies.change_connection(
+        source_id, actor=actor, operation="add", person_id=person_id, reason="Testkoppling",
+    )
+    source = admin_work_companies.get_company(source_id)
+    connection = source["connections"][0]
+    detail_url = f"/admin/foretag/{source_id}"
+    person = client.get(f"/admin/konton/active/{person_id}")
+    assert person.status_code == 200
+    assert f'href="{detail_url}#kopplingar"' in person.get_data(as_text=True)
+    assert "Aktiv åtkomst i företagsportalen" in person.get_data(as_text=True)
+    form = {
+        "action": "preview_move", "csrf_token": "test-token", "connection_id": connection["id"],
+        "connection_version": connection["version"], "target_company_id": target_id,
+    }
+
+    bypass = client.post(detail_url, data={
+        **form, "action": "move", "confirm": "yes", "reason": "En verifierad rättning",
+    })
+    assert bypass.status_code == 400
+    preview = client.post(detail_url, data=form)
+    assert preview.status_code == 200
+    body = preview.get_data(as_text=True)
+    assert "Målbolaget" in body
+    assert "5569668337" in body
+    assert "Portalkontakt Målbolaget" in body
+    assert "alla intyg" in body
+    assert supervisor_has_access(addresses[0], identity)
+    assert not supervisor_has_access(addresses[1], identity)
+    move = re.search(r'name="move_confirmation"\s+value="([^"]+)"', body)
+    assert move is not None
+
+    if recipient_changes:
+        login = admin_work_companies.get_company(target_id)["logins"][0]
+        admin_work_companies.update_login(
+            target_id, login["id"], {"name": login["name"], "email": "nytt-mal@example.test"},
+            actor=actor, version=login["version"],
+        )
+    saved = client.post(detail_url, data={
+        "action": "move", "move_confirmation": move.group(1), "csrf_token": "test-token",
+        "confirm": "yes", "reason": "En verifierad rättning",
+    })
+
+    assert saved.status_code == (409 if recipient_changes else 303)
+    assert supervisor_has_access(addresses[0], identity) == recipient_changes
+    assert supervisor_has_access(addresses[1], identity) != recipient_changes
+    assert not supervisor_has_access("nytt-mal@example.test", identity)
 
 
 def test_billing_export_filters_and_neutralizes_spreadsheet_formula(records_db):

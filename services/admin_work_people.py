@@ -51,6 +51,12 @@ from functions.internal_activation import (
     request_pending_activation,
 )
 from functions.private_account_lock import lock_private_account_writes
+from functions.supervisors import (
+    _email_reference_values,
+    find_company_login_addresses,
+    get_company_portal_logins,
+    unambiguous_portal_company_ids,
+)
 from functions.users import (
     _complete_standard_legacy_email,
     _other_account_with_email,
@@ -315,33 +321,109 @@ def _supervisor_rows(
     conn: Connection,
     table: Table,
     identity: str,
-) -> list[dict[str, Any]]:
+) -> list[RowMapping]:
     relation = table.c
     login = supervisors_table.c
-    account = company_users_table.c
-    company = companies_table.c
     rows = conn.execute(
         select(
             relation.id,
             relation.created_at,
-            company.id.label("company_id"),
-            company.name.label("company_name"),
+            relation.supervisor_email,
             login.name.label("login_name"),
-            login.id.is_not(None).label("access_confirmed"),
         )
-        .select_from(
-            table.outerjoin(supervisors_table, login.email == relation.supervisor_email)
-            .outerjoin(
-                company_users_table,
-                (account.email == relation.supervisor_email) & (account.role == "supervisor"),
-            )
-            .outerjoin(companies_table, company.id == account.company_id)
-        )
+        .select_from(table.outerjoin(supervisors_table, login.email == relation.supervisor_email))
         .where(relation.user_personnummer == identity)
         .order_by(relation.created_at.desc(), relation.id.desc())
         .limit(_DETAIL_LIMIT)
     ).mappings()
-    return [dict(item) for item in rows]
+    return list(rows)
+
+
+def _companies_for_supervisor_references(
+    conn: Connection, references: set[str]
+) -> tuple[dict[str, tuple[int, str]], dict[str, str]]:
+    aliases: dict[str, set[str]] = {}
+    known_addresses: dict[str, str] = {}
+    for reference in references:
+        try:
+            lookup_values = _email_reference_values(reference)
+        except ValueError:
+            continue
+        if len(lookup_values) == 2:
+            known_addresses[lookup_values[1]] = lookup_values[0]
+        for alias in lookup_values:
+            aliases.setdefault(alias, set()).add(reference)
+    if not aliases:
+        return {}, {}
+    unresolved = {
+        alias for alias in aliases if _is_valid_hash(alias) and alias not in known_addresses
+    }
+    known_addresses.update(find_company_login_addresses(conn, unresolved))
+    for hashed, address in known_addresses.items():
+        aliases.setdefault(address, set()).update(aliases[hashed])
+
+    account = company_users_table.c
+    company = companies_table.c
+    normalized_email = func.lower(func.trim(account.email)).label("email")
+    query = (
+        select(normalized_email, company.id, company.name)
+        .select_from(company_users_table.join(companies_table, company.id == account.company_id))
+        .where(account.role == "foretagskonto")
+    )
+    matches: dict[str, dict[int, str]] = {}
+    for login in conn.execute(query.where(normalized_email.in_(tuple(aliases)))):
+        for reference in aliases[login.email]:
+            matches.setdefault(reference, {})[login.id] = login.name
+    companies = {
+        reference: next(iter(companies.items()))
+        for reference, companies in matches.items()
+        if len(companies) == 1
+    }
+    return companies, known_addresses
+
+
+def _person_supervisor_details(
+    conn: Connection, identity: str, *, confirm_access: bool
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    connections = _supervisor_rows(conn, supervisor_connections_table, identity)
+    requests = _supervisor_rows(conn, supervisor_link_requests_table, identity)
+    companies, known_addresses = _companies_for_supervisor_references(
+        conn, {row["supervisor_email"] for row in (*connections, *requests)}
+    )
+    connection_company_ids = sorted({
+        companies[row["supervisor_email"]][0]
+        for row in connections
+        if row["supervisor_email"] in companies
+    })
+    portal_logins = get_company_portal_logins(conn, connection_company_ids) if confirm_access else {}
+    confirmed_company_ids = unambiguous_portal_company_ids(conn, portal_logins, known_addresses)
+
+    def describe(row: RowMapping, *, connection: bool) -> dict[str, Any]:
+        reference = row["supervisor_email"]
+        company = companies.get(reference)
+        portal = portal_logins.get(company[0]) if company else None
+        access_confirmed = (
+            connection
+            and company is not None
+            and company[0] in confirmed_company_ids
+            and portal is not None
+            and reference in portal.access_references
+        )
+        return {
+            "id": row["id"],
+            "created_at": row["created_at"],
+            "company_id": company[0] if company else None,
+            "company_name": company[1] if company else None,
+            "login_name": (
+                portal.name if access_confirmed and portal is not None else row["login_name"]
+            ),
+            "access_confirmed": access_confirmed,
+        }
+
+    return (
+        [describe(row, connection=True) for row in connections],
+        [describe(row, connection=False) for row in requests],
+    )
 
 
 def _organization_rows(conn: Connection, identity: str) -> list[dict[str, Any]]:
@@ -413,7 +495,11 @@ def person_detail(status: str, person_id: int) -> dict[str, Any] | None:
             return None
         identity = row["identity"]
         valid_identity = _is_valid_hash(identity)
+        conflict = not valid_identity or _account_conflict(conn, row)
         counts = _counts(conn, identity)
+        connections, supervisor_requests = _person_supervisor_details(
+            conn, identity, confirm_access=status == "active" and not conflict
+        )
         return dict(
             _read_account(row),
             audit_id=_audit_id(conn, identity),
@@ -423,13 +509,13 @@ def person_detail(status: str, person_id: int) -> dict[str, Any] | None:
             created_at=None,
             last_used_at=None,
             legacy_email=_is_valid_hash(row["email"]),
-            conflict=not valid_identity or _account_conflict(conn, row),
+            conflict=conflict,
             version=_version(row) if valid_identity else None,
             deletion_version=_deletion_version(row, counts) if valid_identity else None,
             deletion_counts=counts,
             certificates=_certificate_rows(conn, row),
-            connections=_supervisor_rows(conn, supervisor_connections_table, identity),
-            supervisor_requests=_supervisor_rows(conn, supervisor_link_requests_table, identity),
+            connections=connections,
+            supervisor_requests=supervisor_requests,
             requests=_organization_rows(conn, identity),
             messages=_message_rows(conn, row),
         )
