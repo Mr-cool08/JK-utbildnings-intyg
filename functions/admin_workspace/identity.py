@@ -24,6 +24,8 @@ from functions.emails.service import normalize_valid_email
 from functions.hashing import hash_password, verify_password
 
 
+RECOVERY_VALIDITY_MINUTES = 30
+
 @dataclass(frozen=True)
 class AdminIdentity:
     id: int
@@ -241,7 +243,8 @@ def issue_recovery(
         token = token_urlsafe(32)
         conn.execute(insert(recovery).values(
             account_id=account.id, account_version=account.version,
-            token_digest=_digest(token), expires_at=now + timedelta(minutes=30),
+            token_digest=_digest(token),
+            expires_at=now + timedelta(minutes=RECOVERY_VALIDITY_MINUTES),
         ))
         return account.recovery_email, token, account.id
 

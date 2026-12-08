@@ -2,11 +2,13 @@ from concurrent.futures import ThreadPoolExecutor
 from secrets import token_urlsafe
 from threading import Barrier
 
+import pytest
 from sqlalchemy import select
 
 from app import app
 from functions.admin_workspace import identity
 from functions.database import admin_accounts_table, admin_audit_log_table
+from functions.emails import service as email
 
 from admin_test_helpers import sign_in_admin
 
@@ -73,6 +75,49 @@ def test_recovery_link_is_single_use_and_updates_all_sessions(empty_db):
     assert not identity.complete_recovery(token, password, password)
     assert client.get("/admin").status_code == 302
     assert identity.authenticate("testadministratör", password).id == pk
+
+
+@pytest.mark.parametrize(
+    ("smtp_result", "expected_status", "expected_result"),
+    [
+        (True, 303, "smtp-accepterat"),
+        (False, 400, "avstängt"),
+        ("smtp_mottagare_avvisad", 400, "misslyckat"),
+        ("smtp_osakert", 400, "okänt"),
+    ],
+)
+def test_admin_recovery_records_the_real_delivery_result(
+    empty_db, monkeypatch, smtp_result, expected_status, expected_result,
+):
+    client = app.test_client()
+    actor = sign_in_admin(client, "ansvarig-handläggare")
+    target = sign_in_admin(app.test_client(), "testadministratör")
+    accounts = admin_accounts_table
+    with empty_db.begin() as conn:
+        conn.execute(accounts.update().where(accounts.c.id == target).values(
+            recovery_email="admin@example.test",
+        ))
+
+    def deliver(recipient, subject, body):
+        assert recipient == "admin@example.test"
+        assert "30 minuter" in body
+        assert "48 timmar" not in body
+        if isinstance(smtp_result, str):
+            raise email.EmailDeliveryError(smtp_result, "Lokalt provutfall")
+        return smtp_result
+
+    monkeypatch.setattr(email, "should_disable_email_sending", lambda: False)
+    monkeypatch.setattr(email, "send_email", deliver)
+    response = client.post(f"/admin/administratorer/{target}", data={
+        "action": "aterstall", "version": 1, "csrf_token": "test-token", "confirm": "ja",
+    })
+    assert response.status_code == expected_status
+    with empty_db.connect() as conn:
+        log = admin_audit_log_table
+        event = conn.execute(select(log).where(log.c.object_id == target)).one()
+    assert event.admin_id == actor
+    assert event.result == expected_result
+    assert "admin@example.test" not in event.details
 
 
 def test_old_flag_session_cannot_access_administrative_routes(empty_db):

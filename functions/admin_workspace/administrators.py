@@ -13,7 +13,8 @@ from functions.requests import register_public_submission
 
 from .core import clear_admin_session, current_admin, start_session, workspace
 from .identity import (
-    AdminConflict, authenticate, complete_recovery, create_administrator, issue_recovery,
+    RECOVERY_VALIDITY_MINUTES, AdminConflict, authenticate, complete_recovery,
+    create_administrator, issue_recovery,
     update_administrator,
 )
 
@@ -151,11 +152,15 @@ def _send_recovery(
     recipient, token, account_id = issued
     destination = base + url_for("admin_work.reset") + "#" + token
     try:
-        email.send_password_reset_email(recipient, destination)
+        accepted = email.send_password_reset_email(
+            recipient, destination, validity_minutes=RECOVERY_VALIDITY_MINUTES,
+        )
+    except email.EmailDeliveryError as exc:
+        outcome = "okänt" if exc.code == "smtp_osakert" else "misslyckat"
     except (RuntimeError, ValueError, OSError):
         outcome = "okänt"
     else:
-        outcome = "smtp-accepterat"
+        outcome = "smtp-accepterat" if accepted else "avstängt"
     log_admin_action(
         "Återställning", "begärde återställningsmejl för administratör", "",
         object_type="administratör", object_id=account_id, result=outcome,

@@ -429,9 +429,12 @@ def send_creation_email(to_email: str, link: str, *, expires_at: datetime | None
     return send_email(to_email, "Skapa ditt konto", body)
 
 
-def send_password_reset_email(to_email: str, link: str) -> bool:
+def send_password_reset_email(
+    to_email: str, link: str, *, validity_minutes: int | None = None,
+) -> bool:
     """Send a password reset email containing ``link``."""
 
+    validity = "48 timmar" if validity_minutes is None else f"{validity_minutes} minuter"
     safe_link = escape(link, quote=True)
     content = (
         "<p>Hej,</p>"
@@ -440,7 +443,7 @@ def send_password_reset_email(to_email: str, link: str) -> bool:
         f"{_render_action_button(link, 'Återställ lösenord')}"
         "<p>Om knappen inte fungerar kan du kopiera länken:</p>"
         f"<p><a href='{safe_link}'>{safe_link}</a></p>"
-        "<p>Länken är giltig i 48 timmar. Om du inte begärde detta kan du ignorera meddelandet.</p>"
+        f"<p>Länken är giltig i {validity}. Om du inte begärde detta kan du ignorera meddelandet.</p>"
     )
 
     body = format_email_html("Återställ ditt lösenord", content, accent_color="#2563eb")
