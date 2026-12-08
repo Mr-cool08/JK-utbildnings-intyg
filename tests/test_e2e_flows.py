@@ -1,9 +1,10 @@
 import io
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 import app
 import functions
 import pytest
+from admin_test_helpers import activate_private_test_account
 from course_categories import COURSE_CATEGORIES
 
 
@@ -97,7 +98,7 @@ def test_e2e_standardkonto_flow_registration_to_upload_and_share(empty_db, monke
     assert pending_user.orgnr_normalized == ""
     assert application == []
 
-    activation_path = urlparse(sent["link"]).path
+    activation_path = urlsplit(sent["link"])._replace(scheme="", netloc="").geturl()
     assert sent["recipient"] == "e2e.standard@example.com"
 
     activation_client = app.app.test_client()
@@ -183,7 +184,7 @@ def test_e2e_foretagskonto_flow_application_to_link_request_and_acceptance(
     personnummer = "9112121234"
     personnummer_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
     assert functions.admin_create_user("e2e.user@example.com", "E2E User", personnummer)
-    assert functions.user_create_user("UserStart123", personnummer_hash)
+    assert activate_private_test_account("UserStart123", personnummer_hash)
 
     public_client = app.app.test_client()
     apply_get = public_client.get("/ansok/foretagskonto")
@@ -242,7 +243,7 @@ def test_e2e_foretagskonto_flow_application_to_link_request_and_acceptance(
     )
     assert approve_response.status_code == 303
     assert len(outgoing_links) == 1
-    activation_path = urlparse(outgoing_links[0]).path
+    activation_path = urlsplit(outgoing_links[0]).path
     assert activation_path.startswith("/foretagskonto/skapa/")
     assert activation_path not in approve_response.get_data(as_text=True)
 

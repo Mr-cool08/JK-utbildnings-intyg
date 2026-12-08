@@ -177,8 +177,10 @@ def register_standard_account(
                     email=normalized_email,
                     personnummer=personnummer_hash,
                     orgnr_normalized=normalized_orgnr,
+                ).returning(
+                    pending_users_table.c.id, pending_users_table.c.activation_generation,
                 )
-            )
+            ).one()
         except IntegrityError as exc:
             raise ValueError("Kontot kunde inte skapas just nu. Försök igen senare.") from exc
 
@@ -227,14 +229,14 @@ def register_standard_account(
             "organization_request_created": bool(normalized_orgnr),
         }
         if before_commit is not None:
-            sent = before_commit(result)
+            sent = before_commit({**result, "activation_generation": created.activation_generation})
             if isinstance(sent, bool):
                 from functions.outbound_mail import record_registration_activation
 
                 try:
                     with conn.begin_nested():
                         record_registration_activation(
-                            conn, created.inserted_primary_key[0], sent=sent,
+                            conn, created.id, sent=sent,
                         )
                 except SQLAlchemyError as exc:
                     logger.warning(

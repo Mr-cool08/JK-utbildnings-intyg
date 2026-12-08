@@ -2,7 +2,7 @@
 import re
 from secrets import token_urlsafe
 from unittest.mock import Mock
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from sqlalchemy import select
@@ -177,10 +177,12 @@ def test_legacy_standard_application_approval_sends_private_activation(admin_cli
     send_creation.assert_called_once()
     recipient, link = send_creation.call_args.args
     assert recipient == email
-    activation_path = urlsplit(link).path
-    assert activation_path == f"/create_user/{functions.hash_value(personnummer)}"
-    assert activation_path not in approved.get_data(as_text=True)
-    assert app.app.test_client().get(activation_path).status_code == 200
+    activation = urlsplit(link)
+    assert activation.path == f"/create_user/{functions.hash_value(personnummer)}"
+    assert "activation_token" in parse_qs(activation.query)
+    assert activation.path not in approved.get_data(as_text=True)
+    activation_url = activation._replace(scheme="", netloc="").geturl()
+    assert app.app.test_client().get(activation_url).status_code == 200
     assert functions.get_application_request(application_id)["status"] == "approved"
     with functions.get_engine().connect() as conn:
         assert conn.scalar(select(functions.pending_users_table.c.email)) == email

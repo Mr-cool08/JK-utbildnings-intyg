@@ -9,6 +9,7 @@ from sqlalchemy import insert, select, update
 
 from admin_test_helpers import sign_in_admin
 from app import app
+from admin_test_helpers import activate_private_test_account
 from functions import database, users
 from functions.hashing import hash_value
 from functions.internal_activation import internal_activations_table, queue_activation
@@ -497,7 +498,7 @@ def test_notes_survive_activation_and_are_deleted_with_account(people_db):
         follow_up=True,
     )
     audit_id = people.person_detail("pending", pending_id)["audit_id"]
-    assert users.user_create_user("secret-password", hash_value(PERSONNUMMER))
+    assert activate_private_test_account("secret-password", hash_value(PERSONNUMMER))
     active = people.lookup_person(PERSONNUMMER)
     notes = people.list_notes("person", active["id"], status="active")
     assert [row["body"] for row in notes] == ["Intern uppföljning"]

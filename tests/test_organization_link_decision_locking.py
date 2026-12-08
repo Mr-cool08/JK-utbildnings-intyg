@@ -27,7 +27,7 @@ from functions.supervisors import (
     supervisor_activate_account,
     user_accept_link_request,
 )
-from functions.users import user_create_user
+from admin_test_helpers import activate_private_test_account
 from services import admin_work_companies as companies
 from services import admin_work_people as people
 
@@ -79,7 +79,7 @@ def _company_requested_link():
     company = _company_with_active_login()
     registered = register_standard_account("Testperson", "person@example.test", PERSONNUMMER)
     personnummer_hash = registered["personnummer_hash"]
-    assert user_create_user("Tillfälligt privatlösenord 1", personnummer_hash)
+    assert activate_private_test_account("Tillfälligt privatlösenord 1", personnummer_hash)
     assert create_supervisor_link_request(ADDRESS, PERSONNUMMER) == (True, "created")
     return company, personnummer_hash
 

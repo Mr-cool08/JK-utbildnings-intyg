@@ -7,8 +7,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 import app
-from admin_test_helpers import sign_in_admin
-from functions import admin_create_user, create_application_request, outbound_mail, user_create_user
+from admin_test_helpers import activate_private_test_account, sign_in_admin
+from functions import admin_create_user, create_application_request, outbound_mail
 from functions.admin_workspace import operations
 from functions.database import (
     admin_audit_log_table,
@@ -56,7 +56,7 @@ def test_workspace_search_protects_identifiers_and_scopes_return_link(empty_db, 
     personnummer = "19900101-1234"
     identity = hash_value(normalize_personnummer(personnummer))
     assert admin_create_user("rima@example.test", "Rima Sökbar", personnummer)
-    assert user_create_user(uuid4().hex, identity)
+    assert activate_private_test_account(uuid4().hex, identity)
     assert admin_create_user("jamie@example.test", "Jamie Sökbar", "19910101-1234")
     assert create_application_request(
         "foretagskonto", "Anna Sökbar", "ansokan@example.test", "556966-8337", "Sökbar AB",

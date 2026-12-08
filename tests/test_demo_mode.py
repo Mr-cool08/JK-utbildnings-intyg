@@ -4,6 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 
+from admin_test_helpers import activate_private_test_account
+
 import app
 import functions
 from functions import demo as demo_module
@@ -173,7 +175,7 @@ def test_debug_startup_does_not_seed_demo_certificates_for_another_account(
     assert functions.admin_create_user(
         "real.user@example.com", "Riktig användare", DEMO_PARAMS["user_personnummer"]
     )
-    assert functions.user_create_user("RealUserPassword1!", personnummer_hash)
+    assert activate_private_test_account("RealUserPassword1!", personnummer_hash)
 
     monkeypatch.setenv("DEV_MODE", "true")
     monkeypatch.setenv("ENABLE_DEMO_MODE", "true")

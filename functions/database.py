@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote_plus
+from uuid import uuid4
 
 from sqlalchemy import (
     Boolean,
@@ -75,7 +76,8 @@ pending_users_table = Table(
     Column("email", String, nullable=False),
     Column("personnummer", String, nullable=False, unique=True),
     Column("orgnr_normalized", String, nullable=False, server_default="", index=True),
-    Column("activation_generation", String(32)),
+    # Befintliga NULL-värden behåller äldre länkar. Appen ger nya rader ett eget värde.
+    Column("activation_generation", String(32), default=lambda: uuid4().hex),
 )
 
 users_table = Table(

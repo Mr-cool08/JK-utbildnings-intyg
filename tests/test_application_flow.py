@@ -705,6 +705,7 @@ def test_standard_application_approval_handles_pending_users_without_orgnr_defau
     assert pending_user is not None
     assert pending_user.email == "legacy-standard@example.com"
     assert pending_user.orgnr_normalized == ""
+    assert pending_user.activation_generation is not None
     assert application.status == "approved"
     assert application.reviewed_by == "admin"
 

@@ -2,8 +2,18 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 
-from functions.database import admin_accounts_table, get_engine
+from functions.database import admin_accounts_table, get_engine, pending_users_table
 from functions.hashing import hash_password
+from functions.users import user_create_user
+
+
+def activate_private_test_account(password, identity):
+    pending = pending_users_table.c
+    with get_engine().connect() as conn:
+        generation = conn.scalar(select(pending.activation_generation).where(
+            pending.personnummer == identity,
+        ))
+    return user_create_user(password, identity, activation_generation=generation)
 
 
 def register_test_admin(username="testadmin", password="endast för test"):

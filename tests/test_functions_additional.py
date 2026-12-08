@@ -11,6 +11,8 @@ from sqlalchemy.exc import OperationalError
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 
+from admin_test_helpers import activate_private_test_account  # noqa: E402
+
 import functions  # noqa: E402
 import functions.database as database_module  # noqa: E402
 
@@ -76,7 +78,7 @@ def test_admin_and_user_create_flow(empty_db, monkeypatch):
     assert pending_row.username == username
 
     pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert functions.user_create_user("secret", pnr_hash)
+    assert activate_private_test_account("secret", pnr_hash)
     assert functions.check_user_exists(email)
 
     with empty_db.connect() as conn:

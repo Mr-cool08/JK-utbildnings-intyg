@@ -14,7 +14,7 @@ from functions import outbound_mail
 from services import admin_work_companies, admin_work_people
 
 
-from admin_test_helpers import sign_in_admin
+from admin_test_helpers import activate_private_test_account, sign_in_admin
 
 
 def _admin_client():
@@ -152,7 +152,7 @@ def test_admin_delete_account_removes_records(empty_db, monkeypatch):
     email = "radera@example.com"
     assert functions.admin_create_user(email, "Radera", personnummer)
     pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert functions.user_create_user("StartLosen1!", pnr_hash)
+    assert activate_private_test_account("StartLosen1!", pnr_hash)
     functions.store_pdf_blob(pnr_hash, "test.pdf", b"%PDF", [COURSE_CATEGORIES[0][0]])
     functions.create_password_reset_token(personnummer, email)
 
@@ -264,7 +264,7 @@ def test_admin_delete_account_without_email(empty_db, monkeypatch):
     email = "utan-notis@example.com"
     assert functions.admin_create_user(email, "Utan Notis", personnummer)
     pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert functions.user_create_user("StartLosen1!", pnr_hash)
+    assert activate_private_test_account("StartLosen1!", pnr_hash)
 
     called = {"sent": False}
 
@@ -343,7 +343,7 @@ def test_password_reset_flow(empty_db, monkeypatch):
     email = "user@example.com"
     assert functions.admin_create_user(email, "Användare", personnummer)
     pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert functions.user_create_user("GamlaLosen123", pnr_hash)
+    assert activate_private_test_account("GamlaLosen123", pnr_hash)
 
     captured = {}
 
@@ -463,7 +463,7 @@ def test_legacy_admin_mail_routes_are_gone(empty_db, monkeypatch, path, activate
     assert functions.admin_create_user(email, "Testkonto", personnummer)
     if activate:
         pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-        assert functions.user_create_user("StartLosen1!", pnr_hash)
+        assert activate_private_test_account("StartLosen1!", pnr_hash)
 
     sent = []
 
@@ -499,7 +499,7 @@ def test_admin_list_accounts_returns_active_and_pending(empty_db):
     pnr_active_hash = functions.hash_value(
         functions.normalize_personnummer(personnummer_active)
     )
-    assert functions.user_create_user("StartLosen1!", pnr_active_hash)
+    assert activate_private_test_account("StartLosen1!", pnr_active_hash)
 
     personnummer_pending = "19900202-2345"
     email_pending = "vantande@example.com"
@@ -539,7 +539,7 @@ def test_admin_update_account_updates_record(empty_db):
     email = "uppdatera@example.com"
     assert functions.admin_create_user(email, "Uppdatera", personnummer)
     pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert functions.user_create_user("StartLosen1!", pnr_hash)
+    assert activate_private_test_account("StartLosen1!", pnr_hash)
 
     new_email = "ny@example.com"
     new_name = "Nytt Namn"
@@ -677,7 +677,7 @@ def test_admin_update_user_account_rejects_email_used_by_another_account(
     assert functions.admin_create_user(occupied_email, "Annan testperson", other_personnummer)
     if not other_is_pending:
         other_hash = functions.hash_value(functions.normalize_personnummer(other_personnummer))
-        assert functions.user_create_user("TillfalligtTestlosenord", other_hash)
+        assert activate_private_test_account("TillfalligtTestlosenord", other_hash)
 
     assert users_module.admin_update_user_account(personnummer, occupied_email, "Testperson") == (
         False, None, "email_in_use",
@@ -863,7 +863,7 @@ def test_admin_remove_supervisor_connection(empty_db):
     email = "konto@example.com"
     assert functions.admin_create_user(email, "Konto", personnummer)
     pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert functions.user_create_user("StartLosen1!", pnr_hash)
+    assert activate_private_test_account("StartLosen1!", pnr_hash)
 
     supervisor_email = "foretag@example.com"
     supervisor_hash = functions.hash_value(functions.normalize_email(supervisor_email))
@@ -931,7 +931,7 @@ def test_admin_change_supervisor_connection(empty_db):
     email = "flytta@example.com"
     assert functions.admin_create_user(email, "Flytta", personnummer)
     pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert functions.user_create_user("StartLosen1!", pnr_hash)
+    assert activate_private_test_account("StartLosen1!", pnr_hash)
 
     orgnr_old = "556966-8337"
     orgnr_new = "556677-8899"
@@ -1061,7 +1061,7 @@ def test_admin_remove_supervisor_connection_by_hash(empty_db):
     email = "hashkonto@example.com"
     assert functions.admin_create_user(email, "Hashkonto", personnummer)
     pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert functions.user_create_user("StartLosen1!", pnr_hash)
+    assert activate_private_test_account("StartLosen1!", pnr_hash)
 
     supervisor_email = "kopplad@example.com"
     supervisor_hash = functions.hash_value(functions.normalize_email(supervisor_email))
@@ -1313,7 +1313,7 @@ def test_password_reset_token_lifecycle(empty_db):
     email = "token@example.com"
     assert functions.admin_create_user(email, "Token", personnummer)
     pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert functions.user_create_user("StartLosen1!", pnr_hash)
+    assert activate_private_test_account("StartLosen1!", pnr_hash)
 
     token = functions.create_password_reset_token(personnummer, email)
     info = functions.get_password_reset(token)
@@ -1332,7 +1332,7 @@ def test_password_reset_token_expires(empty_db):
     email = "expired@example.com"
     assert functions.admin_create_user(email, "Utgången", personnummer)
     pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert functions.user_create_user("StartLosen1!", pnr_hash)
+    assert activate_private_test_account("StartLosen1!", pnr_hash)
 
     token = functions.create_password_reset_token(personnummer, email)
     token_hash = functions.hash_value(token)
@@ -1354,7 +1354,7 @@ def test_password_reset_token_requires_matching_user(empty_db):
 
     assert functions.admin_create_user(email, "Missing", personnummer)
     pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert functions.user_create_user("StartLosen1!", pnr_hash)
+    assert activate_private_test_account("StartLosen1!", pnr_hash)
 
     with pytest.raises(ValueError):
         functions.create_password_reset_token(personnummer, "other@example.com")
@@ -1509,8 +1509,9 @@ def test_admin_pending_person_activation_uses_saved_recipient(
     activation_path = urlsplit(sent["link"]).path
     assert activation_path.startswith("/create_user/")
     assert activation_path not in response.get_data(as_text=True)
+    assert urlsplit(sent["link"]).query.startswith("activation_token=")
     _assert_accepted_mail(empty_db, "private_activation")
-    assert app.app.test_client().get(activation_path).status_code == 200
+    assert app.app.test_client().get(sent["link"]).status_code == 200
 
 
 def test_admin_password_status_without_email(empty_db):
@@ -1566,7 +1567,7 @@ def test_admin_password_status_active_account(empty_db):
     email = "active@example.com"
     assert functions.admin_create_user(email, "Aktiv Användare", personnummer)
     pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert functions.user_create_user("AktivtLosen1!", pnr_hash)
+    assert activate_private_test_account("AktivtLosen1!", pnr_hash)
 
     with _admin_client() as client:
         response = client.post(
@@ -1591,7 +1592,7 @@ def test_admin_person_activation_rejects_active_account(empty_db, monkeypatch):
     email = "redanaktiv@example.com"
     assert functions.admin_create_user(email, "Redan Aktiv", personnummer)
     pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert functions.user_create_user("AktivtLosen1!", pnr_hash)
+    assert activate_private_test_account("AktivtLosen1!", pnr_hash)
 
     called = {"sent": False}
 

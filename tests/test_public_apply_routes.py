@@ -1,3 +1,5 @@
+from urllib.parse import parse_qs, urlsplit
+
 import pytest
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -61,6 +63,7 @@ def test_user_account_registration_ignores_orgnr_and_requires_email_verification
         pending_user = pending_users[0]
         assert pending_user.username == "Anna Användare"
         assert pending_user.orgnr_normalized == ""
+        assert pending_user.activation_generation is not None
 
         org_requests = conn.execute(functions.organization_link_requests_table.select()).fetchall()
         assert org_requests == []
@@ -69,8 +72,9 @@ def test_user_account_registration_ignores_orgnr_and_requires_email_verification
         assert applications == []
 
     assert sent["email"] == "anna@example.com"
-    assert "/create_user/" in sent["link"]
-    assert "?" not in sent["link"]
+    activation = urlsplit(sent["link"])
+    assert activation.path.startswith("/create_user/")
+    assert "activation_token" in parse_qs(activation.query)
     rows, total = outbound_mail.list_mail_history(kind=outbound_mail.REGISTRATION_ACTIVATION)
     assert total == 1
     assert rows[0]["status"] == "accepted"

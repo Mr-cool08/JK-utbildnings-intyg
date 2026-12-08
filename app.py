@@ -1774,9 +1774,14 @@ def _handle_standard_account_registration():
                         def _send_creation_email_before_commit(
                             registration_result: dict[str, str],
                         ) -> bool:
+                            identity = registration_result["personnummer_hash"]
+                            token = internal_activation.sign_private_activation(
+                                identity, registration_result["activation_generation"],
+                            )
                             creation_link = url_for(
                                 "create_user",
-                                pnr_hash=registration_result["personnummer_hash"],
+                                pnr_hash=identity,
+                                activation_token=token,
                                 _external=True,
                             )
                             try:

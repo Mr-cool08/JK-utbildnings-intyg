@@ -14,7 +14,7 @@ from course_categories import COURSE_CATEGORIES  # noqa: E402
 from services import admin_work_companies, admin_work_people  # noqa: E402
 
 
-from admin_test_helpers import sign_in_admin
+from admin_test_helpers import activate_private_test_account, sign_in_admin
 
 
 def _admin_client():
@@ -35,7 +35,7 @@ def supervisor_setup(empty_db):
 
     assert functions.admin_create_user(user_email, user_name, personnummer)
     pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert functions.user_create_user("Hemligt123", pnr_hash)
+    assert activate_private_test_account("Hemligt123", pnr_hash)
     functions.store_pdf_blob(pnr_hash, "intyg.pdf", b"%PDF-1.4", [])
 
     application_id = functions.create_application_request(
@@ -75,7 +75,7 @@ def second_connected_user(supervisor_setup):
     personnummer = "19850505-4321"
     assert functions.admin_create_user(email, name, personnummer)
     person_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert functions.user_create_user("Hemligt456", person_hash)
+    assert activate_private_test_account("Hemligt456", person_hash)
     pdf_id = functions.store_pdf_blob(
         person_hash,
         "andra-intyget.pdf",

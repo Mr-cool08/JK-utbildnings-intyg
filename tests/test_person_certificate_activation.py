@@ -172,7 +172,8 @@ def test_person_activation_sends_existing_queued_certificate_delivery_once(empty
     assert len(sent) == 1
     recipient, link = sent[0]
     assert recipient == EMAIL
-    assert client.get(urlsplit(link).path).status_code == 200
+    assert urlsplit(link).query.startswith("activation_token=")
+    assert client.get(link).status_code == 200
 
     _activate_from_person_page(client, account_id)
     assert _activation_job(empty_db, account_id) == accepted
