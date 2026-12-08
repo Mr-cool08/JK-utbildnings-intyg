@@ -168,28 +168,32 @@ def _queue_company_decision(conn, kind, application_id):
 
 
 @pytest.mark.parametrize(
-    ("dependency_table", "hashed_credential", "hashed_reference"),
+    ("dependency_table", "credential_format", "hashed_reference"),
     [
-        pytest.param(supervisor_connections_table, False, False, id="plaintext-connection"),
-        pytest.param(supervisor_connections_table, False, True, id="hash-connection"),
-        pytest.param(supervisor_link_requests_table, True, False, id="pending-link-request"),
-        pytest.param(supervisor_password_resets_table, False, False, id="current-reset"),
+        pytest.param(supervisor_connections_table, "plaintext", False, id="plaintext-connection"),
+        pytest.param(supervisor_connections_table, "plaintext", True, id="hash-connection"),
+        pytest.param(supervisor_link_requests_table, "hash", False, id="pending-link-request"),
+        pytest.param(supervisor_password_resets_table, "plaintext", False, id="current-reset"),
+        pytest.param(supervisor_connections_table, "missing", False, id="orphaned-plaintext"),
+        pytest.param(supervisor_connections_table, "missing", True, id="orphaned-hash"),
+        pytest.param(supervisor_link_requests_table, "missing", False, id="orphaned-request"),
     ],
 )
-def test_approval_preserves_detached_login_with_existing_dependencies(
-    approval_dependency_db, audit_calls, dependency_table, hashed_credential, hashed_reference,
+def test_approval_preserves_existing_login_dependencies(
+    approval_dependency_db, audit_calls, dependency_table, credential_format, hashed_reference,
 ):
     address = "fristaende@example.test"
     alias = hash_value(address)
-    credential_email = alias if hashed_credential else address
     stored_reference = alias if hashed_reference else address
     now = datetime.now(timezone.utc)
     application_id = _create_application(email=address)
     with approval_dependency_db.begin() as conn:
-        conn.execute(insert(supervisors_table).values(
-            email=credential_email, name="Fristående inloggning",
-            password=token_urlsafe(24), created_at=now - timedelta(minutes=10),
-        ))
+        if credential_format != "missing":
+            credential_email = alias if credential_format == "hash" else address
+            conn.execute(insert(supervisors_table).values(
+                email=credential_email, name="Fristående inloggning",
+                password=token_urlsafe(24), created_at=now - timedelta(minutes=10),
+            ))
         if dependency_table is supervisor_password_resets_table:
             dependency = {
                 "email": stored_reference,
@@ -207,7 +211,7 @@ def test_approval_preserves_detached_login_with_existing_dependencies(
                 "user_personnummer": personnummer,
             }
         conn.execute(insert(dependency_table).values(**dependency))
-        credential_before = conn.execute(select(supervisors_table)).one()
+        credential_before = conn.execute(select(supervisors_table)).one_or_none()
         dependency_before = conn.execute(select(dependency_table)).one()
         application_before = conn.execute(select(application_requests_table)).one()
 
@@ -219,31 +223,43 @@ def test_approval_preserves_detached_login_with_existing_dependencies(
     assert not audit_calls
     with approval_dependency_db.connect() as conn:
         assert conn.execute(select(application_requests_table)).one() == application_before
-        assert conn.execute(select(supervisors_table)).one() == credential_before
+        assert conn.execute(select(supervisors_table)).one_or_none() == credential_before
         assert conn.execute(select(dependency_table)).one() == dependency_before
-        for table in (companies_table, company_users_table, mail_deliveries_table):
+        for table in (
+            companies_table, company_users_table, mail_deliveries_table, pending_supervisors_table,
+        ):
             assert conn.execute(select(table)).first() is None
 
 
-@pytest.mark.parametrize("used_reset", [False, True], ids=["clean", "used-reset"])
-def test_approval_reuses_detached_login_without_blocking_dependencies(
-    approval_dependency_db, audit_calls, used_reset,
+@pytest.mark.parametrize(
+    ("reuse_login", "reset_state"),
+    [
+        pytest.param(True, None, id="reuse-clean"),
+        pytest.param(True, "used", id="reuse-used-reset"),
+        pytest.param(False, None, id="provision-fresh"),
+        pytest.param(False, "historical", id="provision-historical-reset"),
+    ],
+)
+def test_approval_provisions_or_reuses_login_without_blocking_dependencies(
+    approval_dependency_db, audit_calls, reuse_login, reset_state,
 ):
     address = "fristaende@example.test"
     now = datetime.now(timezone.utc)
     application_id = _create_application(email=address)
     with approval_dependency_db.begin() as conn:
-        conn.execute(insert(supervisors_table).values(
-            email=address, name="Fristående inloggning", password=token_urlsafe(24),
-            created_at=now - timedelta(minutes=10),
-        ))
-        if used_reset:
+        if reuse_login:
+            conn.execute(insert(supervisors_table).values(
+                email=address, name="Fristående inloggning", password=token_urlsafe(24),
+                created_at=now - timedelta(minutes=10),
+            ))
+        if reset_state is not None:
             conn.execute(insert(supervisor_password_resets_table).values(
                 email=address, token_hash=hash_value(token_urlsafe(24)),
-                created_at=now - timedelta(minutes=2), used_at=now - timedelta(minutes=1),
+                created_at=now - timedelta(minutes=2),
+                used_at=now - timedelta(minutes=1) if reset_state == "used" else None,
             ))
-        credential_before = conn.execute(select(supervisors_table)).one()
-        reset_before = conn.execute(select(supervisor_password_resets_table)).first()
+        credential_before = conn.execute(select(supervisors_table)).one_or_none()
+        reset_before = conn.execute(select(supervisor_password_resets_table)).one_or_none()
 
     result = applications.decide_application(
         application_id, "approved", "", queue_mail=_queue_company_decision, **_REVIEWER
@@ -252,16 +268,27 @@ def test_approval_reuses_detached_login_without_blocking_dependencies(
     assert result["status"] == "approved"
     assert len(audit_calls) == 1
     with approval_dependency_db.connect() as conn:
-        assert conn.execute(select(supervisors_table)).one() == credential_before
-        assert conn.execute(select(pending_supervisors_table)).first() is None
-        assert conn.execute(select(supervisor_password_resets_table)).first() == reset_before
+        assert conn.execute(select(supervisors_table)).one_or_none() == credential_before
+        pending = conn.execute(select(pending_supervisors_table)).one_or_none()
+        assert conn.execute(select(supervisor_password_resets_table)).one_or_none() == reset_before
+        if reuse_login:
+            assert pending is None
+            expected_account_id = credential_before.id
+            expected_mail_kind = "application_company_reset"
+        else:
+            assert pending is not None
+            assert pending.email == address
+            if reset_state == "historical":
+                assert reset_before.created_at < pending.created_at
+            expected_account_id = pending.id
+            expected_mail_kind = "application_company_activation"
         membership = conn.execute(select(company_users_table)).one()
         assert membership.email == address
         assert membership.created_via_application_id == application_id
         message = conn.execute(select(mail_deliveries_table)).one()
-        assert message.account_id == credential_before.id
+        assert message.account_id == expected_account_id
         assert (message.id, message.kind, message.state) == (
-            result["mail_id"], "application_company_reset", "queued",
+            result["mail_id"], expected_mail_kind, "queued",
         )
 
 

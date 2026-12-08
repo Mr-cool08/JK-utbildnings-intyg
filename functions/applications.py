@@ -474,7 +474,8 @@ def approve_application_request(
         if existing_user:
             raise ValueError("E-postadressen är redan registrerad.")
 
-        if active_credential is not None or pending_credential is not None:
+        # Äldre kopplingar kan finnas kvar även när inloggningen har tagits bort.
+        if application.account_type == "foretagskonto":
             dependencies = company_login_dependencies(
                 conn, email_references, active_account=active_credential,
             )
