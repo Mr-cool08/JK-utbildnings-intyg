@@ -999,8 +999,25 @@ def test_admin_change_supervisor_connection(empty_db):
             headers={"X-CSRF-Token": "test-token"},
         )
         assert legacy.status_code == 410
-        response = _company_connection_form(
+        without_preview = _company_connection_form(
             client, old_company_id, "move", target_company_id=new_company_id,
+        )
+        assert without_preview.status_code == 400
+        assert functions.supervisor_has_access(supervisor_old_email, pnr_hash)
+        assert not functions.supervisor_has_access(supervisor_new_email, pnr_hash)
+
+        preview = _company_connection_form(
+            client, old_company_id, "preview_move", target_company_id=new_company_id,
+        )
+        assert preview.status_code == 200
+        preview_body = preview.get_data(as_text=True)
+        assert "Nytt AB" in preview_body
+        confirmation = re.search(
+            r'name="move_confirmation"\s+value="([^"]+)"', preview_body,
+        )
+        assert confirmation is not None
+        response = _company_connection_form(
+            client, old_company_id, "move", move_confirmation=confirmation.group(1),
         )
     assert response.status_code == 303
 
