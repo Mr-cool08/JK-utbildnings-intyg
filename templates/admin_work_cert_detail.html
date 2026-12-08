@@ -92,13 +92,21 @@
                     <dd>{{ certificate.category_labels|join(', ') or 'Inga sparade kategorier' }}</dd>
                 </div>
             </dl>
-            {% if related_companies %}
+            {% if related_companies or not related_companies_complete %}
                 <h3>Kopplade företag</h3>
-                <ul>
-                    {% for company in related_companies %}
-                        <li>{% if company.url %}<a href="{{ company.url }}">{{ company.name }}</a>{% else %}{{ company.name }}{% endif %}</li>
-                    {% endfor %}
-                </ul>
+                {% if related_companies %}
+                    <ul>
+                        {% for company in related_companies %}
+                            <li>{% if company.url %}<a href="{{ company.url }}">{{ company.name }}</a>{% else %}{{ company.name }}{% endif %}</li>
+                        {% endfor %}
+                    </ul>
+                {% endif %}
+                {% if not related_companies_complete %}
+                    <p class="work-cert-help">Äldre företagskopplingar visas bara när de kan verifieras här. Fler kopplingar kan finnas.</p>
+                    {% if certificate.owner_url %}
+                        <p><a href="{{ certificate.owner_url }}#kopplingar">Visa personens samlade kopplingar</a></p>
+                    {% endif %}
+                {% endif %}
             {% endif %}
             <a class="btn btn-danger" href="{{ url_for('admin_work.certificate_delete', pdf_id=certificate.id, return_state=return_state or none) }}">Gå till radering</a>
         </aside>

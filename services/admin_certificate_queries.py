@@ -208,6 +208,12 @@ class CertificateCompany:
     name: str
 
 
+@dataclass(frozen=True)
+class CertificateCompanyLookup:
+    companies: list[CertificateCompany]
+    complete: bool
+
+
 _ownership = user_pdfs_table.outerjoin(
     users_table, user_pdfs_table.c.personnummer == users_table.c.personnummer
 ).outerjoin(
@@ -448,10 +454,14 @@ def _legacy_company_candidates(
     company_id: int | None,
     references: set[str],
     hashed_addresses: list[str],
-) -> list[Row]:
+) -> tuple[list[Row], bool]:
     budget = _MAX_COMPANY_ADDRESS_HASHES - len(hashed_addresses)
+    plaintext_contacts = contacts.where(
+        company_users_table.c.email.contains("@", autoescape=True),
+        company_users_table.c.email.not_in(hashed_addresses),
+    )
     if not budget:
-        return []
+        return [], conn.execute(plaintext_contacts.limit(1)).first() is None
 
     owner_hash = (
         select(user_pdfs_table.c.personnummer)
@@ -483,10 +493,6 @@ def _legacy_company_candidates(
         func.lower(func.trim(company_users_table.c.name)).in_(supervisor_names),
         func.lower(func.trim(companies_table.c.name)).in_(supervisor_names),
     )
-    plaintext_contacts = contacts.where(
-        company_users_table.c.email.contains("@", autoescape=True),
-        company_users_table.c.email.not_in(hashed_addresses),
-    )
     candidates = list(
         conn.execute(
             plaintext_contacts.where(candidate)
@@ -498,27 +504,27 @@ def _legacy_company_candidates(
         )
     )
     remaining = budget - len(candidates)
-    if remaining:
-        # En liten katalog kan kontrolleras komplett. Stora kataloger kräver ett verifierbart urval.
-        other_contacts = list(
-            conn.execute(
-                plaintext_contacts.where(
-                    company_users_table.c.email.not_in([row.email for row in candidates])
-                )
-                .order_by(company_users_table.c.id)
-                .limit(remaining + 1)
+    # Läs en extra rad för att upptäcka avgränsningen även om budgeten är slut.
+    other_contacts = list(
+        conn.execute(
+            plaintext_contacts.where(
+                company_users_table.c.email.not_in([row.email for row in candidates])
             )
+            .order_by(company_users_table.c.id)
+            .limit(remaining + 1)
         )
-        if len(other_contacts) <= remaining:
-            candidates.extend(other_contacts)
-    return candidates
+    )
+    complete = len(other_contacts) <= remaining
+    if complete:
+        candidates.extend(other_contacts)
+    return candidates, complete
 
 
 def get_certificate_companies(
     conn: Connection, certificate_id: int, *, company_id: int | None = None
-) -> list[CertificateCompany]:
+) -> CertificateCompanyLookup:
     if not 1 <= certificate_id <= MAX_DATABASE_ID:
-        return []
+        return CertificateCompanyLookup([], True)
     emails = conn.scalars(
         select(supervisor_connections_table.c.supervisor_email)
         .join(
@@ -528,13 +534,14 @@ def get_certificate_companies(
         .where(user_pdfs_table.c.id == certificate_id)
     ).all()
     references = set()
+    complete = True
     for email in emails:
         try:
             references.add(normalize_email_reference(email))
         except ValueError:
-            continue
+            complete = False
     if not references:
-        return []
+        return CertificateCompanyLookup([], complete)
     contacts = (
         select(companies_table.c.id, companies_table.c.name, company_users_table.c.email)
         .join(company_users_table, company_users_table.c.company_id == companies_table.c.id)
@@ -542,8 +549,10 @@ def get_certificate_companies(
     )
     matches = conn.execute(contacts.where(company_users_table.c.email.in_(references))).all()
     companies = {row.id: CertificateCompany(row.id, row.name) for row in matches}
-    unmatched = references.difference(row.email for row in matches)
-    legacy_references = {value for value in unmatched if _is_valid_hash(value)}
+    matched_references = {row.email for row in matches}
+    unmatched = references - matched_references
+    legacy_references = {value for value in references if _is_valid_hash(value)}
+    confirmed_legacy = legacy_references & matched_references
     plaintext_references = {value for value in references if not _is_valid_hash(value)}
     hashed_addresses: list[str] = []
     has_legacy_contacts = contacts.where(
@@ -557,19 +566,30 @@ def get_certificate_companies(
         hashed_addresses = sorted(
             plaintext_references, key=lambda value: (value not in unmatched, value)
         )[:address_budget]
-        aliases = _email_references(hashed_addresses).difference(hashed_addresses)
+        complete = complete and len(hashed_addresses) == len(plaintext_references)
+        aliases = set()
+        for address in hashed_addresses:
+            address_aliases = _email_references([address]) - {address}
+            aliases.update(address_aliases)
+            if address in matched_references:
+                confirmed_legacy.update(legacy_references & address_aliases)
         for row in conn.execute(contacts.where(company_users_table.c.email.in_(aliases))):
             companies[row.id] = CertificateCompany(row.id, row.name)
 
     if legacy_references:
-        candidates = _legacy_company_candidates(
+        candidates, legacy_complete = _legacy_company_candidates(
             conn, contacts, certificate_id, company_id, legacy_references, hashed_addresses
         )
+        complete = complete and legacy_complete
         for row in candidates:
             # Namn och organisation avgränsar bara sökningen. Matcha den sparade kopplingen exakt.
-            if legacy_references.intersection(_email_references([row.email])):
+            verified = legacy_references.intersection(_email_references([row.email]))
+            if verified:
+                confirmed_legacy.update(verified)
                 companies[row.id] = CertificateCompany(row.id, row.name)
-    return sorted(companies.values(), key=lambda company: (company.name.casefold(), company.id))
+        complete = complete and confirmed_legacy == legacy_references
+    ordered = sorted(companies.values(), key=lambda company: (company.name.casefold(), company.id))
+    return CertificateCompanyLookup(ordered, complete)
 
 
 def get_company(conn: Connection, company_id: int) -> RowMapping | None:

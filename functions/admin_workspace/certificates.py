@@ -270,7 +270,7 @@ def certificate_detail(pdf_id: int) -> ResponseReturnValue:
         record = queries.get_certificate(conn, pdf_id)
         if record is None:
             abort(404)
-        related = queries.get_certificate_companies(
+        company_lookup = queries.get_certificate_companies(
             conn, pdf_id, company_id=_saved_filters(return_state).company_id
         )
         history = queries.get_certificate_history(conn, pdf_id)
@@ -295,7 +295,7 @@ def certificate_detail(pdf_id: int) -> ResponseReturnValue:
         revision = request.form.get("revision", "")
     companies = [
         {"name": company.name, "url": _related_url("company_detail", company_id=company.id)}
-        for company in related
+        for company in company_lookup.companies
     ]
     return _render(
         "detail",
@@ -305,6 +305,7 @@ def certificate_detail(pdf_id: int) -> ResponseReturnValue:
         revision=revision,
         back_url=back_url,
         related_companies=companies,
+        related_companies_complete=company_lookup.complete,
         history=history,
         return_state=return_state,
     ), status

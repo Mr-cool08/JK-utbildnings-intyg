@@ -1692,6 +1692,16 @@ def _migration_0029_admin_delivery_history(conn: Connection) -> None:
     )
 
 
+def _migration_0032_admin_upload_receipt_sqlite_unlink(conn: Connection) -> None:
+    if conn.dialect.name == "sqlite":
+        # Kvittot behöver bryta länken vid radering även utan aktiverade främmande nycklar.
+        conn.exec_driver_sql(
+            "CREATE TRIGGER IF NOT EXISTS trg_admin_upload_receipts_unlink_pdf "
+            "AFTER DELETE ON user_pdfs FOR EACH ROW "
+            "BEGIN UPDATE admin_upload_receipts SET pdf_id = NULL WHERE pdf_id = OLD.id; END"
+        )
+
+
 MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0001_companies", _migration_0001_companies),
     ("0002_remove_phone_columns", _migration_0002_remove_phone_columns),
@@ -1758,6 +1768,7 @@ MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0027_admin_case_notes", _migration_0027_admin_case_notes),
     ("0028_admin_upload_receipts", _migration_0028_admin_upload_receipts),
     ("0029_admin_delivery_history", _migration_0029_admin_delivery_history),
+    ("0032_admin_upload_receipt_sqlite_unlink", _migration_0032_admin_upload_receipt_sqlite_unlink),
 ]
 
 

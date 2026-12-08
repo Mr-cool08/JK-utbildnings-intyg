@@ -232,7 +232,6 @@ def update_category(pdf_id: int, revision: str, category: str, admin: str) -> bo
 def delete_certificate(pdf_id: int, revision: str, admin: str) -> None:
     with pdf_write_transaction() as conn:
         _lock_certificate(conn, pdf_id, revision)
-        conn.execute(update(receipts).where(receipts.c.pdf_id == pdf_id).values(pdf_id=None))
         conn.execute(delete(pdfs).where(pdfs.c.id == pdf_id))
         _audit(conn, admin, "Intyg raderat", "Filen och dess metadata raderades.", pdf_id)
 

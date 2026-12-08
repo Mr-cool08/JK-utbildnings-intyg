@@ -21,9 +21,15 @@ import functions
 import test_internal_api as internal_api_test
 from course_categories import COURSE_CATEGORIES
 from functions import outbound_mail
-from functions.database import admin_audit_log_table
+from functions.database import (
+    admin_audit_log_table,
+    admin_upload_receipts_table,
+    run_migrations,
+    schema_migrations_table,
+)
 from functions.emails import service as email_service
 from scripts import send_expiry_reminders
+from services.admin_work_people import person_detail
 from services.pdf_scanner import ScanVerdict
 
 
@@ -344,6 +350,125 @@ def test_upload_warns_of_byte_identical_existing_certificate_for_only_its_owner(
     assert detail.status_code == 200
     assert "Sparat filnamn" in detail.get_data(as_text=True)
     assert ">intyg.pdf</dd>" in detail.get_data(as_text=True)
+
+
+@pytest.mark.parametrize("delete_account", [False, True], ids=["certificate", "account"])
+def test_upload_receipt_never_points_to_private_upload_reusing_deleted_id(
+    empty_db, admin_client, delete_account
+):
+    owner_id, _ = _insert_owner(empty_db)
+    original_upload = (PDF_CONTENT, "forsta-intyget.pdf")
+    form = _upload_form(admin_client, owner_id=owner_id)
+    partial = _post_upload(
+        admin_client, form, [original_upload, (b"inte en pdf", "misslyckat-intyg.pdf")]
+    )
+    assert partial.status_code == 200
+    (original,) = _pdf_rows(empty_db)
+    assert _UploadRetryInputs(partial).data.getlist("row") == ["1"]
+
+    if delete_account:
+        account = person_detail("active", owner_id)
+        assert account is not None
+        account_deleted = admin_client.post(
+            f"/admin/konton/active/{owner_id}",
+            data={
+                "action": "delete",
+                "confirm": "yes",
+                "version": account["deletion_version"],
+                "csrf_token": form["csrf_token"],
+            },
+        )
+        assert account_deleted.status_code == 303
+        assert urlsplit(account_deleted.location).path == "/admin/konton"
+        assert _pdf_rows(empty_db) == []
+        new_owner_id, _ = _insert_owner(empty_db)
+        assert new_owner_id == owner_id
+
+    customer = app.app.test_client()
+    customer.environ_base["REMOTE_ADDR"] = "203.0.113.42"
+    login_form = _FormInputs(customer.get("/login")).values
+    login = customer.post(
+        "/login",
+        data={
+            "personnummer": PERSONNUMMER,
+            "password": "Testkonto123",
+            "csrf_token": login_form["csrf_token"],
+        },
+    )
+    assert login.status_code == 302 and login.location == "/dashboard"
+    with customer.session_transaction() as state:
+        csrf = state["csrf_token"]
+    if not delete_account:
+        deleted = customer.post(
+            f"/dashboard/intyg/{original.id}/ta-bort", data={"csrf_token": csrf}
+        )
+        assert deleted.status_code == 302 and deleted.location == "/dashboard"
+        assert _pdf_rows(empty_db) == []
+
+    replacement_filename = "nytt-fristaende-intyg.pdf"
+    replacement_content = b"%PDF-1.4 ett nytt privat intyg"
+    uploaded = customer.post(
+        "/dashboard/ladda-upp",
+        data={
+            "certificate": (io.BytesIO(replacement_content), replacement_filename),
+            "category": DEFAULT_CATEGORY,
+            "csrf_token": csrf,
+        },
+    )
+    assert uploaded.status_code == 302 and uploaded.location == "/dashboard"
+    (replacement,) = _pdf_rows(empty_db)
+    assert replacement.id == original.id
+    replacement_url = f"{CERTIFICATES_URL}/{replacement.id}"
+
+    replay = _post_upload(admin_client, form, [original_upload])
+    assert replay.status_code == 200
+    assert "Filen är redan sparad." in replay.get_data(as_text=True)
+    assert all(urlsplit(link).path != replacement_url for link in _FormInputs(replay).links)
+    assert len(_pdf_rows(empty_db)) == 1
+
+    retry = _submit_retry(admin_client, partial, {1: (PDF_CONTENT, "korrigerat-intyg.pdf")})
+    assert retry.status_code == 200
+    retry_body = retry.get_data(as_text=True)
+    assert "2 av 2 intyg har sparats" in retry_body
+    assert replacement_filename not in retry_body
+    assert all(urlsplit(link).path != replacement_url for link in _FormInputs(retry).links)
+    assert [(row.filename, row.content) for row in _pdf_rows(empty_db)] == [
+        (replacement_filename, replacement_content),
+        ("korrigerat-intyg.pdf", PDF_CONTENT),
+    ]
+
+
+def test_sqlite_receipt_unlink_migration_preserves_existing_receipt(empty_db):
+    _, _, pdf_id = _seed_pdf(empty_db)
+    receipts = admin_upload_receipts_table
+    migrations = schema_migrations_table
+    migration = "0032_admin_upload_receipt_sqlite_unlink"
+    with empty_db.begin() as conn:
+        assert conn.scalar(
+            select(migrations.c.version).where(migrations.c.version == "0028_admin_upload_receipts")
+        ) == "0028_admin_upload_receipts"
+        conn.exec_driver_sql("DROP TRIGGER trg_admin_upload_receipts_unlink_pdf")
+        conn.execute(migrations.delete().where(migrations.c.version == migration))
+        conn.execute(
+            insert(receipts).values(upload_id="aldre-kvitto", digest="a" * 64, pdf_id=pdf_id)
+        )
+        before = conn.execute(select(receipts)).one()
+
+    run_migrations(empty_db)
+    with empty_db.begin() as conn:
+        # Kör själva migrationssteget igen medan triggern redan finns.
+        conn.execute(migrations.delete().where(migrations.c.version == migration))
+    run_migrations(empty_db)
+
+    with empty_db.connect() as conn:
+        applied = select(migrations.c.version).where(migrations.c.version == migration)
+        assert conn.scalar(applied) == migration
+        assert conn.execute(select(receipts)).one() == before
+
+    assert functions.delete_user_pdf(PERSONNUMMER, pdf_id)
+    with empty_db.connect() as conn:
+        after = conn.execute(select(receipts)).one()
+    assert after._mapping == {**before._mapping, "pdf_id": None}
 
 
 def test_concurrent_replays_of_same_row_commit_once(empty_db, admin_client, monkeypatch):
@@ -953,6 +1078,55 @@ def test_company_filter_uses_active_links_and_stockholm_upload_date(empty_db, ad
         assert details.status_code == 200
         company_url = f"/admin/foretag/{company_id}"
         assert (company_url in _FormInputs(details).links) is expected
+
+
+def test_certificate_reports_incomplete_legacy_company_lookup(empty_db, admin_client):
+    owner_id, owner_hash, pdf_id = _seed_pdf(empty_db)
+    company_count = 17
+    legacy_reference = functions.hash_value(f"kontakt-{company_count}@example.test")
+    with empty_db.begin() as conn:
+        conn.execute(
+            insert(functions.companies_table),
+            [
+                {"id": index, "name": f"Företag {index}", "orgnr": f"556900{index:04d}"}
+                for index in range(1, company_count + 1)
+            ],
+        )
+        conn.execute(
+            insert(functions.company_users_table),
+            [
+                {
+                    "company_id": index,
+                    "role": "foretagskonto",
+                    "name": f"Kontakt {index}",
+                    "email": f"kontakt-{index}@example.test",
+                }
+                for index in range(1, company_count + 1)
+            ],
+        )
+        conn.execute(
+            insert(functions.supervisors_table).values(
+                name="Äldre inloggning",
+                email=legacy_reference,
+                password=functions.hash_password("Foretagskonto123"),
+            )
+        )
+        conn.execute(
+            insert(functions.supervisor_connections_table).values(
+                supervisor_email=legacy_reference,
+                user_personnummer=owner_hash,
+            )
+        )
+
+    details = admin_client.get(f"{CERTIFICATES_URL}/{pdf_id}")
+
+    assert details.status_code == 200
+    assert "Fler kopplingar kan finnas." in details.get_data(as_text=True)
+    person_url = f"/admin/konton/active/{owner_id}"
+    assert f"{person_url}#kopplingar" in _FormInputs(details).links
+    person = admin_client.get(person_url)
+    assert person.status_code == 200
+    assert 'id="kopplingar"' in person.get_data(as_text=True)
 
 
 def test_batch_requires_signed_preview_and_exports_selected_safe_values(empty_db, admin_client):
