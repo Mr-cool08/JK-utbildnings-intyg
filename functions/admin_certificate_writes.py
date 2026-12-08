@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from flask import current_app
-from sqlalchemy import Connection, and_, delete, insert, literal, or_, select, union_all, update
+from sqlalchemy import Connection, and_, delete, func, insert, literal, or_, select, union_all, update
 from werkzeug.datastructures import FileStorage
 
 from course_categories import normalize_category_slugs
@@ -29,12 +29,15 @@ from functions.pdf_storage import (
     store_new_pdf_blobs,
 )
 from functions.private_account_lock import lock_import_operation, lock_private_account_writes
+from services.admin_certificate_queries import certificate_import_version
 
 
 MAX_UPLOAD_ROWS = 20
 MAX_NOTE_LENGTH = 300
 UPLOAD_TOKEN_AGE = 24 * 60 * 60
 RECEIPT_RETENTION = timedelta(days=2)
+MAX_DUPLICATE_CANDIDATES = 32
+MAX_DUPLICATE_COMPARE_BYTES = 16 * 1024 * 1024
 PERSONNUMMER_PATTERN = re.compile(r"(?:[0-9]{2})?[0-9]{6}[-+]?[0-9]{4}")
 
 
@@ -66,6 +69,14 @@ class UploadResult:
     pdf_id: int | None
     status: str
     activation_mail_id: int | None = None
+    duplicate_content: bool = False
+
+
+@dataclass(frozen=True)
+class SavedUploadRow:
+    index: int
+    pdf_id: int | None
+    filename: str | None
 
 
 def stockholm_today() -> date:
@@ -93,6 +104,7 @@ def _revision(row: Any) -> str:
         row.note,
         row.expires_on,
         row.uploaded_at,
+        row.import_version,
     )
 
 
@@ -110,6 +122,7 @@ def _editable_certificate():
         pdfs.c.note,
         pdfs.c.expires_on,
         pdfs.c.uploaded_at,
+        certificate_import_version(),
     )
 
 
@@ -119,7 +132,7 @@ def _lock_certificate(conn: Connection, pdf_id: int, revision: str) -> Any:
         raise CertificateMissing("Intyget finns inte längre.")
     lock_pdf_writes(conn, owner)
     row = conn.execute(
-        _editable_certificate().where(pdfs.c.id == pdf_id).with_for_update()
+        _editable_certificate().where(pdfs.c.id == pdf_id).with_for_update(of=pdfs)
     ).one_or_none()
     if row is None:
         raise CertificateMissing("Intyget finns inte längre.")
@@ -170,7 +183,7 @@ def update_metadata(
     expiry_raw: str,
     admin: str,
 ) -> bool:
-    category = category_value(category)
+    selected_category = category_value(category) if category else None
     note = note_value(note)
     with pdf_write_transaction() as conn:
         row = _lock_certificate(conn, pdf_id, revision)
@@ -191,7 +204,7 @@ def update_metadata(
             except ValueError as exc:
                 raise CertificateFieldError("filename", str(exc)) from exc
         for field, value, label in (
-            ("categories", category, "kategori"),
+            ("categories", selected_category or row.categories, "kategori"),
             ("note", note, "anteckning"),
             ("expires_on", expires_on, "utgångsdatum"),
         ):
@@ -219,6 +232,7 @@ def update_category(pdf_id: int, revision: str, category: str, admin: str) -> bo
 def delete_certificate(pdf_id: int, revision: str, admin: str) -> None:
     with pdf_write_transaction() as conn:
         _lock_certificate(conn, pdf_id, revision)
+        conn.execute(update(receipts).where(receipts.c.pdf_id == pdf_id).values(pdf_id=None))
         conn.execute(delete(pdfs).where(pdfs.c.id == pdf_id))
         _audit(conn, admin, "Intyg raderat", "Filen och dess metadata raderades.", pdf_id)
 
@@ -330,6 +344,43 @@ def _prior_upload(
     return None, batch is not None
 
 
+def saved_upload_rows(batch_id: str, personnummer: str) -> list[SavedUploadRow]:
+    row_keys = {f"i:{batch_id}{index:02d}": index for index in range(MAX_UPLOAD_ROWS)}
+    with pdf_read_connection() as conn:
+        owner = conn.scalar(
+            select(receipts.c.digest).where(receipts.c.upload_id == f"i:{batch_id}ag")
+        )
+        if owner is None or not hmac.compare_digest(owner, upload_owner_key(personnummer)):
+            return []
+        rows = conn.execute(
+            select(receipts.c.upload_id, pdfs.c.id, pdfs.c.filename)
+            .select_from(receipts)
+            .outerjoin(
+                pdfs, and_(receipts.c.pdf_id == pdfs.c.id, pdfs.c.personnummer == personnummer)
+            )
+            .where(receipts.c.upload_id.in_(row_keys))
+        )
+        return [SavedUploadRow(row_keys[row.upload_id], row.id, row.filename) for row in rows]
+
+
+def _has_identical_pdf(conn: Connection, personnummer: str, pdf_id: int, content: bytes) -> bool:
+    # Läs aldrig ut befintliga PDF:er. Jämför bara ett begränsat antal lika stora filer i databasen.
+    size = len(content)
+    limit = min(MAX_DUPLICATE_CANDIDATES, max(1, MAX_DUPLICATE_COMPARE_BYTES // max(1, size)))
+    candidates = (
+        select(pdfs.c.id)
+        .where(
+            pdfs.c.personnummer == personnummer,
+            pdfs.c.id != pdf_id,
+            func.length(pdfs.c.content) == size,
+        )
+        .order_by(pdfs.c.id.desc())
+        .limit(limit)
+    )
+    match = select(pdfs.c.id).where(pdfs.c.id.in_(candidates), pdfs.c.content == content).limit(1)
+    return conn.scalar(match) is not None
+
+
 def _upload_fingerprint(
     file: FileStorage, category: str, note: str, expires_on: date | None
 ) -> str:
@@ -387,6 +438,7 @@ def save_upload_row(
         )
         pending_id, created = _pending_account(conn, target, existing_batch)
         pdf_id = store_new_pdf_blobs(target.personnummer, [blob], conn=conn)[0]
+        duplicate_content = _has_identical_pdf(conn, target.personnummer, pdf_id, blob.content)
         conn.execute(
             insert(receipts).values(
                 upload_id=f"i:{batch_id}{index:02d}",
@@ -410,7 +462,7 @@ def save_upload_row(
                 object_type="privatkonto_vantande",
                 object_id=pending_id,
             )
-    return UploadResult(pdf_id, "saved", activation_mail_id)
+    return UploadResult(pdf_id, "saved", activation_mail_id, duplicate_content)
 
 
 def prune_upload_receipts() -> None:

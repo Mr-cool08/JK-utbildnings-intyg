@@ -34,9 +34,9 @@
                 <div class="work-cert-fields">
                     <label class="work-cert-field" for="cert-detail-category">
                         Kategori
-                        <select id="cert-detail-category" name="category" required
+                        <select id="cert-detail-category" name="category"
                                 {% if errors.get('category') %}aria-invalid="true" aria-describedby="cert-category-error"{% endif %}>
-                            <option value="">Välj kategori</option>
+                            <option value="" {% if values.category not in categories %}selected{% endif %}>Behåll befintliga kategorier</option>
                             {% for slug, label in categories.items() %}
                                 <option value="{{ slug }}" {% if values.category == slug %}selected{% endif %}>{{ label }}</option>
                             {% endfor %}
@@ -83,12 +83,14 @@
                         <span class="work-cert-state">{{ certificate.expiry_label }}</span>
                     </dd>
                 </div>
-                {% if certificate.original_filename %}
-                    <div>
-                        <dt>Ursprungligt filnamn</dt>
-                        <dd>{{ certificate.original_filename }}</dd>
-                    </div>
-                {% endif %}
+                <div>
+                    <dt>Sparat filnamn</dt>
+                    <dd class="work-cert-title">{{ certificate.filename }}</dd>
+                </div>
+                <div>
+                    <dt>Sparade kategorier</dt>
+                    <dd>{{ certificate.category_labels|join(', ') or 'Inga sparade kategorier' }}</dd>
+                </div>
             </dl>
             {% if related_companies %}
                 <h3>Kopplade företag</h3>

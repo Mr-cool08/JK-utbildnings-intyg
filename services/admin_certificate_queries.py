@@ -7,21 +7,23 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 
 from sqlalchemy import String, case, false, func, literal, or_, select, union_all
-from sqlalchemy.engine import Connection, RowMapping
+from sqlalchemy.engine import Connection, Row, RowMapping
 from sqlalchemy.sql import ColumnElement, Select
 
 from course_categories import labels_for_slugs, normalize_category_slugs
 from functions.database import (
     admin_audit_log_table,
+    certificate_imports_table,
     companies_table,
     company_users_table,
     organization_link_requests_table,
     pending_users_table,
     supervisor_connections_table,
+    supervisors_table,
     user_pdfs_table,
     users_table,
 )
-from functions.hashing import _is_valid_hash
+from functions.hashing import _is_valid_hash, normalize_email_reference
 from functions.logging import _resolve_timezone, mask_email
 from functions.pdf.service import extract_editable_pdf_name
 from functions.pdf_storage import _deserialize_categories
@@ -30,6 +32,7 @@ from functions.supervisors import _email_reference_values
 PAGE_SIZE = 25
 MAX_SELECTION = 100
 MAX_DATABASE_ID = 2_147_483_647
+_MAX_COMPANY_ADDRESS_HASHES = 16
 _SORTS = {"newest", "oldest", "name", "expiry"}
 _EXPIRY_STATES = {"expired", "upcoming", "missing"}
 _RECIPIENTS = {"active": users_table, "pending": pending_users_table}
@@ -38,7 +41,22 @@ _SENSITIVE_SEARCH = re.compile(
     r"|[0-9a-f]{64}",
     re.IGNORECASE,
 )
-RevisionFields = tuple[int, str, str, bool, str, str, date | None, datetime]
+RevisionFields = tuple[int, str, str, bool, str, str, date | None, datetime, int | None]
+
+
+def certificate_import_version() -> ColumnElement[int]:
+    imports = certificate_imports_table.c
+    certificates = user_pdfs_table.c
+    return (
+        select(imports.version)
+        .where(
+            imports.id == certificates.internal_import_id,
+            imports.pdf_id == certificates.id,
+        )
+        .correlate(user_pdfs_table)
+        .scalar_subquery()
+        .label("import_version")
+    )
 
 
 def clean_search(value: str) -> str:
@@ -213,7 +231,7 @@ _certificate_metadata = select(
     _owner_name.label("owner_name"),
 ).select_from(_ownership)
 _certificate_revision = _certificate_metadata.add_columns(
-    user_pdfs_table.c.personnummer, user_pdfs_table.c.note
+    user_pdfs_table.c.personnummer, user_pdfs_table.c.note, certificate_import_version()
 )
 
 
@@ -249,6 +267,7 @@ def _certificate_row(row: RowMapping, today: date) -> CertificateRow:
             row.note,
             row.expires_on,
             row.uploaded_at,
+            row.import_version,
         )
     return CertificateRow(
         id=row.id,
@@ -422,6 +441,79 @@ def get_certificate_history(conn: Connection, certificate_id: int) -> list[RowMa
     )
 
 
+def _legacy_company_candidates(
+    conn: Connection,
+    contacts: Select,
+    certificate_id: int,
+    company_id: int | None,
+    references: set[str],
+    hashed_addresses: list[str],
+) -> list[Row]:
+    budget = _MAX_COMPANY_ADDRESS_HASHES - len(hashed_addresses)
+    if not budget:
+        return []
+
+    owner_hash = (
+        select(user_pdfs_table.c.personnummer)
+        .where(user_pdfs_table.c.id == certificate_id)
+        .scalar_subquery()
+    )
+    requests = organization_link_requests_table.c
+    related_orgs = union_all(
+        select(users_table.c.orgnr_normalized).where(users_table.c.personnummer == owner_hash),
+        select(pending_users_table.c.orgnr_normalized).where(
+            pending_users_table.c.personnummer == owner_hash
+        ),
+        select(requests.orgnr_normalized).where(
+            requests.user_personnummer == owner_hash, requests.status == "approved"
+        ),
+    )
+    supervisor_names = select(func.lower(func.trim(supervisors_table.c.name))).where(
+        supervisors_table.c.email.in_(references)
+    )
+    selected_company = (
+        companies_table.c.id == company_id
+        if company_id is not None and 1 <= company_id <= MAX_DATABASE_ID
+        else false()
+    )
+    related_company = companies_table.c.orgnr.in_(related_orgs)
+    candidate = or_(
+        selected_company,
+        related_company,
+        func.lower(func.trim(company_users_table.c.name)).in_(supervisor_names),
+        func.lower(func.trim(companies_table.c.name)).in_(supervisor_names),
+    )
+    plaintext_contacts = contacts.where(
+        company_users_table.c.email.contains("@", autoescape=True),
+        company_users_table.c.email.not_in(hashed_addresses),
+    )
+    candidates = list(
+        conn.execute(
+            plaintext_contacts.where(candidate)
+            .order_by(
+                case((selected_company, 0), (related_company, 1), else_=2),
+                company_users_table.c.id,
+            )
+            .limit(budget)
+        )
+    )
+    remaining = budget - len(candidates)
+    if remaining:
+        # En liten katalog kan kontrolleras komplett. Stora kataloger kräver ett verifierbart urval.
+        other_contacts = list(
+            conn.execute(
+                plaintext_contacts.where(
+                    company_users_table.c.email.not_in([row.email for row in candidates])
+                )
+                .order_by(company_users_table.c.id)
+                .limit(remaining + 1)
+            )
+        )
+        if len(other_contacts) <= remaining:
+            candidates.extend(other_contacts)
+    return candidates
+
+
 def get_certificate_companies(
     conn: Connection, certificate_id: int, *, company_id: int | None = None
 ) -> list[CertificateCompany]:
@@ -435,7 +527,12 @@ def get_certificate_companies(
         )
         .where(user_pdfs_table.c.id == certificate_id)
     ).all()
-    references = _email_references(emails)
+    references = set()
+    for email in emails:
+        try:
+            references.add(normalize_email_reference(email))
+        except ValueError:
+            continue
     if not references:
         return []
     contacts = (
@@ -445,28 +542,31 @@ def get_certificate_companies(
     )
     matches = conn.execute(contacts.where(company_users_table.c.email.in_(references))).all()
     companies = {row.id: CertificateCompany(row.id, row.name) for row in matches}
-    matched_references = _email_references([row.email for row in matches])
-    legacy_references = {
-        value for value in references - matched_references if _is_valid_hash(value)
-    }
+    unmatched = references.difference(row.email for row in matches)
+    legacy_references = {value for value in unmatched if _is_valid_hash(value)}
+    plaintext_references = {value for value in references if not _is_valid_hash(value)}
+    hashed_addresses: list[str] = []
+    has_legacy_contacts = contacts.where(
+        func.length(company_users_table.c.email) == 64,
+        ~company_users_table.c.email.contains("@", autoescape=True),
+    ).exists()
+    if plaintext_references and conn.scalar(select(has_legacy_contacts)):
+        address_budget = _MAX_COMPANY_ADDRESS_HASHES
+        if legacy_references:
+            address_budget //= 2
+        hashed_addresses = sorted(
+            plaintext_references, key=lambda value: (value not in unmatched, value)
+        )[:address_budget]
+        aliases = _email_references(hashed_addresses).difference(hashed_addresses)
+        for row in conn.execute(contacts.where(company_users_table.c.email.in_(aliases))):
+            companies[row.id] = CertificateCompany(row.id, row.name)
+
     if legacy_references:
-        owner = select(user_pdfs_table.c.personnummer).where(user_pdfs_table.c.id == certificate_id)
-        owner_hash = owner.scalar_subquery()
-        requests = organization_link_requests_table.c
-        related_orgs = union_all(
-            select(users_table.c.orgnr_normalized).where(users_table.c.personnummer == owner_hash),
-            select(pending_users_table.c.orgnr_normalized).where(
-                pending_users_table.c.personnummer == owner_hash
-            ),
-            select(requests.orgnr_normalized).where(
-                requests.user_personnummer == owner_hash, requests.status == "approved"
-            ),
+        candidates = _legacy_company_candidates(
+            conn, contacts, certificate_id, company_id, legacy_references, hashed_addresses
         )
-        candidate = companies_table.c.orgnr.in_(related_orgs)
-        if company_id is not None and 1 <= company_id <= MAX_DATABASE_ID:
-            candidate = or_(candidate, companies_table.c.id == company_id)
-        for row in conn.execute(contacts.where(candidate)):
-            # Registrerat organisationsnummer begränsar uppslaget. Bekräfta den aktiva e-postkopplingen.
+        for row in candidates:
+            # Namn och organisation avgränsar bara sökningen. Matcha den sparade kopplingen exakt.
             if legacy_references.intersection(_email_references([row.email])):
                 companies[row.id] = CertificateCompany(row.id, row.name)
     return sorted(companies.values(), key=lambda company: (company.name.casefold(), company.id))

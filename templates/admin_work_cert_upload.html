@@ -11,6 +11,7 @@
         <div class="work-cert-file">
             <strong class="work-cert-title">{{ row.filename }}</strong>
             <p class="work-cert-status">{{ row.message or ('Sparades tidigare' if status == 'already_saved' else 'Sparad') }}</p>
+            {% if row.warning %}<p class="work-cert-status work-cert-help">{{ row.warning }}</p>{% endif %}
             {% if row.pdf_url %}<a href="{{ row.pdf_url }}">Öppna intyget</a>{% endif %}
         </div>
     {% else %}
@@ -141,6 +142,7 @@
         {% if complete %}
             <section class="work-cert-panel" aria-labelledby="cert-upload-complete">
                 <h2 id="cert-upload-complete">Resultat per fil</h2>
+                <p>{{ successful_rows|length }} av {{ upload_rows|length }} intyg har sparats.</p>
                 <div class="work-cert-files">
                     {% for row in upload_rows %}{{ upload_row(row.index, row) }}{% endfor %}
                 </div>

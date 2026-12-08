@@ -18,8 +18,10 @@ from werkzeug.datastructures import MultiDict
 
 import app
 import functions
+import test_internal_api as internal_api_test
 from course_categories import COURSE_CATEGORIES
 from functions import outbound_mail
+from functions.database import admin_audit_log_table
 from functions.emails import service as email_service
 from scripts import send_expiry_reminders
 from services.pdf_scanner import ScanVerdict
@@ -52,6 +54,48 @@ class _FormInputs(HTMLParser):
             self.values.setdefault(attrs["name"], attrs["value"])
         if tag == "a" and "href" in attrs:
             self.links.append(attrs["href"])
+
+
+class _UploadRetryInputs(HTMLParser):
+    def __init__(self, response):
+        super().__init__()
+        self.data = MultiDict()
+        self._active = False
+        self._select = None
+        self._textarea = None
+        self._text = []
+        self.feed(response.get_data(as_text=True))
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        name = attrs.get("name")
+        if tag == "form":
+            self._active = "data-cert-upload" in attrs
+        if not self._active:
+            return
+        if tag == "input" and name and "value" in attrs:
+            if attrs.get("type") != "checkbox" or "checked" in attrs:
+                self.data.add(name, attrs["value"])
+        elif tag == "select":
+            self._select = name
+        elif tag == "option" and self._select and "selected" in attrs:
+            self.data.add(self._select, attrs["value"])
+        elif tag == "textarea" and name:
+            self._textarea = name
+            self._text = []
+
+    def handle_data(self, data):
+        if self._textarea:
+            self._text.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self._active = False
+        elif tag == "select":
+            self._select = None
+        elif tag == "textarea" and self._textarea:
+            self.data.add(self._textarea, "".join(self._text))
+            self._textarea = None
 
 
 @pytest.fixture
@@ -145,16 +189,25 @@ def _post_upload(client, fields, uploads, *, first_row=0):
     return client.post(UPLOAD_URL, data=data)
 
 
+def _submit_retry(client, response, uploads):
+    data = _UploadRetryInputs(response).data
+    for row, (content, filename) in uploads.items():
+        assert str(row) in data.getlist("row")
+        data.add(f"file_{row}", (io.BytesIO(content), filename))
+    return client.post(UPLOAD_URL, data=data)
+
+
 def test_upload_partial_retry_preserves_good_files_and_converts_images(
     empty_db, admin_client, monkeypatch
 ):
     owner_id, owner_hash = _insert_owner(empty_db)
     blocked_content = b"%PDF-1.4 test avvisad av skannern"
+    other_blocked_content = b"%PDF-1.4 annat intyg avvisat av skannern"
     scanned = []
 
     def scan(content, _logger=None):
         scanned.append(content)
-        if content == blocked_content:
+        if content in (blocked_content, other_blocked_content):
             return ScanVerdict("REJECT", ["testfynd"])
         return ScanVerdict("ALLOW", [])
 
@@ -172,7 +225,12 @@ def test_upload_partial_retry_preserves_good_files_and_converts_images(
     }
     valid_pdf = (PDF_CONTENT, "forsta.pdf")
     png = _png_content()
-    first_uploads = [valid_pdf, (png, "bild.png"), (blocked_content, "sista.pdf")]
+    first_uploads = [
+        valid_pdf,
+        (png, "bild.png"),
+        (blocked_content, "tredje.pdf"),
+        (other_blocked_content, "sista.pdf"),
+    ]
 
     response = _post_upload(admin_client, data, first_uploads)
 
@@ -180,9 +238,10 @@ def test_upload_partial_retry_preserves_good_files_and_converts_images(
     body = response.get_data(as_text=True)
     assert "forsta.pdf" in body
     assert "bild." in body
-    assert "sista.pdf" in body
+    assert "tredje.pdf" in body and "sista.pdf" in body
     assert "blockerades" in body
-    assert _FormInputs(response).values["row"] == "2"
+    assert "2 av 4 intyg har sparats" in body
+    assert _UploadRetryInputs(response).data.getlist("row") == ["2", "3"]
     before_retry = _pdf_rows(empty_db)
     by_name = {row.filename: row for row in before_retry}
     assert set(by_name) == {"forsta.pdf", "bild.pdf"}
@@ -197,26 +256,94 @@ def test_upload_partial_retry_preserves_good_files_and_converts_images(
     assert scanned[0] == PDF_CONTENT
     assert scanned[1].startswith(b"%PDF-")
     assert scanned[2] == blocked_content
+    assert scanned[3] == other_blocked_content
 
     replacement = b"%PDF-1.4 ersatt intyg"
-    retry_uploads = [valid_pdf, (png, "bild.png"), (replacement, "sista.pdf")]
-    retry = _post_upload(admin_client, data, [retry_uploads[-1]], first_row=2)
+    last_replacement = b"%PDF-1.4 sista ersatta intyg"
+    retry_uploads = {2: (replacement, "tredje.pdf")}
+    retry = _submit_retry(admin_client, response, retry_uploads)
     assert retry.status_code == 200
-    assert _post_upload(admin_client, data, retry_uploads).status_code == 200
-    assert scanned[3:] == [replacement]
+    retry_body = retry.get_data(as_text=True)
+    assert "3 av 4 intyg har sparats" in retry_body
+    assert all(
+        filename in retry_body for filename in ("forsta.pdf", "bild.pdf", "tredje.pdf", "sista.pdf")
+    )
+    assert _UploadRetryInputs(retry).data.getlist("row") == ["3"]
+    assert "3 av 4 intyg har sparats" in _submit_retry(
+        admin_client, response, retry_uploads
+    ).get_data(as_text=True)
+    assert len(_pdf_rows(empty_db)) == 3
+
+    complete = _submit_retry(admin_client, retry, {3: (last_replacement, "sista.pdf")})
+    assert complete.status_code == 200
+    complete_body = complete.get_data(as_text=True)
+    assert all(
+        filename in complete_body
+        for filename in ("forsta.pdf", "bild.pdf", "tredje.pdf", "sista.pdf")
+    )
+    assert not _UploadRetryInputs(complete).data.getlist("row")
+    assert scanned[4:] == [replacement, last_replacement]
 
     after_retry = _pdf_rows(empty_db)
     assert [(row.id, row.filename) for row in after_retry[:2]] == [
         (row.id, row.filename) for row in before_retry
     ]
-    assert [row.filename for row in after_retry] == ["forsta.pdf", "bild.pdf", "sista.pdf"]
-    assert functions.get_pdf_content(owner_hash, after_retry[-1].id) == ("sista.pdf", replacement)
+    assert [row.filename for row in after_retry] == [
+        "forsta.pdf",
+        "bild.pdf",
+        "tredje.pdf",
+        "sista.pdf",
+    ]
+    assert functions.get_pdf_content(owner_hash, after_retry[2].id) == ("tredje.pdf", replacement)
+    assert functions.get_pdf_content(owner_hash, after_retry[3].id) == (
+        "sista.pdf",
+        last_replacement,
+    )
+    assert all(row.expires_on == expires_on for row in after_retry[2:])
+    assert all(row.note == "Gemensam anteckning" for row in after_retry[2:])
     duplicate = _post_upload(
         admin_client, _upload_form(admin_client, owner_id=owner_id), [valid_pdf]
     )
     assert duplicate.status_code == 200
     assert "redan ett intyg" in duplicate.get_data(as_text=True)
-    assert len(_pdf_rows(empty_db)) == 3
+    assert len(_pdf_rows(empty_db)) == 4
+
+
+def test_upload_warns_of_byte_identical_existing_certificate_for_only_its_owner(
+    empty_db, admin_client
+):
+    owner_id, owner_hash = _insert_owner(empty_db)
+    other_id, other_hash = _insert_owner(
+        empty_db, personnummer="9001021234", email="annan-test@example.com"
+    )
+    content = PDF_CONTENT + b"A"
+    other_content = PDF_CONTENT + b"B"
+    warning = "Mottagaren har redan ett intyg med identiskt innehåll."
+    for target, filename, data, expected_warning in (
+        (owner_id, "intyg.pdf", content, False),
+        (owner_id, "identiskt.pdf", content, True),
+        (owner_id, "likalangt.pdf", other_content, False),
+        (other_id, "annan-agare.pdf", content, False),
+    ):
+        response = _post_upload(
+            admin_client, _upload_form(admin_client, owner_id=target), [(data, filename)]
+        )
+        assert response.status_code == 200
+        body = response.get_data(as_text=True)
+        assert "Filen sparades." in body
+        assert (warning in body) is expected_warning
+
+    rows = _pdf_rows(empty_db)
+    assert [(row.personnummer, row.filename, row.content) for row in rows] == [
+        (owner_hash, "intyg.pdf", content),
+        (owner_hash, "identiskt.pdf", content),
+        (owner_hash, "likalangt.pdf", other_content),
+        (other_hash, "annan-agare.pdf", content),
+    ]
+    detail = admin_client.get(f"{CERTIFICATES_URL}/{rows[0].id}")
+    assert detail.status_code == 200
+    assert "Sparat filnamn" in detail.get_data(as_text=True)
+    assert ">intyg.pdf</dd>" in detail.get_data(as_text=True)
 
 
 def test_concurrent_replays_of_same_row_commit_once(empty_db, admin_client, monkeypatch):
@@ -578,6 +705,20 @@ def test_metadata_edit_rejects_stale_revision_and_updates_reminder_window(
     assert saved.categories == ALTERNATIVE_CATEGORY
     assert saved.expires_on == new_expiry
     assert functions.get_pdf_content(owner_hash, pdf_id)[1] == PDF_CONTENT
+    with admin_client.session_transaction() as state:
+        actor_id = state["admin_id"]
+    audit = admin_audit_log_table.c
+    with empty_db.connect() as conn:
+        event = conn.execute(
+            select(audit.admin_id, audit.details, audit.result).where(
+                audit.object_type == "intyg",
+                audit.object_id == pdf_id,
+                audit.action == "Intyg redigerat",
+            )
+        ).one()
+    assert event.admin_id == actor_id
+    assert "utgångsdatum" in event.details
+    assert event.result == "sparad"
     result = send_expiry_reminders.run_expiry_reminder_job(today=today, reminder_months=6)
     assert result.candidate_certificates == 1
     assert sent == [
@@ -592,6 +733,42 @@ def test_metadata_edit_rejects_stale_revision_and_updates_reminder_window(
             6,
         )
     ]
+
+
+@pytest.mark.parametrize(
+    "categories",
+    [(), (DEFAULT_CATEGORY, ALTERNATIVE_CATEGORY), ("gammal-kurskategori",)],
+)
+def test_date_edit_retains_categories_without_an_explicit_category_change(
+    empty_db, admin_client, categories
+):
+    _owner_id, owner_hash = _insert_owner(empty_db)
+    old_date = date.today() + timedelta(days=20)
+    new_date = old_date + timedelta(days=30)
+    pdf_id = functions.store_pdf_blob(
+        owner_hash, "aldre.pdf", PDF_CONTENT, categories, expires_on=old_date
+    )
+    details_url = f"{CERTIFICATES_URL}/{pdf_id}"
+    page = admin_client.get(details_url)
+    assert page.status_code == 200
+    assert 'value="" selected>Behåll befintliga kategorier' in page.get_data(as_text=True)
+    form = _FormInputs(page).values
+
+    updated = admin_client.post(
+        details_url,
+        data={
+            "csrf_token": form["csrf_token"],
+            "revision": form["revision"],
+            "filename": form["filename"],
+            "category": "",
+            "expires_on": new_date.isoformat(),
+        },
+    )
+
+    assert updated.status_code == 303
+    (row,) = _pdf_rows(empty_db)
+    assert row.expires_on == new_date
+    assert row.categories == ",".join(categories)
 
 
 def test_delete_requires_confirmation_csrf_and_matching_certificate(empty_db, admin_client):
@@ -615,6 +792,31 @@ def test_delete_requires_confirmation_csrf_and_matching_certificate(empty_db, ad
 
     assert admin_client.post(first_url, data={**data, "confirm": "1"}).status_code < 400
     assert [row.id for row in _pdf_rows(empty_db)] == [second_id]
+
+
+def test_stale_delete_confirmation_cannot_remove_replaced_internal_certificate(admin_client):
+    internal_client = internal_api_test.create_app(api_key=internal_api_test.API_KEY).test_client()
+    imported = internal_api_test._post(internal_client)
+    assert imported.status_code == 201
+    certificate = imported.get_json()
+    pdf_id = certificate["intyg_id"]
+    delete_url = f"{CERTIFICATES_URL}/{pdf_id}/ta-bort"
+    confirmation = _FormInputs(admin_client.get(delete_url)).values
+    stale_form = {
+        "csrf_token": confirmation["csrf_token"],
+        "revision": confirmation["revision"],
+        "confirm": "1",
+    }
+
+    replaced = internal_api_test._correct(internal_client, certificate["import_id"])
+    assert replaced.status_code == 200
+    assert replaced.get_json()["version"] == 2
+    assert admin_client.post(delete_url, data=stale_form).status_code == 409
+    assert functions.get_pdf_content(internal_api_test._person_hash(), pdf_id)[1] == (
+        internal_api_test.CORRECTED
+    )
+    fresh_confirmation = _FormInputs(admin_client.get(delete_url)).values
+    assert fresh_confirmation["revision"] != stale_form["revision"]
 
 
 def test_server_pagination_search_and_date_filters(empty_db, admin_client):
@@ -701,7 +903,7 @@ def test_company_filter_uses_active_links_and_stockholm_upload_date(empty_db, ad
         conn.execute(
             insert(functions.supervisors_table).values(
                 name="Testbolaget",
-                email=company_email,
+                email=functions.hash_value(company_email),
                 password=functions.hash_password("Foretagskonto123"),
             )
         )
@@ -745,6 +947,12 @@ def test_company_filter_uses_active_links_and_stockholm_upload_date(empty_db, ad
     assert "aktivt-kopplat-intyg" in html
     assert "vantande-koppling-intyg" not in html
     assert "Inget registrerat utgångsdatum" in html
+    by_owner = {row.personnummer: row.id for row in _pdf_rows(empty_db)}
+    for identity, expected in ((owner_hash, True), (other_hash, False)):
+        details = admin_client.get(f"{CERTIFICATES_URL}/{by_owner[identity]}")
+        assert details.status_code == 200
+        company_url = f"/admin/foretag/{company_id}"
+        assert (company_url in _FormInputs(details).links) is expected
 
 
 def test_batch_requires_signed_preview_and_exports_selected_safe_values(empty_db, admin_client):

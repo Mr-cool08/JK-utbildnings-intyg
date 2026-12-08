@@ -276,10 +276,13 @@ def certificate_detail(pdf_id: int) -> ResponseReturnValue:
         history = queries.get_certificate_history(conn, pdf_id)
     certificate = _certificate_row(record, return_state)
     if not values:
+        selected_categories = certificate["categories"]
         values = {
             "filename": certificate["editable_name"],
             "category": (
-                certificate["categories"][0] if len(certificate["categories"]) == 1 else ""
+                selected_categories[0]
+                if len(selected_categories) == 1 and selected_categories[0] in _CATEGORIES
+                else ""
             ),
             "note": certificate["note"],
             "expires_on": (
@@ -405,6 +408,7 @@ class _UploadRow:
     message: str = ""
     status: str = ""
     pdf_url: str | None = None
+    warning: str = ""
 
 
 def _upload_row_indexes() -> list[int]:
@@ -472,7 +476,29 @@ def _upload_row(
     else:
         row.status = result.status
         row.message = "Filen sparades." if result.status == "saved" else "Filen är redan sparad."
+        if result.duplicate_content:
+            row.warning = "Mottagaren har redan ett intyg med identiskt innehåll."
     return result
+
+
+def _restore_saved_rows(
+    rows: list[_UploadRow], batch: str, personnummer: str, return_state: str
+) -> list[_UploadRow]:
+    by_index = {row.index: row for row in rows}
+    for saved in writes.saved_upload_rows(batch, personnummer):
+        if saved.index not in by_index:
+            by_index[saved.index] = _UploadRow(
+                saved.index,
+                filename=saved.filename or f"Fil {saved.index + 1}",
+                status="already_saved",
+                message="Filen är redan sparad.",
+            )
+        row = by_index[saved.index]
+        if row.status == "already_saved" and saved.pdf_id is not None:
+            row.pdf_url = url_for(
+                "admin_work.certificate_detail", pdf_id=saved.pdf_id, return_state=return_state
+            )
+    return [by_index[index] for index in sorted(by_index)]
 
 
 def _dispatch_activation_mail(job_id: int) -> tuple[str, str]:
@@ -588,6 +614,7 @@ def certificate_upload() -> ResponseReturnValue:
                 if recipient is not None:
                     kind, owner_id = recipient.kind, recipient.id
                     owner_key = writes.upload_owner_key(recipient.personnummer)
+            upload_rows = _restore_saved_rows(upload_rows, batch, target.personnummer, return_state)
             if activation_mail_id is not None:
                 activation_message, activation_error = _dispatch_activation_mail(activation_mail_id)
                 activation_history_url = url_for(
