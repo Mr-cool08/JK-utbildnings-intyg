@@ -1021,8 +1021,8 @@ def test_admin_change_supervisor_connection(empty_db):
             client, old_company_id, "move", target_company_id=new_company_id,
         )
         assert without_preview.status_code == 400
-        assert functions.supervisor_has_access(supervisor_old_email, pnr_hash)
-        assert not functions.supervisor_has_access(supervisor_new_email, pnr_hash)
+        assert functions.supervisor_has_access(supervisor_old_hash, pnr_hash, orgnr_old)
+        assert not functions.supervisor_has_access(supervisor_new_hash, pnr_hash, orgnr_new)
 
         preview = _company_connection_form(
             client, old_company_id, "preview_move", target_company_id=new_company_id,

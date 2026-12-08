@@ -39,7 +39,7 @@ from functions.database import (
 )
 from functions.emails import service as email_service
 from functions.hashing import (
-    _is_valid_hash, email_lookup_values, hash_value, normalize_email_reference,
+    email_lookup_values, hash_value, normalize_email_reference,
 )
 from functions.internal_activation import has_internal_activation, sign_private_activation
 from functions.organization_links import organization_supervisor_portal
