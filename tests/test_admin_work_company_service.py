@@ -26,6 +26,7 @@ from functions.hashing import hash_password, hash_value
 from functions.organization_links import approve_organization_link_request
 from functions.password_resets import create_supervisor_password_reset_token
 from functions.supervisors import (
+    company_email_reference_matches,
     get_supervisor_login_details_for_orgnr,
     supervisor_activate_account,
     supervisor_has_access,
@@ -982,6 +983,19 @@ def test_billing_export_keeps_existing_counts_and_quotes_cells(company_db):
 @pytest.fixture(params=["empty_db", "admin_postgres"], ids=["sqlite", "postgres"])
 def legacy_company_references_db(request):
     return request.getfixturevalue(request.param)
+
+
+def test_canonical_unicode_reference_matches_after_legacy_lookup(legacy_company_references_db):
+    table = pending_supervisors_table
+    address = "mål@example.test"
+    with legacy_company_references_db.begin() as conn:
+        references = company_email_reference_matches(
+            conn, table.c.email, (address,), include_legacy_spellings=True
+        )
+        account_id = conn.execute(
+            table.insert().values(name="Testkontakt", email=address)
+        ).inserted_primary_key[0]
+        assert conn.scalar(select(table.c.id).where(references).with_for_update()) == account_id
 
 
 @pytest.fixture(

@@ -84,7 +84,10 @@ def company_email_reference_matches(
         byte_length != func.length(field),
         func.trim(field, " \t\n\v\f\r\x1c\x1d\x1e\x1f") != func.trim(field),
     )
-    candidates = select(field).where(exceptional).distinct().execution_options(yield_per=100)
+    exact_match = field.in_(normalized)
+    candidates = (
+        select(field).where(exceptional, ~exact_match).distinct().execution_options(yield_per=100)
+    )
     matches = set()
     with conn.execute(candidates) as rows:
         for value in rows.scalars():
@@ -93,7 +96,7 @@ def company_email_reference_matches(
                     matches.add(value)
             except ValueError:
                 continue
-    return or_(and_(~exceptional, ordinary_match), field.in_(matches))
+    return or_(and_(~exceptional, ordinary_match), field.in_(normalized | matches))
 
 
 def company_credential_rows(
