@@ -109,54 +109,81 @@ def _search_cipher() -> Fernet:
 def _search_objects(term: str, reference: str):
     exact = bool(_PERSON_SEARCH.fullmatch(term))
     identity = _hash_personnummer(term) if exact else None
+    return_reference = reference or None
+
+    def person_link(person_id: int, status: str) -> str:
+        return url_for(
+            "admin_work.person_detail", person_id=person_id, account_status=status,
+            sokretur=return_reference, _external=False,
+        )
+
     accts = []
-    for label, table in (("Aktivt konto", users_table), ("Väntar på aktivering", pending_users_table)):
+    for label, table, build_link in (
+        ("Aktivt konto", users_table, lambda person_id: person_link(person_id, "active")),
+        (
+            "Väntar på aktivering", pending_users_table,
+            lambda person_id: person_link(person_id, "pending"),
+        ),
+    ):
         person = table.c
         account_filter = person.personnummer == identity if exact else or_(
             person.username.icontains(term, autoescape=True),
             person.email.icontains(term, autoescape=True),
         )
-        accts.append((label, select(person.id, person.username.label("label")).where(account_filter)
-                      .order_by(person.username, person.id)))
+        accts.append((
+            label,
+            select(person.id, person.username.label("label")).where(account_filter)
+            .order_by(person.username, person.id),
+            build_link,
+        ))
     company = companies_table.c
     application = application_requests_table.c
     pdf = user_pdfs_table.c
     orgnr = term.replace("-", "").replace(" ", "")
     queries = [
         *accts,
-        ("Företag", select(company.id, company.name.label("label")).where(or_(
-            company.orgnr == orgnr, company.name.icontains(term, autoescape=True),
-        )).order_by(company.name, company.id)),
-        ("Ansökan", select(application.id, application.name.label("label")).where(or_(
-            application.orgnr_normalized == orgnr,
-            application.name.icontains(term, autoescape=True),
-            application.email.icontains(term, autoescape=True),
-            application.company_name.icontains(term, autoescape=True),
-        )).order_by(application.id.desc())),
-        ("Intyg", select(pdf.id, pdf.filename.label("label")).where(
-            pdf.filename.icontains(term, autoescape=True),
-        ).order_by(pdf.id.desc())),
+        (
+            "Företag",
+            select(company.id, company.name.label("label")).where(or_(
+                company.orgnr == orgnr, company.name.icontains(term, autoescape=True),
+            )).order_by(company.name, company.id),
+            lambda company_id: url_for(
+                "admin_work.company_detail", company_id=company_id,
+                sokretur=return_reference, _external=False,
+            ),
+        ),
+        (
+            "Ansökan",
+            select(application.id, application.name.label("label")).where(or_(
+                application.orgnr_normalized == orgnr,
+                application.name.icontains(term, autoescape=True),
+                application.email.icontains(term, autoescape=True),
+                application.company_name.icontains(term, autoescape=True),
+            )).order_by(application.id.desc()),
+            lambda application_id: url_for(
+                "admin_work.application_detail", application_id=application_id,
+                sokretur=return_reference, _external=False,
+            ),
+        ),
+        (
+            "Intyg",
+            select(pdf.id, pdf.filename.label("label")).where(
+                pdf.filename.icontains(term, autoescape=True),
+            ).order_by(pdf.id.desc()),
+            lambda pdf_id: url_for(
+                "admin_work.certificate_detail", pdf_id=pdf_id,
+                sokretur=return_reference, _external=False,
+            ),
+        ),
     ]
-    endpoints = {
-        "Aktivt konto": ("admin_work.person_detail", "person_id", {"account_status": "active"}),
-        "Väntar på aktivering": ("admin_work.person_detail", "person_id", {"account_status": "pending"}),
-        "Företag": ("admin_work.company_detail", "company_id", {}),
-        "Ansökan": ("admin_work.application_detail", "application_id", {}),
-        "Intyg": ("admin_work.certificate_detail", "pdf_id", {}),
-    }
     groups = []
     with get_engine().connect() as conn:
-        for label, query in queries:
+        for label, query, build_link in queries:
             matches = conn.execute(query.limit(8)).mappings().all()
-            endpoint, key, values = endpoints[label]
-            rows = [
-                (matched["label"],
-                 url_for(endpoint, **{key: matched["id"]}, **values, sokretur=reference or None)
-                 if endpoint in current_app.view_functions else None)
-                for matched in matches
-            ]
-            if rows:
-                groups.append((label, rows))
+            if matches:
+                groups.append((label, [
+                    (matched["label"], build_link(matched["id"])) for matched in matches
+                ]))
     return render_template(
         "admin_work_search.html", groups=groups, term="" if exact else term, searched=True,
     )

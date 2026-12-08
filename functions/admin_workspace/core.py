@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from functools import partial
 from hmac import compare_digest
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -23,24 +24,26 @@ _SESSION_FIELDS = (
 )
 _PUBLIC = {"login_admin", "admin_work.recover", "admin_work.reset"}
 _TABLE_WRITES = {"admin_advanced_create", "admin_advanced_update", "admin_advanced_delete"}
-_REPLACEMENT_VIEWS = {
-    "admin_work.certificate_upload": ("admin",),
-    "admin_work.applications_list": (
+_REPLACEMENT_VIEWS = (
+    (partial(url_for, "admin_work.certificate_upload", _external=False), ("admin",)),
+    (partial(url_for, "admin_work.applications_list", _external=False), (
         "admin_applications", "admin_approve_application", "admin_reject_application",
-    ),
-    "admin_work.certificates": ("admin_delete_pdf", "admin_update_pdf"),
-    "admin_work.people_list": (
+    )),
+    (partial(url_for, "admin_work.certificates", _external=False), (
+        "admin_delete_pdf", "admin_update_pdf",
+    )),
+    (partial(url_for, "admin_work.people_list", _external=False), (
         "admin_delete_account", "admin_update_account", "admin_send_create_password_link",
-    ),
-    "admin_work.mail_history": ("admin_send_password_reset",),
-    "admin_work.companies_list": (
+    )),
+    (partial(url_for, "admin_work.mail_history", _external=False), ("admin_send_password_reset",)),
+    (partial(url_for, "admin_work.companies_list", _external=False), (
         "admin_create_supervisor_route", "admin_link_supervisor_route",
         "admin_remove_supervisor_connection", "admin_change_supervisor_connection",
         "admin_delete_supervisor_account_route",
-    ),
-}
+    )),
+)
 _RETIRED_ADMIN_WRITES = {
-    endpoint: view for view, endpoints in _REPLACEMENT_VIEWS.items() for endpoint in endpoints
+    endpoint: build_url for build_url, endpoints in _REPLACEMENT_VIEWS for endpoint in endpoints
 }
 
 
@@ -138,7 +141,7 @@ def protect_admin() -> ResponseReturnValue | None:
     replacement = _RETIRED_ADMIN_WRITES.get(request.endpoint or "")
     if request.method == "POST" and replacement:
         message = "Åtgärden har flyttats. Öppna den aktuella arbetsvyn."
-        destination = url_for(replacement)
+        destination = replacement()
         if api:
             return jsonify(status="error", message=message, destination=destination), 410
         return render_template(

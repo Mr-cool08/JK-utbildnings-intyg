@@ -1,3 +1,4 @@
+import re
 from urllib.parse import unquote
 from uuid import uuid4
 
@@ -84,7 +85,11 @@ def test_workspace_search_protects_identifiers_and_scopes_return_link(empty_db, 
     results = client.get(link).get_data(as_text=True)
     for label in ("Rima Sökbar", "Jamie Sökbar", "Anna Sökbar", "Sökbar AB", "Sökbar.pdf"):
         assert label in results
-    assert "sokretur=" in results
+    for path in (
+        "/admin/konton/active", "/admin/konton/pending", "/admin/foretag",
+        "/admin/ansokningar", "/admin/intyg",
+    ):
+        assert re.search(rf'href="{path}/[0-9]+\?sokretur=', results)
     another = app.app.test_client()
     sign_in_admin(another, "annan-handläggare")
     inaccessible = another.get(link).get_data(as_text=True)
