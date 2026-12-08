@@ -158,25 +158,35 @@
     </nav>
     {% endif %}
     {% if item.portal_verified %}
-    <details class="record-disclosure"{% if failed_action == 'add' or link_person %} open{% endif %}>
+    <details class="record-disclosure"{% if failed_action == 'add' or person_lookup_attempted %} open{% endif %}>
         <summary>Lägg till koppling som administrativ rättning</summary>
+        <form class="form-stack" method="get" action="{{ url_for('admin_work.company_detail', company_id=item.id, _anchor='kopplingar') }}">
+            {% for key, value in state.items() if key != 'person' %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}
+            {% if people_page > 1 %}<input type="hidden" name="people_page" value="{{ people_page }}">{% endif %}
+            {% if requests_page > 1 %}<input type="hidden" name="requests_page" value="{{ requests_page }}">{% endif %}
+            {{ field('person', 'Internt ID för ett aktivt privatkonto', state.get('person', ''), required=true, maximum=10) }}
+            <button type="submit" class="button secondary">Visa privatkonto</button>
+        </form>
+        {% if person_lookup_attempted and not link_person %}
+        <p role="status">Det gick inte att hitta ett entydigt aktivt privatkonto med det ID:t.</p>
+        {% endif %}
+        {% if link_person %}
+        {% set submitted = failed_action == 'add' and form.get('person_id') == link_person.id|string and form.get('person_version') == link_person.version %}
         <p>Åtkomsten ges direkt. Ange den dokumenterade grunden för rättningen.</p>
         <form class="form-stack" method="post" data-track-changes>
             {{ csrf(record_csrf) }}
             <input type="hidden" name="action" value="add">
-            {% if link_person %}
             <p><strong>{{ link_person.name }}</strong> · Internt konto-ID {{ link_person.id }}</p>
             <input type="hidden" name="person_id" value="{{ link_person.id }}">
-            {% else %}
-            {{ field('person_id', 'Internt ID för ett aktivt privatkonto', form.get('person_id') if failed_action == 'add' else '', required=true, maximum=10) }}
-            {% endif %}
+            <input type="hidden" name="person_version" value="{{ link_person.version }}">
             <input type="hidden" name="target_login_id" value="{{ portal_login.id }}">
             <input type="hidden" name="target_login_version" value="{{ portal_login.version }}">
             <p>Portalinloggning som får åtkomst <strong>{{ portal_login.name }}</strong> · ID {{ portal_login.id }}</p>
-            {{ field('reason__add', 'Motivering', form.get('reason') if failed_action == 'add' else '', type='textarea', required=true, maximum=1000) }}
+            {{ field('reason__add', 'Motivering', form.get('reason') if submitted else '', type='textarea', required=true, maximum=1000) }}
             {{ confirm('Jag vill ge portalinloggningen åtkomst till alla intyg som hör till privatkontot.') }}
             <button type="submit" class="button secondary">Lägg till koppling</button>
         </form>
+        {% endif %}
     </details>
     {% elif portal_login %}<p>Utred portalinloggningens identitet innan du lägger till åtkomst.</p>
     {% else %}<p>Aktivera företagets portalinloggning för att kunna lägga till åtkomst.</p>{% endif %}
@@ -191,12 +201,13 @@
             <p><strong>{{ person_link(link_request) }}</strong> · {{ link_statuses.get(link_request.status, 'Okänd status') }} · {{ record_time(link_request.created_at) }}</p>
             <p>Begärd av {{ (link_request.login_name or 'företaget') if link_request.source == 'company' else (link_request.user_name or 'privatpersonen') }}{% if link_request.handled_at %} · Handlagd {{ record_time(link_request.handled_at) }}{% if link_request.handled_by %} av {{ link_request.handled_by }}{% endif %}{% endif %}</p>
             {% if link_request.status == 'pending' %}
-            {% set submitted = failed_action in ['approve', 'reject'] and form.get('request_id') == link_request.id|string and form.get('source') == link_request.source %}
+            {% set submitted = failed_action in ['approve', 'reject'] and form.get('request_id') == link_request.id|string and form.get('source') == link_request.source and form.get('request_version') == link_request.request_version %}
             <details class="record-disclosure"{% if submitted %} open{% endif %}>
                 <summary>Handlägg kopplingsärendet som administrativ rättning</summary>
                 <form class="form-stack" method="post" data-track-changes>
                     {{ csrf(record_csrf) }}
                     <input type="hidden" name="request_id" value="{{ link_request.id }}">
+                    <input type="hidden" name="request_version" value="{{ link_request.request_version }}">
                     <input type="hidden" name="source" value="{{ link_request.source }}">
                     {% set can_approve = item.portal_verified and (link_request.source == 'person' or link_request.login_id == portal_login.id) %}
                     {% if can_approve %}

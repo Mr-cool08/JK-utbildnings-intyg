@@ -1,12 +1,16 @@
 from secrets import token_urlsafe
-from threading import Event
+from threading import Event, local
 
 import pytest
-from sqlalchemy import select
-from test_organization_link_decision_locking import _decision_during_deletion
+from sqlalchemy import event, select
+from test_organization_link_decision_locking import (
+    _company_with_active_login,
+    _decision_during_deletion,
+)
 
-from admin_test_helpers import sign_in_admin
+from admin_test_helpers import activate_private_test_account, sign_in_admin
 from app import app
+from functions import supervisors
 from functions.database import (
     admin_audit_log_table,
     application_requests_table,
@@ -14,6 +18,7 @@ from functions.database import (
     company_users_table,
     organization_link_requests_table,
     pending_supervisors_table,
+    pending_users_table,
     supervisor_connections_table,
     supervisor_link_requests_table,
     supervisor_password_resets_table,
@@ -25,6 +30,7 @@ from functions.hashing import hash_password, hash_value, normalize_email
 from functions.pdf_storage import store_pdf_blob
 from functions.supervisors import get_supervisor_login_details_for_orgnr, supervisor_has_access
 from functions.users import complete_legacy_email_reference
+from services import admin_work_companies as companies
 
 
 _ENDPOINT = "/admin/api/epost-hashar/komplettera"
@@ -119,6 +125,7 @@ def _snapshot(engine):
         company_users_table,
         organization_link_requests_table,
         pending_supervisors_table,
+        pending_users_table,
         supervisor_connections_table,
         supervisor_link_requests_table,
         supervisor_password_resets_table,
@@ -335,6 +342,196 @@ def test_company_completion_preserves_existing_acl_and_approvable_request(
     assert _download(_company_portal(_ADDRESS), _PERSON, pdf_id).status_code == 200
 
 
+@pytest.mark.parametrize("person_pending", (False, True), ids=("active", "pending"))
+def test_company_completion_preserves_dormant_hash_link_for_tabbed_membership(
+    empty_db, person_pending,
+):
+    reference = _seed_company(empty_db)
+    with empty_db.begin() as conn:
+        conn.execute(company_users_table.update().values(email=f"\t{reference}\t"))
+        conn.execute(
+            supervisor_connections_table.insert().values(
+                user_personnummer=_PERSON, supervisor_email=reference,
+            )
+        )
+        if person_pending:
+            conn.execute(users_table.delete().where(users_table.c.personnummer == _PERSON))
+            conn.execute(
+                pending_users_table.insert().values(
+                    personnummer=_PERSON, username="Privat testperson", email="forsta@example.test"
+                )
+            )
+    if not person_pending:
+        store_pdf_blob(_PERSON, "Vilande intyg.pdf", b"%PDF-1.4 test")
+    assert not supervisor_has_access(reference, _PERSON, _ORGNR)
+    before = _snapshot(empty_db)
+
+    response = _complete(reference)
+
+    assert response.status_code == 409
+    assert response.get_json() == {"status": "error", "message": _CONFLICT}
+    _assert_unchanged(empty_db, before)
+    if person_pending:
+        assert activate_private_test_account("Privat testlösenord", _PERSON)
+    assert not supervisor_has_access(reference, _PERSON, _ORGNR)
+    assert not supervisor_has_access(_ADDRESS, _PERSON, _ORGNR)
+
+
+def test_company_completion_updates_tabbed_hash_membership_without_links(empty_db):
+    reference = _seed_company(empty_db)
+    with empty_db.begin() as conn:
+        conn.execute(company_users_table.update().values(email=f"\t{reference}\t"))
+
+    response = _complete(reference)
+
+    assert response.status_code == 200
+    assert response.get_json()["status"] == "success"
+    with empty_db.connect() as conn:
+        assert conn.scalar(select(company_users_table.c.email)) == _ADDRESS
+        assert conn.scalar(select(supervisors_table.c.email)) == _ADDRESS
+    portal = get_supervisor_login_details_for_orgnr(_ORGNR)
+    assert portal is not None and portal["email_hash"] == _ADDRESS
+    assert not supervisor_has_access(_ADDRESS, _PERSON, _ORGNR)
+
+
+@pytest.mark.parametrize(
+    ("tabbed", "uppercase"),
+    (
+        pytest.param(False, False, id="canonical"),
+        pytest.param(True, False, id="tabbed"),
+        pytest.param(False, True, id="uppercase"),
+        pytest.param(True, True, id="tabbed-uppercase"),
+    ),
+)
+def test_pending_company_completion_preserves_post_activation_access(empty_db, tabbed, uppercase):
+    reference = _seed_company(empty_db, pending=True)
+    raw_membership = reference.upper() if uppercase else reference
+    if tabbed:
+        raw_membership = f"\t{raw_membership}\t"
+    denied = raw_membership != reference
+    links = supervisor_connections_table.c
+    with empty_db.begin() as conn:
+        if denied:
+            conn.execute(company_users_table.update().values(email=raw_membership))
+        member = conn.execute(select(company_users_table)).one()
+        pending = conn.execute(select(pending_supervisors_table)).one()
+        connection_id = conn.execute(
+            supervisor_connections_table.insert().values(
+                user_personnummer=_PERSON, supervisor_email=reference,
+            )
+        ).inserted_primary_key[0]
+    pdf_id = store_pdf_blob(_PERSON, "Intyg med äldre koppling.pdf", b"%PDF-1.4 test")
+    before = _snapshot(empty_db)
+    if not uppercase:
+        assert not supervisor_has_access(reference, _PERSON, _ORGNR)
+
+    response = _complete(reference)
+
+    expected_email = reference if denied else _ADDRESS
+    if denied:
+        assert response.status_code == 409
+        assert response.get_json() == {"status": "error", "message": _CONFLICT}
+        _assert_unchanged(empty_db, before)
+    else:
+        assert response.status_code == 200
+        assert response.get_json()["status"] == "success"
+        with empty_db.connect() as conn:
+            current_member = conn.execute(select(company_users_table)).one()
+            assert (current_member.id, current_member.created_at, current_member.updated_at) == (
+                member.id, member.created_at, member.updated_at,
+            )
+            assert current_member.email == expected_email
+            current_pending = conn.execute(select(pending_supervisors_table)).one()
+            assert (current_pending.id, current_pending.activation_token, current_pending.email) == (
+                pending.id, pending.activation_token, expected_email,
+            )
+            assert conn.execute(select(links.id, links.supervisor_email)).one() == (
+                connection_id, expected_email,
+            )
+
+    client = app.test_client()
+    path = f"/foretagskonto/skapa/{pending.activation_token}"
+    assert b'name="password"' in client.get(path).data
+    activated = client.post(path, data={"password": _PASSWORD, "confirm": _PASSWORD})
+    assert activated.location == "/foretagskonto/login"
+    assert b'name="password"' not in client.get(path).data
+    with empty_db.connect() as conn:
+        assert conn.scalar(select(pending_supervisors_table.c.id)) is None
+        assert conn.scalar(select(supervisors_table.c.email)) == expected_email
+        assert conn.scalar(select(company_users_table.c.email)) == (
+            raw_membership if denied else _ADDRESS
+        )
+        assert conn.execute(select(links.id, links.supervisor_email)).one() == (
+            connection_id, expected_email,
+        )
+
+    if not denied:
+        assert _download(_company_portal(_ADDRESS), _PERSON, pdf_id).status_code == 200
+    elif not uppercase:
+        assert not supervisor_has_access(reference, _PERSON, _ORGNR)
+        assert not supervisor_has_access(_ADDRESS, _PERSON, _ORGNR)
+
+
+def test_company_completion_keeps_selected_portal_login(empty_db, monkeypatch):
+    selected_reference = _seed_company(empty_db)
+    candidate_address = "senarekontakt@example.test"
+    candidate_reference = hash_value(candidate_address)
+    raw_candidate = candidate_reference.upper()
+    with empty_db.begin() as conn:
+        selected_member = conn.execute(select(company_users_table)).one()
+        conn.execute(
+            company_users_table.insert().values(
+                company_id=selected_member.company_id, role="foretagskonto",
+                name="Senare kontakt", email=raw_candidate,
+                updated_at=selected_member.updated_at,
+            )
+        )
+        conn.execute(
+            supervisors_table.insert().values(
+                name="Senare kontakt", email=candidate_reference,
+                password=hash_password("Annat testlösenord"),
+            )
+        )
+        conn.execute(
+            supervisor_connections_table.insert().values(
+                user_personnummer=_PERSON, supervisor_email=selected_reference,
+            )
+        )
+    pdf_id = store_pdf_blob(_PERSON, "Befintligt intyg.pdf", b"%PDF-1.4 test")
+    lookup = supervisors._email_reference_values
+
+    def lookup_without_unusable_hash(value):
+        # Isolera tolkningen av versal hash. Portalens kandidaturval är oförändrat.
+        if value == raw_candidate:
+            raise ValueError("Den äldre medlemsreferensen saknar stöd i portalen.")
+        return lookup(value)
+
+    monkeypatch.setattr(supervisors, "_email_reference_values", lookup_without_unusable_hash)
+    with empty_db.connect() as conn:
+        ordered_members = list(
+            supervisors.company_portal_memberships(conn, (selected_member.company_id,))
+        )
+        assert ordered_members[0].email == raw_candidate
+        portal_before = supervisors.get_company_portal_logins(
+            conn, (selected_member.company_id,)
+        )[selected_member.company_id]
+    assert portal_before.login_id == selected_member.id
+    assert _download(_company_portal(selected_reference), _PERSON, pdf_id).status_code == 200
+    before = _snapshot(empty_db)
+
+    response = _complete(candidate_reference, address=candidate_address)
+
+    assert response.status_code == 409
+    assert response.get_json() == {"status": "error", "message": _CONFLICT}
+    _assert_unchanged(empty_db, before)
+    with empty_db.connect() as conn:
+        portal_after = supervisors.get_company_portal_logins(
+            conn, (selected_member.company_id,)
+        )[selected_member.company_id]
+    assert portal_after == portal_before
+    assert _download(_company_portal(selected_reference), _PERSON, pdf_id).status_code == 200
+
+
 def test_postgres_completion_rechecks_access_after_concurrent_revocation(admin_postgres):
     reference = _seed_company(admin_postgres)
     links = supervisor_connections_table.c
@@ -376,6 +573,150 @@ def test_postgres_completion_rechecks_access_after_concurrent_revocation(admin_p
         assert conn.scalar(select(supervisors_table.c.email)) == reference
         assert conn.scalar(select(company_users_table.c.email)) == reference
     assert not supervisor_has_access(reference, _PERSON, _ORGNR)
+
+
+@pytest.mark.parametrize("operation", ("move", "remove"))
+@pytest.mark.parametrize(
+    "completion_first", (True, False), ids=("completion-first", "relation-first")
+)
+@pytest.mark.parametrize("tabbed_membership", (False, True), ids=("normal-hash", "tabbed-hash"))
+def test_postgres_completion_serializes_with_admin_relation_change(
+    admin_postgres, operation, completion_first, tabbed_membership,
+):
+    reference = _seed_company(admin_postgres)
+    memberships = company_users_table.c
+    links = supervisor_connections_table.c
+    with admin_postgres.begin() as conn:
+        company_id = conn.scalar(select(memberships.company_id))
+        if tabbed_membership:
+            conn.execute(
+                company_users_table.update()
+                .where(memberships.company_id == company_id)
+                .values(email=f"\t{reference}\t")
+            )
+        conn.execute(
+            supervisor_connections_table.insert(),
+            [
+                {"user_personnummer": _PERSON, "supervisor_email": reference},
+                {"user_personnummer": _OTHER_PERSON, "supervisor_email": reference},
+            ],
+        )
+        connection_id = conn.scalar(select(links.id).where(links.user_personnummer == _PERSON))
+
+    company = companies.get_company(company_id)
+    selected = next(row for row in company["connections"] if row["id"] == connection_id)
+    target_address = "mottagare@example.test"
+    target_orgnr = "5566778899"
+    target = (
+        _company_with_active_login(orgnr=target_orgnr, email=target_address)
+        if operation == "move" else None
+    )
+    action = {
+        "company_id": company_id,
+        "actor": 1,
+        "reason": "Prov",
+        "operation": operation,
+        "connection_id": connection_id,
+        "connection_version": selected["version"],
+        "target_company_id": target["id"] if target is not None else None,
+    }
+
+    first_lock = Event()
+    release_first = Event()
+    worker = local()
+    tables = (companies_table.name, supervisors_table.name, supervisor_connections_table.name)
+    observed = {"completion": [], "relation": []}
+    first = "completion" if completion_first else "relation"
+    pause_at = companies_table.name if completion_first else supervisors_table.name
+
+    def track_account_and_relation_locks(_conn, _cursor, statement, _params, _ctx, _many):
+        phase = getattr(worker, "phase", None)
+        sql = " ".join(statement.split())
+        if phase is None or not sql.startswith("SELECT ") or " FOR UPDATE" not in sql:
+            return
+        for table in tables:
+            if f"FROM {table} " in sql:
+                observed[phase].append(table)
+                if phase == first and table == pause_at and not first_lock.is_set():
+                    first_lock.set()
+                    assert release_first.wait(timeout=10)
+                return
+
+    def complete_address():
+        worker.phase = "completion"
+        success, changes, error = complete_legacy_email_reference(
+            "foretagskonto", reference, _ADDRESS,
+        )
+        if tabbed_membership:
+            assert (success, changes, error) == (False, None, "legacy_access_conflict")
+        else:
+            assert success and error is None
+            assert changes["company_users"] == changes["supervisors"] == 1
+
+    stale_after_completion = completion_first and not tabbed_membership
+
+    def change_relation():
+        worker.phase = "relation"
+        if stale_after_completion:
+            with pytest.raises(companies.CompanyError, match="Uppgiften har ändrats") as error:
+                companies.change_connection(**action)
+            assert error.value.status == 409
+        else:
+            companies.change_connection(**action)
+
+    event.listen(admin_postgres, "after_cursor_execute", track_account_and_relation_locks)
+    try:
+        ordered = (
+            (complete_address, change_relation)
+            if completion_first else (change_relation, complete_address)
+        )
+        _decision_during_deletion(admin_postgres, *ordered, first_lock, release_first)
+    finally:
+        event.remove(admin_postgres, "after_cursor_execute", track_account_and_relation_locks)
+
+    company_table, account_table, relation_table = tables
+    for order in observed.values():
+        assert order.index(company_table) < order.index(account_table) < order.index(relation_table)
+
+    source_email = reference if tabbed_membership else _ADDRESS
+    stored_membership = f"\t{reference}\t" if tabbed_membership else source_email
+    expected_address = target_address if operation == "move" else None
+    if stale_after_completion:
+        expected_address = source_email
+    with admin_postgres.connect() as conn:
+        assert conn.scalar(
+            select(memberships.email).where(memberships.company_id == company_id)
+        ) == stored_membership
+        source_accounts = conn.scalars(
+            select(supervisors_table.c.email).where(supervisors_table.c.email.in_((reference, _ADDRESS)))
+        ).all()
+        assert source_accounts == [source_email]
+        assert conn.scalar(
+            select(application_requests_table.c.email)
+            .where(application_requests_table.c.orgnr_normalized == _ORGNR)
+        ) == source_email
+        assert conn.scalar(
+            select(links.supervisor_email).where(links.user_personnummer == _OTHER_PERSON)
+        ) == source_email
+        assert conn.scalars(
+            select(links.supervisor_email).where(links.user_personnummer == _PERSON)
+        ).all() == ([expected_address] if expected_address else [])
+
+    if stale_after_completion:
+        assert supervisor_has_access(source_email, _PERSON, _ORGNR)
+        current = companies.get_company(company_id)
+        fresh = next(row for row in current["connections"] if row["id"] == connection_id)
+        assert fresh["version"] != selected["version"]
+        companies.change_connection(**dict(action, connection_version=fresh["version"]))
+    else:
+        with pytest.raises(companies.CompanyError, match="Kopplingen har ändrats") as error:
+            companies.change_connection(**action)
+        assert error.value.status == 409
+
+    assert not supervisor_has_access(source_email, _PERSON, _ORGNR)
+    assert supervisor_has_access(source_email, _OTHER_PERSON, _ORGNR) == (not tabbed_membership)
+    if target is not None:
+        assert supervisor_has_access(target_address, _PERSON, target_orgnr)
 
 
 # Copyright (c) Liam Suorsa and Mika Suorsa

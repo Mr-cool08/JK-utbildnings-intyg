@@ -20,6 +20,10 @@ utskicksfel efter beslut hanteras i Utskick.
 administrativ historik. Förklara varför åtkomst behöver ändras och kontrollera
 vem som får eller förlorar åtkomst innan du bekräftar.
 
+När du anger ett privatkontos interna ID i företagsvyn, välj Visa privatkonto.
+Kontrollera namnet och företagets portalinloggning innan du sparar kopplingen.
+Om uppgifterna har ändrats behöver du öppna valet på nytt.
+
 Skriv administrativa supportanteckningar i detaljvyn och markera vid behov
 att de ska följas upp. Intygets anteckning hör till intyget och kan visas för
 kontoinnehavaren.

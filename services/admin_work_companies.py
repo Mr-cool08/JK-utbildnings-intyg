@@ -6,6 +6,8 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from hmac import compare_digest, digest
+from itertools import takewhile
 from typing import Any
 
 from functions.admin_csv import csv_line
@@ -54,9 +56,12 @@ from functions.supervisors import (
     SupervisorPortalLogin,
     _email_reference_values,
     _new_activation_token,
+    _person_link_references,
+    _portal_owner_for_link_reference,
     company_credential_rows,
     company_email_reference_matches,
     company_login_dependencies,
+    company_portal_memberships,
     find_company_login_addresses,
     get_company_portal_logins,
     portal_access_references,
@@ -391,6 +396,7 @@ def _assert_unassigned(
     *,
     excluding: int = 0,
     include_legacy_spellings: bool = False,
+    include_portal_member_spellings: bool = False,
 ) -> None:
     normalized = {reference.strip().lower() for reference in references}
     known_hashes = {
@@ -413,7 +419,19 @@ def _assert_unassigned(
             memberships.id != excluding,
         )
         .limit(1)
-    ).first()
+    ).first() is not None
+    if not duplicate and include_portal_member_spellings:
+        # Portalens medlemsurval strippar kanterna före valideringen, även CR och LF.
+        query = select(memberships.email).where(
+            memberships.role == "foretagskonto",
+            memberships.id != excluding,
+            or_(memberships.email.contains("\r"), memberships.email.contains("\n")),
+        )
+        with conn.execute(query.execution_options(yield_per=100)) as candidates:
+            duplicate = any(
+                not normalized.isdisjoint(_available_references(email.strip()))
+                for email in candidates.scalars()
+            )
     if duplicate:
         raise CompanyError(
             "E-postadressen hör redan till en annan företagsinloggning.", 409, "email"
@@ -702,25 +720,84 @@ def company_mail_target(
 
 
 def _preserve_contact_access(
-    conn: Connection, refs: tuple[str, ...], current_reference: str
+    conn: Connection,
+    refs: tuple[str, ...],
+    request_refs: tuple[str, ...],
+    current_reference: str,
+    *,
+    owner: tuple[int, int],
+    active: bool,
 ) -> None:
-    effective_refs = _email_reference_values(current_reference)
-    links = supervisor_connections_table.c
-    effective_people = select(links.user_personnummer).where(
-        links.supervisor_email.in_(effective_refs)
-    )
-    dormant = conn.scalar(
-        select(links.id)
-        .where(
-            links.supervisor_email.in_(refs),
-            links.user_personnummer.not_in(effective_people),
+    # Utgå från det medlemskap som portalens befintliga ägaruppslag kan använda.
+    # Äldre stavningar kan vara entydiga administrativt men sakna portalåtkomst.
+    membership = company_users_table.c
+    member_email = conn.scalar(
+        select(membership.email).where(
+            membership.id == owner[1],
+            membership.company_id == owner[0],
+            membership.role == "foretagskonto",
+            company_email_reference_matches(conn, membership.email, refs),
         )
-        .limit(1)
     )
-    if dormant is not None:
+    portal_member = (
+        member_email is not None
+        and current_reference in _available_references(member_email.strip())
+    )
+    effective_refs = _email_reference_values(current_reference) if portal_member else ()
+    if all(ref in effective_refs for ref in (*refs, *request_refs)):
+        return
+
+    links = supervisor_connections_table.c
+    connections = conn.execute(
+        select(links.supervisor_email, links.user_personnummer)
+        .where(links.supervisor_email.in_(refs))
+        .order_by(links.id)
+        .with_for_update()
+    ).all()
+    # Behåll åtkomsten när samma person redan har en koppling via kontots referens.
+    effective_people = {
+        row.user_personnummer for row in connections if row.supervisor_email in effective_refs
+    }
+    if any(row.user_personnummer not in effective_people for row in connections):
         raise CompanyError(
             "Adressändringen skulle återaktivera en äldre koppling som saknar åtkomst. "
             "Granska kopplingen före ändringen.",
+            409,
+            "email",
+        )
+
+    requests = supervisor_link_requests_table.c
+    aliases = conn.execute(
+        select(requests.supervisor_email, requests.user_personnummer)
+        .where(
+            requests.supervisor_email.in_(request_refs),
+            requests.supervisor_email.not_in(effective_refs),
+        )
+        .order_by(requests.id)
+        .with_for_update()
+    ).all()
+    if not active and portal_member:
+        # Godkännandeflödet kan använda en klartextförfrågan för att hitta
+        # det entydiga hashkontot när det har aktiverats.
+        aliases = [
+            request for request in aliases
+            if not _is_valid_hash(request.user_personnummer)
+            or current_reference not in _available_references(request.supervisor_email)
+        ]
+    for request in aliases:
+        # Godkännandeflödet kan redan ha knutit aliaset till samma aktiva inloggning.
+        if active and _is_valid_hash(request.user_personnummer):
+            selected = _portal_owner_for_link_reference(
+                conn,
+                request.supervisor_email,
+                _person_link_references(conn, request.user_personnummer),
+                company_id=owner[0],
+            )
+            if selected is not None and selected[0] == current_reference and selected[1].owner == owner:
+                continue
+        raise CompanyError(
+            "Adressändringen skulle återaktivera en äldre förfrågan som saknar åtkomst. "
+            "Granska förfrågan före ändringen.",
             409,
             "email",
         )
@@ -758,6 +835,10 @@ def update_login(
         else:
             refs, active, pending = _confirmed_login_email(conn, login, lock=True)
         if address != login.email:
+            _assert_unassigned(
+                conn, tuple(dict.fromkeys((*refs, *new_refs))), excluding=login.id,
+                include_legacy_spellings=True, include_portal_member_spellings=True,
+            )
             application_id = login.created_via_application_id
             application_ids = (application_id,) if application_id else ()
             if sqlite_company_application_mail_running(conn, refs, application_ids=application_ids):
@@ -765,12 +846,21 @@ def update_login(
             extra_refs = tuple(ref for ref in new_refs if ref not in refs)
             if extra_refs:
                 _check_unused_identity(conn, extra_refs)
-            _assert_unassigned(conn, new_refs, excluding=login.id)
-
-            if active:
-                _preserve_contact_access(conn, refs, next(iter(active)))
-            for table in (supervisor_connections_table, supervisor_link_requests_table):
-                _move_contact_references(conn, table, refs, address)
+            request_reference = supervisor_link_requests_table.c.supervisor_email
+            request_aliases = conn.scalars(
+                select(request_reference).distinct().where(
+                    company_email_reference_matches(
+                        conn, request_reference, refs, include_legacy_spellings=True,
+                    )
+                )
+            )
+            request_refs = tuple(dict.fromkeys((*refs, *request_aliases)))
+            _preserve_contact_access(
+                conn, refs, request_refs, next(iter(active or pending)),
+                owner=(company_id, login.id), active=bool(active),
+            )
+            _move_contact_references(conn, supervisor_connections_table, refs, address)
+            _move_contact_references(conn, supervisor_link_requests_table, request_refs, address)
             requests = organization_link_requests_table
             conn.execute(
                 update(requests)
@@ -890,19 +980,19 @@ def _company_relation_logins(
 
 
 def _verify_relation_login(
-    conn: Connection, login: Row[Any], references: tuple[str, ...], *, lock: bool = True
-) -> dict[str, Sequence[Row[Any]]]:
+    conn: Connection,
+    login: Row[Any],
+    references: tuple[str, ...],
+    accounts: Mapping[str, Sequence[Row[Any]]],
+) -> list[Row[Any]]:
     if not _available_references(login.email):
         raise CompanyError("Företagsinloggningens e-postreferens behöver utredas.", 409)
-    accounts = (
-        _lock_company_credentials(conn, references)
-        if lock
-        else company_credential_rows(conn, references, include_legacy_spellings=True)
-    )
     _assert_unassigned(conn, references, excluding=login.id, include_legacy_spellings=True)
-    if sum(map(len, accounts.values())) > 1:
+    active = [row for row in accounts["active"] if row.email.strip().lower() in references]
+    pending_count = sum(row.email.strip().lower() in references for row in accounts["pending"])
+    if len(active) + pending_count > 1:
         raise CompanyError("Företagsinloggningens identitet behöver utredas.", 409)
-    return accounts
+    return active
 
 
 def _related_people(query, subject, name=None):
@@ -970,6 +1060,53 @@ def _connection_details(
     )
 
 
+def _request_selection(source: str):
+    person = organization_link_requests_table.c
+    company = supervisor_link_requests_table.c
+    if source == "person":
+        return select(
+            literal(source).label("source"),
+            person.id,
+            person.status,
+            person.created_at,
+            person.handled_at,
+            person.handled_by_supervisor_email.label("supervisor_email"),
+            person.user_personnummer,
+            person.updated_at.label("request_updated_at"),
+            person.orgnr_normalized.label("request_orgnr"),
+            person.user_name.label("request_name"),
+            person.user_email.label("request_email"),
+        )
+    return select(
+        literal(source).label("source"),
+        company.id,
+        literal("pending").label("status"),
+        company.created_at,
+        literal(None).label("handled_at"),
+        company.supervisor_email,
+        company.user_personnummer,
+        literal(None).label("request_updated_at"),
+        literal(None).label("request_orgnr"),
+        literal(None).label("request_name"),
+        literal(None).label("request_email"),
+    )
+
+
+def _request_version(company_id: int, row: Row[Any], people: Sequence[Row[Any]]) -> str:
+    fields = (
+        "source", "status", "created_at", "handled_at", "supervisor_email",
+        "request_updated_at", "request_orgnr", "request_name", "request_email",
+    )
+    values = (
+        "request",
+        company_id,
+        row.id,
+        *(row._mapping[field] for field in fields),
+        *(_link_person_version(person) for person in people),
+    )
+    return _identity_version(row.user_personnummer, values)
+
+
 def _request_details(
     conn: Connection,
     company_id: int,
@@ -982,27 +1119,10 @@ def _request_details(
     person = organization_link_requests_table
     company = supervisor_link_requests_table
     requested_by_person = _related_people(
-        select(
-            literal("person").label("source"),
-            person.c.id,
-            person.c.status,
-            person.c.created_at,
-            person.c.handled_at,
-            person.c.handled_by_supervisor_email.label("reference"),
-        ).select_from(person),
-        person.c.user_personnummer,
-        person.c.user_name,
+        _request_selection("person"), person.c.user_personnummer, person.c.user_name
     ).where(person.c.orgnr_normalized == orgnr)
     requested_by_company = _related_people(
-        select(
-            literal("company").label("source"),
-            company.c.id,
-            literal("pending").label("status"),
-            company.c.created_at,
-            literal(None).label("handled_at"),
-            company.c.supervisor_email.label("reference"),
-        ).select_from(company),
-        company.c.user_personnummer,
+        _request_selection("company"), company.c.user_personnummer
     ).where(logins.matches(conn, company.c.supervisor_email))
     combined = union_all(requested_by_person, requested_by_company).subquery()
     query = select(combined).order_by(
@@ -1012,8 +1132,11 @@ def _request_details(
         combined.c.id.desc(),
     )
     rows = conn.execute(query.offset(offset).limit(limit)).all()
+    people = _link_people(conn, {row.user_personnummer for row in rows})
     decided_ids = {
-        row.id for row in rows if row.source == "person" and row.handled_at and not row.reference
+        row.id
+        for row in rows
+        if row.source == "person" and row.handled_at and not row.supervisor_email
     }
     admin_events = {}
     if decided_ids:
@@ -1032,19 +1155,30 @@ def _request_details(
         admin_events = {(event.request_id, event.created_at): event for event in events}
     result = []
     for row in rows:
-        login = logins.login_for(row.reference)
+        login = logins.login_for(row.supervisor_email)
         handled_by = login.name if login and row.handled_at else None
         admin_event = admin_events.get((row.id, row.handled_at)) if row.source == "person" else None
         if admin_event is not None:
             login = logins.by_id.get(admin_event.login_id)
             handled_by = f"Administratör {admin_event.actor_id}"
-        details = {key: value for key, value in row._mapping.items() if key != "reference"}
-        details.update(
-            login_id=login.id if login else None,
-            login_name=login.name if login else None,
-            handled_by=handled_by,
+        result.append(
+            {
+                "source": row.source,
+                "id": row.id,
+                "status": row.status,
+                "created_at": row.created_at,
+                "handled_at": row.handled_at,
+                "user_id": row.user_id,
+                "pending_id": row.pending_id,
+                "user_name": row.user_name,
+                "login_id": login.id if login else None,
+                "login_name": login.name if login else None,
+                "handled_by": handled_by,
+                "request_version": _request_version(
+                    company_id, row, people.get(row.user_personnummer, ())
+                ),
+            }
         )
-        result.append(details)
     return result, _count(conn, query)
 
 
@@ -1063,6 +1197,20 @@ def verified_company_portal_access_references(
     return portal_access_references(conn, selected.email_reference, company_id=company_id)
 
 
+def _connection_target_access_references(
+    conn: Connection, company_id: int, selected: SupervisorPortalLogin | None
+) -> tuple[str, ...]:
+    if selected is None:
+        return ()
+    try:
+        _, current, portal_refs, _ = _connection_target(
+            conn, company_id, selected.login_id, lock=False
+        )
+    except CompanyError:
+        return ()
+    return portal_refs if current.email_reference == selected.email_reference else ()
+
+
 def get_company(
     company_id: int, *, people_page: int = 1, requests_page: int = 1, per_page: int = 25
 ) -> dict[str, Any] | None:
@@ -1074,10 +1222,13 @@ def get_company(
         logins = _login_details(conn, login_rows)
         selected = get_company_portal_logins(conn, (company_id,)).get(company_id)
         relation_logins = _company_relation_logins(conn, login_rows)
-        access_references = verified_company_portal_access_references(conn, company_id, selected)
+        target_refs = _connection_target_access_references(conn, company_id, selected)
+        access_references = target_refs or verified_company_portal_access_references(
+            conn, company_id, selected
+        )
         for login in logins:
             login["portal_selected"] = selected is not None and login["id"] == selected.login_id
-            login["portal_verified"] = login["portal_selected"] and bool(access_references)
+            login["portal_verified"] = login["portal_selected"] and bool(target_refs)
         connections, connection_total = _connection_details(
             conn, relation_logins, access_references, people_page, per_page
         )
@@ -1102,7 +1253,7 @@ def get_company(
         return {
             **_company_details(row, logins),
             "logins": logins,
-            "portal_verified": bool(access_references),
+            "portal_verified": bool(target_refs),
             "connections": connections,
             "connection_total": connection_total,
             "requests": requests,
@@ -1148,42 +1299,59 @@ def _reason(text: str) -> str:
     return _field({"reason": text}, "reason", "Motivering", length=500)
 
 
-def _portal_login(
-    conn: Connection, company_id: int, login_id: int | None, *, lock: bool
-) -> tuple[Row[Any], SupervisorPortalLogin, tuple[str, ...]]:
+def _connection_target(
+    conn: Connection,
+    company_id: int,
+    login_id: int | None,
+    *,
+    lock: bool,
+    source: tuple[Row[Any], tuple[str, ...]] | None = None,
+) -> tuple[Row[Any], SupervisorPortalLogin, tuple[str, ...], tuple[str, ...]]:
     selected = get_company_portal_logins(conn, (company_id,)).get(company_id)
     if selected is None:
         raise CompanyError("Företaget saknar en aktiv inloggning i portalen.", 409)
     if login_id is not None and login_id != selected.login_id:
         raise CompanyError("Välj den inloggning som företaget använder i portalen.", 409)
     login = _login_row(conn, company_id, selected.login_id)
-    references = portal_access_references(
-        conn, selected.email_reference, company_id=company_id, lock=lock,
-    )
-    if not references:
-        raise CompanyError("Företagets portalinloggning behöver utredas.", 409)
-    return login, selected, references
-
-
-def _active_login(
-    conn: Connection, company_id: int, login_id: int | None
-) -> tuple[Row[Any], SupervisorPortalLogin, tuple[str, ...]]:
-    login, selected, references = _portal_login(conn, company_id, login_id, lock=True)
-    _, active, _ = _confirmed_login_email(conn, login, lock=True)
-    if selected.email_reference not in active:
-        raise CompanyError("Företagets inloggning har ändrats. Ladda om sidan.", 409)
-    return login, selected, references
-
-
-def _connection_target(
-    conn: Connection, company_id: int, login_id: int | None, *, lock: bool
-) -> tuple[Row[Any], SupervisorPortalLogin, tuple[str, ...], tuple[str, ...]]:
-    login, selected, portal_refs = _portal_login(conn, company_id, login_id, lock=lock)
     relation_refs = _administrative_login_references(conn, login)
-    accounts = _verify_relation_login(conn, login, relation_refs, lock=lock)
-    if not any(row.email == selected.email_reference for row in accounts["active"]):
+    source_refs = source[1] if source is not None else ()
+    higher_priority_refs: tuple[str, ...] = ()
+    if lock:
+        # En väntande inloggning före den valda kan bli portalens första aktiva.
+        with company_portal_memberships(conn, (company_id,)) as members:
+            higher_priority_refs = tuple(
+                reference
+                for member in takewhile(lambda member: member.id != login.id, members)
+                for reference in _available_references((member.email or "").strip())
+            )
+    references = tuple(dict.fromkeys((*relation_refs, *source_refs, *higher_priority_refs)))
+
+    # Lås hela uppsättningen i samma konto- och radordning som radering.
+    # Kontrollera sedan att portalvalet fortfarande gäller.
+    accounts = (
+        _lock_company_credentials(conn, references)
+        if lock
+        else company_credential_rows(conn, references, include_legacy_spellings=True)
+    )
+    if source is not None:
+        source_login, source_refs = source
+        if source_login.id != login.id or source_refs != relation_refs:
+            _verify_relation_login(conn, source_login, source_refs, accounts)
+    current = get_company_portal_logins(conn, (company_id,)).get(company_id)
+    if (
+        current is None
+        or current.login_id != selected.login_id
+        or current.email_reference != selected.email_reference
+    ):
         raise CompanyError("Företagets inloggning har ändrats. Ladda om sidan.", 409)
-    return login, selected, portal_refs, relation_refs
+    portal_refs = portal_access_references(conn, current.email_reference, company_id=company_id)
+    if not portal_refs:
+        raise CompanyError("Företagets portalinloggning behöver utredas.", 409)
+
+    active = _verify_relation_login(conn, login, relation_refs, accounts)
+    if not any(row.email == current.email_reference for row in active):
+        raise CompanyError("Företagets inloggning har ändrats. Ladda om sidan.", 409)
+    return login, current, portal_refs, relation_refs
 
 
 def get_connection_destination(company_id: int, login_id: int | None = None) -> dict[str, Any]:
@@ -1202,17 +1370,66 @@ def get_connection_destination(company_id: int, login_id: int | None = None) -> 
         }
 
 
-def _person_by_hash(conn: Connection, personnummer: str) -> bool:
+def _identity_version(personnummer: str, values: tuple[Any, ...]) -> str:
+    return digest(personnummer.encode(), repr(values).encode(), "sha256").hex()
+
+
+def _link_person_version(person: Row[Any]) -> str:
+    values = (
+        "person",
+        person.status,
+        person.id,
+        person.username,
+        person.email,
+        person.orgnr_normalized,
+        person.generation,
+    )
+    return _identity_version(person.personnummer, values)
+
+
+def _link_people(
+    conn: Connection, identities: Iterable[str], *, lock: bool = False
+) -> dict[str, list[Row[Any]]]:
+    references = tuple(identities)
+    if not references:
+        return {}
+    result: dict[str, list[Row[Any]]] = {}
+    accounts = (
+        ("active", users_table.c, users_table.c.password),
+        ("pending", pending_users_table.c, pending_users_table.c.activation_generation),
+    )
+    for status, fields, generation in accounts:
+        query = select(
+            literal(status).label("status"), fields.id, fields.personnummer, fields.username,
+            fields.email, fields.orgnr_normalized, generation.label("generation")
+        ).where(fields.personnummer.in_(references))
+        if lock:
+            query = query.with_for_update()
+        for row in conn.execute(query):
+            result.setdefault(row.personnummer, []).append(row)
+    return result
+
+
+def get_link_person(person_id: int) -> dict[str, Any] | None:
+    with get_engine().connect() as conn:
+        identity = conn.scalar(
+            select(users_table.c.personnummer).where(users_table.c.id == person_id)
+        )
+        if identity is None or not _is_valid_hash(identity):
+            return None
+        matches = _link_people(conn, (identity,)).get(identity, [])
+        if len(matches) != 1 or matches[0].status != "active" or matches[0].id != person_id:
+            return None
+        person = matches[0]
+        return {"id": person.id, "name": person.username, "version": _link_person_version(person)}
+
+
+def _person_by_hash(conn: Connection, personnummer: str) -> Row[Any] | None:
     lock_private_account_writes(conn, personnummer)
-    matches = [
-        conn.execute(
-            select(users.c.id).where(users.c.personnummer == personnummer).with_for_update()
-        ).first()
-        for users in (users_table, pending_users_table)
-    ]
-    if all(matches):
+    matches = _link_people(conn, (personnummer,), lock=True).get(personnummer, [])
+    if len(matches) > 1:
         raise CompanyError("Privatkontots identitet behöver utredas.", 409)
-    return any(matches)
+    return matches[0] if matches else None
 
 
 def _create_connection(
@@ -1251,6 +1468,7 @@ def change_connection(
     reason: str,
     operation: str,
     person_id: int | None = None,
+    person_version: str | None = None,
     connection_id: int | None = None,
     target_company_id: int | None = None,
     target_login_id: int | None = None,
@@ -1267,7 +1485,7 @@ def change_connection(
     )
     with _write() as conn:
         _lock_companies(conn, company_id, target)
-        connection = None
+        stored_connection = None
         origin_login = None
         source_refs: tuple[str, ...] = ()
         table = supervisor_connections_table
@@ -1275,6 +1493,8 @@ def change_connection(
             person_query = select(users_table.c.personnummer).where(users_table.c.id == person_id)
             person = conn.execute(person_query).first()
             if person is None:
+                if person_version is not None:
+                    raise CompanyError("Privatkontot har ändrats. Välj personen på nytt.", 409)
                 raise CompanyError("Välj ett aktivt privatkonto.", 404, "person_id")
             personnummer = person.personnummer
             lock_private_account_writes(conn, personnummer)
@@ -1282,22 +1502,57 @@ def change_connection(
                 raise CompanyError("Privatkontot har ändrats. Ladda om sidan.", 409)
         else:
             logins = _company_relation_logins(conn, _logins(conn, (company_id,))[company_id])
-            connection_query = select(table).where(
-                table.c.id == connection_id, logins.matches(conn, table.c.supervisor_email)
-            )
-            stored = conn.execute(connection_query).first()
-            if stored is None:
+            stored_connection = conn.execute(
+                select(table).where(
+                    table.c.id == connection_id, logins.matches(conn, table.c.supervisor_email)
+                )
+            ).first()
+            if stored_connection is None:
                 raise CompanyError("Kopplingen har ändrats eller tagits bort. Ladda om sidan.", 409)
-            lock_private_account_writes(conn, stored.user_personnummer)
-            connection = conn.execute(connection_query.with_for_update()).first()
-            if connection is None:
-                raise CompanyError("Kopplingen har ändrats eller tagits bort. Ladda om sidan.", 409)
-            if connection.user_personnummer != stored.user_personnummer:
-                raise CompanyError("Kopplingen har ändrats. Ladda om sidan.", 409)
-            origin_login = logins.login_for(connection.supervisor_email)
+            personnummer = stored_connection.user_personnummer
+            lock_private_account_writes(conn, personnummer)
+            origin_login = logins.login_for(stored_connection.supervisor_email)
             if origin_login is None:
                 raise CompanyError("Kopplingen har ändrats. Ladda om sidan.", 409)
             source_refs = logins.references[origin_login.id]
+
+        login = None
+        person = _person_by_hash(conn, personnummer)
+        if operation == "add" and person_version is not None:
+            if (
+                person is None
+                or person.status != "active"
+                or person.id != person_id
+                or not _is_valid_hash(person.personnummer)
+                or not compare_digest(
+                    person_version.encode(), _link_person_version(person).encode()
+                )
+            ):
+                raise CompanyError("Privatkontot har ändrats. Välj personen på nytt.", 409)
+        if operation != "remove":
+            if person is None:
+                raise CompanyError("Privatkontot finns inte längre.", 409)
+            login, selected, portal_refs, relation_refs = _connection_target(
+                conn, target, target_login_id, lock=True,
+                source=(origin_login, source_refs) if origin_login is not None else None,
+            )
+            if target_login_version is not None:
+                _check_version(login, target_login_version, *_LOGIN_VERSION_FIELDS)
+            if origin_login is not None and login.id == origin_login.id:
+                raise CompanyError("Välj en annan företagsinloggning.")
+        elif origin_login is not None:
+            accounts = _lock_company_credentials(conn, source_refs)
+            _verify_relation_login(conn, origin_login, source_refs, accounts)
+
+        if stored_connection is not None:
+            # E-postkomplettering låser kontot före kopplingarna.
+            connection = conn.execute(
+                select(table).where(table.c.id == stored_connection.id).with_for_update()
+            ).first()
+            if connection is None:
+                raise CompanyError("Kopplingen har ändrats eller tagits bort. Ladda om sidan.", 409)
+            if connection != stored_connection:
+                raise CompanyError("Kopplingen har ändrats. Ladda om sidan.", 409)
             if connection_version is not None:
                 _check_version(
                     connection,
@@ -1306,22 +1561,8 @@ def change_connection(
                     "user_personnummer",
                     "supervisor_email",
                 )
-            personnummer = connection.user_personnummer
 
-        login = None
-        person_exists = _person_by_hash(conn, personnummer)
-        if origin_login is not None:
-            _verify_relation_login(conn, origin_login, source_refs)
         if operation != "remove":
-            if not person_exists:
-                raise CompanyError("Privatkontot finns inte längre.", 409)
-            login, selected, portal_refs, relation_refs = _connection_target(
-                conn, target, target_login_id, lock=True
-            )
-            if target_login_version is not None:
-                _check_version(login, target_login_version, *_LOGIN_VERSION_FIELDS)
-            if origin_login is not None and login.id == origin_login.id:
-                raise CompanyError("Välj en annan företagsinloggning.")
             requests = supervisor_link_requests_table
             conn.execute(
                 delete(requests).where(
@@ -1333,7 +1574,7 @@ def change_connection(
                 )
             )
             _create_connection(conn, selected.email_reference, portal_refs, personnummer)
-        if connection is not None:
+        if stored_connection is not None:
             deleted = conn.execute(
                 delete(table).where(
                     table.c.user_personnummer == personnummer,
@@ -1372,6 +1613,7 @@ def resolve_request(
     reason: str,
     login_id: int | None = None,
     target_login_version: str | None = None,
+    request_version: str | None = None,
     queue_mail: Callable[..., int | None] | None = None,
 ) -> int | None:
     reason = _reason(reason)
@@ -1379,6 +1621,9 @@ def resolve_request(
         raise CompanyError("Välj ett giltigt beslut för kopplingsförfrågan.")
     with _write() as conn:
         company = _lock_companies(conn, company_id)[company_id]
+        outdated = "Förfrågan har ändrats. Öppna den igen och kontrollera privatkontot."
+        if request_version == "":
+            raise CompanyError(outdated, 409)
         logins = None
         if source == "company":
             table = supervisor_link_requests_table
@@ -1387,9 +1632,11 @@ def resolve_request(
         else:
             table = organization_link_requests_table
             request_conditions = table.c.orgnr_normalized == company.orgnr
-        query = select(table).where(table.c.id == request_id, request_conditions)
+        query = _request_selection(source).where(table.c.id == request_id, request_conditions)
         row = conn.execute(query).first()
         if row is None:
+            if request_version is not None:
+                raise CompanyError(outdated, 409)
             handled = conn.execute(
                 select(link_history.c.id)
                 .where(
@@ -1404,21 +1651,35 @@ def resolve_request(
             raise CompanyError("Förfrågan finns inte längre för företaget.", 404)
         if source == "person" and row.status != "pending":
             raise CompanyError("Förfrågan har redan handlagts. Ladda om sidan.", 409)
-        person_exists = _person_by_hash(conn, row.user_personnummer)
+        person = _person_by_hash(conn, row.user_personnummer)
+        request_origin = None
         if logins is not None:
             requester = logins.login_for(row.supervisor_email)
             if requester is None:
                 raise CompanyError("Förfrågan finns inte längre för företaget.", 404)
             login_id = requester.id
-            _verify_relation_login(conn, requester, logins.references[login_id])
+            request_origin = (requester, logins.references[login_id])
         if decision == "approve":
-            if not person_exists:
+            if person is None:
                 raise CompanyError("Privatkontot finns inte längre.", 409)
-            login, selected, refs = _active_login(conn, company_id, login_id)
+            login, selected, refs, _ = _connection_target(
+                conn, company_id, login_id, lock=True, source=request_origin
+            )
             if target_login_version is not None:
                 _check_version(login, target_login_version, *_LOGIN_VERSION_FIELDS)
             login_reference = selected.email_reference
             login_id = login.id
+        elif request_origin is not None:
+            requester, references = request_origin
+            accounts = _lock_company_credentials(conn, references)
+            _verify_relation_login(conn, requester, references, accounts)
+        if request_version is not None:
+            current = conn.execute(query.with_for_update()).first()
+            people = (person,) if person is not None else ()
+            if current is None or current != row or not compare_digest(
+                request_version.encode(), _request_version(company_id, current, people).encode()
+            ):
+                raise CompanyError(outdated, 409)
         handled_at = datetime.now(timezone.utc)
         if source == "person":
             result = conn.execute(

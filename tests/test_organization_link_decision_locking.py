@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from queue import Queue
 from secrets import token_urlsafe
 from threading import Event, local
@@ -12,6 +13,7 @@ from functions.database import (
     companies_table,
     company_users_table,
     organization_link_requests_table,
+    pending_supervisors_table,
     pending_users_table,
     supervisor_connections_table,
     supervisor_link_requests_table,
@@ -45,12 +47,12 @@ DECISIONS = (
 )
 
 
-def _company_with_active_login():
+def _company_with_active_login(*, orgnr=ORGNR, email=ADDRESS):
     company_id = companies.create_company(
         {
-            "orgnr": ORGNR,
+            "orgnr": orgnr,
             "name": "Exempelbolag",
-            "email": ADDRESS,
+            "email": email,
             "login_name": "Testkontakt",
             "invoice_address": "Exempelgatan 1",
             "invoice_contact": "Testkontakt",
@@ -58,7 +60,7 @@ def _company_with_active_login():
         },
         actor=1,
     )
-    assert supervisor_activate_account(ADDRESS, "Tillfälligt testlösenord 1")
+    assert supervisor_activate_account(email, "Tillfälligt testlösenord 1")
     company = companies.get_company(company_id)
     assert company is not None
     return company
@@ -480,6 +482,166 @@ def test_postgres_portal_decision_waits_for_company_lock(
         else:
             assert request is not None and request.status == "pending"
             assert request.handled_by_supervisor_email is None
+
+
+@pytest.mark.parametrize("operation", ("add", "move", "approve"))
+def test_postgres_admin_grant_uses_deletion_account_lock_order(admin_postgres, operation):
+    company, login, request_id = _pending_request(admin_postgres)
+    person_hash = hash_value(PERSONNUMMER)
+    assert activate_private_test_account("Tillfälligt privatlösenord 1", person_hash)
+    with admin_postgres.connect() as conn:
+        person_id = conn.scalar(select(users_table.c.id).where(
+            users_table.c.personnummer == person_hash
+        ))
+    assert person_id is not None
+
+    references = {ADDRESS, hash_value(ADDRESS)}
+    if operation == "move":
+        source_email = "ursprung@example.test"
+        source = _company_with_active_login(orgnr="556677-8899", email=source_email)
+        companies.change_connection(
+            source["id"], operation="add", person_id=person_id, actor=1, reason="Prov",
+        )
+        source_connection, = companies.get_company(source["id"])["connections"]
+        references.update((source_email, hash_value(source_email)))
+
+    account_locks = []
+    account_tables = (supervisors_table.name, pending_supervisors_table.name)
+
+    def capture_account_lock(_conn, _cursor, statement, parameters, _context, _executemany):
+        sql = " ".join(statement.split())
+        if not sql.startswith("SELECT ") or " FOR UPDATE" not in sql:
+            return
+        for table in account_tables:
+            if f"FROM {table} " in sql:
+                account_locks.append((table, sql, set(parameters.values())))
+                return
+
+    event.listen(admin_postgres, "before_cursor_execute", capture_account_lock)
+    try:
+        if operation == "approve":
+            companies.resolve_request(
+                company["id"], "person", request_id, actor=1, decision="approve",
+                reason="Prov", login_id=login["id"],
+            )
+        elif operation == "move":
+            companies.change_connection(
+                source["id"], operation="move", connection_id=source_connection["id"],
+                connection_version=source_connection["version"], target_company_id=company["id"],
+                target_login_id=login["id"], actor=1, reason="Prov",
+            )
+        else:
+            companies.change_connection(
+                company["id"], operation="add", person_id=person_id,
+                target_login_id=login["id"], actor=1, reason="Prov",
+            )
+        grant_locks = account_locks.copy()
+        account_locks.clear()
+
+        current = companies.get_company(company["id"])
+        assert current is not None
+        connection, = current["connections"]
+        assert connection["user_id"] == person_id
+        companies.delete_login(
+            company["id"], login["id"], actor=1, version=current["logins"][0]["version"],
+        )
+    finally:
+        event.remove(admin_postgres, "before_cursor_execute", capture_account_lock)
+
+    assert tuple(table for table, _, _ in account_locks[:2]) == account_tables
+    assert [table for table, _, _ in grant_locks] == [table for table, _, _ in account_locks]
+    for table, statement, parameters in grant_locks:
+        assert f"ORDER BY {table}.id" in statement
+        assert references <= parameters
+
+
+@pytest.mark.parametrize("activation_first", [False, True], ids=("move-first", "activation-first"))
+def test_postgres_move_serializes_higher_priority_portal_activation(
+    admin_postgres, activation_first,
+):
+    target = _company_with_active_login()
+    source_address = "ursprung@example.test"
+    source = _company_with_active_login(orgnr="556677-8899", email=source_address)
+    registered = register_standard_account("Testperson", "person@example.test", PERSONNUMMER)
+    person_hash = registered["personnummer_hash"]
+    assert activate_private_test_account("Tillfälligt privatlösenord 1", person_hash)
+    higher_address = "ny-portal@example.test"
+    activation_token = token_urlsafe(24)
+
+    with admin_postgres.begin() as conn:
+        person_id = conn.scalar(select(users_table.c.id).where(
+            users_table.c.personnummer == person_hash,
+        ))
+        members = company_users_table
+        conn.execute(members.update().where(members.c.company_id == target["id"]).values(
+            updated_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+        ))
+        higher_login_id = conn.execute(members.insert().values(
+            company_id=target["id"], role="foretagskonto", name="Kommande portalkontakt",
+            email=higher_address, updated_at=datetime(2021, 1, 1, tzinfo=timezone.utc),
+        )).inserted_primary_key[0]
+        pending_id = conn.execute(pending_supervisors_table.insert().values(
+            email=higher_address, name="Kommande portalkontakt", activation_token=activation_token,
+        )).inserted_primary_key[0]
+    assert person_id is not None
+    companies.change_connection(
+        source["id"], operation="add", person_id=person_id, actor=1, reason="Syntetiskt prov",
+    )
+    source_connection, = companies.get_company(source["id"])["connections"]
+    destination = companies.get_connection_destination(target["id"])
+    assert destination["login_id"] == target["logins"][0]["id"]
+
+    first_holds_pending_lock = Event()
+    release_first = Event()
+    pending_table = pending_supervisors_table.name.upper()
+
+    def pause_after_first_pending_lock(_conn, _cursor, statement, _params, _context, _executemany):
+        sql = " ".join(statement.upper().split())
+        if (
+            not first_holds_pending_lock.is_set()
+            and sql.startswith("SELECT ")
+            and f" FROM {pending_table} " in sql
+            and " FOR UPDATE" in sql
+        ):
+            first_holds_pending_lock.set()
+            assert release_first.wait(timeout=10)
+
+    def move():
+        return companies.change_connection(
+            source["id"], operation="move", connection_id=source_connection["id"],
+            connection_version=source_connection["version"], target_company_id=target["id"],
+            target_login_id=destination["login_id"], target_login_version=destination["login_version"],
+            actor=1, reason="Syntetiskt prov",
+        )
+
+    def activate():
+        return supervisor_activate_account(
+            higher_address, "Tillfälligt testlösenord 1",
+            account_id=pending_id, activation_token=activation_token,
+        )
+
+    # Den andra operationen måste verkligen vänta på ett PostgreSQL-lås.
+    event.listen(admin_postgres, "after_cursor_execute", pause_after_first_pending_lock)
+    try:
+        if activation_first:
+            with pytest.raises(companies.CompanyError, match="inloggning har ändrats") as error:
+                _decision_during_deletion(
+                    admin_postgres, activate, move, first_holds_pending_lock, release_first,
+                )
+            assert error.value.status == 409
+        else:
+            assert _decision_during_deletion(
+                admin_postgres, move, activate, first_holds_pending_lock, release_first,
+            )
+    finally:
+        event.remove(admin_postgres, "after_cursor_execute", pause_after_first_pending_lock)
+
+    assert companies.get_connection_destination(target["id"])["login_id"] == higher_login_id
+    with admin_postgres.connect() as conn:
+        links = supervisor_connections_table.c
+        assert conn.scalars(select(links.supervisor_email).where(
+            links.user_personnummer == person_hash,
+        )).all() == [source_address if activation_first else ADDRESS]
 
 
 # Copyright (c) Liam Suorsa and Mika Suorsa

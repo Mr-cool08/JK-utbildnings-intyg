@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from datetime import datetime, timezone
 from functools import lru_cache
 import os
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from uuid import uuid4
 
 from sqlalchemy import delete, func, insert, select, update
@@ -41,6 +41,9 @@ from functions.logging import configure_module_logger, mask_hash
 from functions.organization_links import update_organization_request_contact_details
 from functions.private_account_lock import lock_private_account_writes
 from functions.requests import as_bool
+
+if TYPE_CHECKING:
+    from functions.supervisors import SupervisorPortalLogin
 
 
 logger = configure_module_logger(__name__)
@@ -747,6 +750,7 @@ def _legacy_supervisor_access_conflict(
     *,
     owner: tuple[int, int] | None,
     active_account: Row[Any] | None,
+    pending_owner_verified: bool | None,
 ) -> bool:
     from functions.password_resets import supervisor_reset_is_current
     from functions.supervisors import (
@@ -763,6 +767,12 @@ def _legacy_supervisor_access_conflict(
             .order_by(refs.id)
             .with_for_update()
         ).all()
+        # En väntande inloggning kan ge åtkomst först vid senare aktivering.
+        if pending_owner_verified is False and any(
+            row.supervisor_email == email_hash for row in rows
+        ):
+            return True
+
         cleartext_subjects = {
             row.user_personnummer for row in rows if row.supervisor_email == normalized_email
         }
@@ -811,22 +821,87 @@ def _legacy_supervisor_access_conflict(
     return False
 
 
+class _LegacySupervisorAccessConflict(Exception):
+    pass
+
+
+def _legacy_supervisor_portal_selection(
+    conn: Connection, owner: tuple[int, int] | None
+) -> SupervisorPortalLogin | None:
+    from functions.supervisors import get_company_portal_logins
+
+    if owner is None:
+        return None
+    company_id, _ = owner
+    try:
+        return get_company_portal_logins(conn, (company_id,)).get(company_id)
+    except ValueError as error:
+        raise _LegacySupervisorAccessConflict from error
+
+
+def _legacy_supervisor_portal_link_people(
+    conn: Connection, owner: tuple[int, int] | None, selected: SupervisorPortalLogin | None
+) -> set[str]:
+    from functions.supervisors import portal_access_references
+
+    if owner is None or selected is None or selected.login_id != owner[1]:
+        return set()
+    try:
+        references = portal_access_references(conn, selected.email_reference, company_id=owner[0])
+    except ValueError:
+        return set()
+    if not references:
+        return set()
+    links = supervisor_connections_table.c
+    # Lägg inte till åtkomst för en koppling som blir läsbar när privatkontot aktiveras.
+    people = conn.scalars(
+        select(links.user_personnummer).distinct().where(links.supervisor_email.in_(references))
+    )
+    return {personnummer for personnummer in people if _is_valid_hash(personnummer)}
+
+
+def _pending_supervisor_portal_owner_matches(
+    conn: Connection, member: Row[Any] | None, email_values: tuple[str, str]
+) -> bool:
+    from functions.supervisors import company_email_reference_matches
+
+    if member is None or member.company_id is None:
+        return False
+
+    # Portalen prövar lagrad hash före e-posttolkningen. SQL kan
+    # matcha en versal hash som portalens validering avvisar.
+    stored_email = (member.email or "").strip()
+    try:
+        stored_hash = (
+            stored_email if _is_valid_hash(stored_email) else email_lookup_values(stored_email)[1]
+        )
+    except ValueError:
+        return False
+    if stored_hash != email_values[1]:
+        return False
+
+    memberships = company_users_table.c
+    return conn.scalar(
+        select(memberships.id).where(
+            memberships.id == member.id,
+            memberships.company_id == member.company_id,
+            company_email_reference_matches(conn, memberships.email, email_values),
+        )
+    ) is not None
+
+
 def _complete_supervisor_legacy_email(
     email_hash: str,
     normalized_email: str,
 ) -> tuple[bool, dict[str, int] | None, str | None]:
     from functions.outbound_mail import sqlite_company_application_mail_running
-    from functions.supervisors import company_credential_rows
+    from functions.supervisors import company_credential_rows, company_email_reference_matches
 
     email_values = email_lookup_values(normalized_email)
     memberships = company_users_table.c
-    member_email = func.lower(func.trim(memberships.email))
     membership_query = (
         select(memberships.id, memberships.company_id, memberships.email)
-        .where(
-            memberships.role == "foretagskonto",
-            member_email.in_(email_values),
-        )
+        .where(memberships.role == "foretagskonto")
         .order_by(memberships.id)
     )
     applications = application_requests_table.c
@@ -849,7 +924,11 @@ def _complete_supervisor_legacy_email(
                 .with_for_update()
             ).all()
             application_ids = [row.id for row in locked_applications if row.email == email_hash]
-            matched = conn.execute(membership_query).all()
+            matched = conn.execute(membership_query.where(
+                company_email_reference_matches(
+                    conn, memberships.email, email_values, include_legacy_spellings=True
+                ),
+            )).all()
             legacy_fields = (
                 supervisors_table.c.email,
                 pending_supervisors_table.c.email,
@@ -881,20 +960,48 @@ def _complete_supervisor_legacy_email(
                 if company is None:
                     return False, None, "email_in_use"
 
-            credentials = company_credential_rows(conn, email_values, lock=True)
-            if conn.dialect.name == "postgresql" and not any(credentials.values()):
+            credentials = company_credential_rows(
+                conn, email_values, lock=True, include_legacy_spellings=True
+            )
+            if conn.dialect.name == "postgresql":
                 # Aktivering kan ha flyttat kontot mellan de två läsningarna.
-                credentials = company_credential_rows(conn, email_values, lock=True)
+                credentials = company_credential_rows(
+                    conn, email_values, lock=True, include_legacy_spellings=True
+                )
             accounts = [*credentials["active"], *credentials["pending"]]
-            if len(accounts) > 1 or any(account.email != email_hash for account in accounts):
-                return False, None, "email_in_use"
-            locked_members = conn.execute(membership_query.with_for_update()).all()
+            credential_conflict = len(accounts) > 1 or any(
+                account.email != email_hash for account in accounts
+            )
+            if credential_conflict:
+                # Behåll tidigare felprioritet för de ordinarie kontoreferenserna.
+                ordinary = company_credential_rows(conn, email_values)
+                ordinary_accounts = [*ordinary["active"], *ordinary["pending"]]
+                if len(ordinary_accounts) > 1 or any(
+                    account.email != email_hash for account in ordinary_accounts
+                ):
+                    return False, None, "email_in_use"
+            locked_members = conn.execute(membership_query.where(
+                company_email_reference_matches(
+                    conn, memberships.email, email_values, include_legacy_spellings=True
+                ),
+            ).with_for_update()).all()
             if locked_members != matched:
                 return False, None, "email_in_use"
+            legacy_membership_email = (
+                member.email
+                if member is not None and member.email.strip().lower() == email_hash
+                else None
+            )
             membership_id = member.id if member is not None else None
             owner = (
                 (member.company_id, member.id)
                 if member is not None and member.company_id is not None
+                else None
+            )
+            portal_before = _legacy_supervisor_portal_selection(conn, owner)
+            pending_owner_verified = (
+                _pending_supervisor_portal_owner_matches(conn, member, email_values)
+                if credentials["pending"]
                 else None
             )
             if _legacy_supervisor_access_conflict(
@@ -902,10 +1009,17 @@ def _complete_supervisor_legacy_email(
                 email_hash,
                 normalized_email,
                 owner=owner,
-                active_account=next(iter(credentials["active"]), None),
+                pending_owner_verified=pending_owner_verified,
+                active_account=next(
+                    (account for account in credentials["active"] if account.email == email_hash),
+                    None,
+                ),
             ):
                 return False, None, "legacy_access_conflict"
+            if credential_conflict:
+                return False, None, "email_in_use"
 
+            portal_people_before = _legacy_supervisor_portal_link_people(conn, owner, portal_before)
             summary = {
                 "supervisors": conn.execute(
                     update(supervisors_table)
@@ -944,7 +1058,7 @@ def _complete_supervisor_legacy_email(
                     .where(
                         memberships.id == membership_id,
                         memberships.role == "foretagskonto",
-                        member_email == email_hash,
+                        memberships.email == legacy_membership_email,
                     )
                     # En e-posträttning ska inte ändra portalens ordning bland äldre inloggningar.
                     .values(email=normalized_email, updated_at=memberships.updated_at)
@@ -978,6 +1092,15 @@ def _complete_supervisor_legacy_email(
                 ).rowcount
                 or 0,
             }
+            portal_after = _legacy_supervisor_portal_selection(conn, owner)
+            if portal_before is not None and (
+                portal_after is None or portal_after.login_id != portal_before.login_id
+            ):
+                raise _LegacySupervisorAccessConflict
+            if _legacy_supervisor_portal_link_people(conn, owner, portal_after) - portal_people_before:
+                raise _LegacySupervisorAccessConflict
+    except _LegacySupervisorAccessConflict:
+        return False, None, "legacy_access_conflict"
     except IntegrityError:
         # Fånga utanför transaktionen så även tidigare omskrivningar i SQLite återställs.
         return False, None, "email_in_use"

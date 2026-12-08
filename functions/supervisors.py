@@ -12,7 +12,7 @@ from typing import Any, Dict, List, NamedTuple, Optional
 from sqlalchemy import (
     LargeBinary, Table, and_, cast, delete, func, insert, or_, select, union, update,
 )
-from sqlalchemy.engine import Connection, Row
+from sqlalchemy.engine import Connection, Result, Row
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql import ColumnElement
 
@@ -468,6 +468,17 @@ class SupervisorPortalLogin(NamedTuple):
         return _email_reference_values(self.email_reference)
 
 
+def company_portal_memberships(
+    conn: Connection, company_ids: Sequence[int]
+) -> Result[Any]:
+    table = company_users_table.c
+    return conn.execute(
+        select(table.company_id, table.id, table.email, table.name)
+        .where(table.company_id.in_(company_ids), table.role == "foretagskonto")
+        .order_by(table.company_id, table.updated_at.desc(), table.id.desc())
+    )
+
+
 def get_company_portal_logins(
     conn: Connection, company_ids: Sequence[int]
 ) -> dict[int, SupervisorPortalLogin]:
@@ -475,23 +486,18 @@ def get_company_portal_logins(
     if not company_ids:
         return {}
 
-    table = company_users_table.c
-    rows = conn.execute(
-        select(table.company_id, table.id, table.email, table.name)
-        .where(table.company_id.in_(company_ids), table.role == "foretagskonto")
-        .order_by(table.company_id, table.updated_at.desc(), table.id.desc())
-    )
+    rows = company_portal_memberships(conn, company_ids)
     candidates: list[tuple[int, int, str, tuple[str, ...], str]] = []
     references: set[str] = set()
     for row in rows:
         stored_email = (row.email or "").strip()
         try:
-            lookup_values = _email_reference_values(stored_email)
+            login_email = (
+                stored_email if _is_valid_hash(stored_email) else normalize_email(stored_email)
+            )
+            lookup_values = _email_reference_values(login_email)
         except ValueError:
             continue
-        login_email = (
-            stored_email if _is_valid_hash(stored_email) else normalize_email(stored_email)
-        )
         candidates.append((row.company_id, row.id, login_email, lookup_values, row.name))
         references.update(lookup_values)
 

@@ -633,9 +633,7 @@ _COMPANY_FIELDS = ("name", "invoice_address", "invoice_contact", "invoice_refere
 
 def _link_person(state: Mapping[str, int | str]) -> dict[str, Any] | None:
     if person := state.get("person"):
-        item = people.person_detail("active", int(person))
-        if item and not item["conflict"]:
-            return {"id": item["id"], "name": item["name"]}
+        return companies.get_link_person(int(person))
     return None
 
 
@@ -670,6 +668,7 @@ def _company_detail(company_id: int, **context: Any) -> str:
         people_page=people_page, requests_page=requests_page,
         page_size=PAGE_SIZE, link_statuses=_LINK_STATUSES, link_actions=_LINK_ACTIONS,
         link_person=_link_person(state),
+        person_lookup_attempted=bool(request.args.get("person")),
         **context,
     )
 
@@ -783,6 +782,7 @@ def _company_action(company_id: int, action: str) -> None:
             company_id, actor=actor, operation=action,
             reason=request.form.get("reason", ""),
             person_id=_form_id("person_id", optional=action != "add"),
+            person_version=request.form.get("person_version", "") if action == "add" else None,
             connection_id=_form_id("connection_id", optional=action == "add"),
             target_login_id=_form_id("target_login_id", optional=action != "add"),
             target_login_version=(
@@ -796,6 +796,7 @@ def _company_action(company_id: int, action: str) -> None:
         job_id = companies.resolve_request(
             company_id, request.form.get("source", ""), _form_id("request_id"),
             actor=actor, decision=action, reason=request.form.get("reason", ""),
+            request_version=request.form.get("request_version", ""),
             login_id=_form_id("login_id", optional=action != "approve"),
             target_login_version=(
                 request.form.get("target_login_version", "") if action == "approve" else None

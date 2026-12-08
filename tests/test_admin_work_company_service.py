@@ -1155,6 +1155,85 @@ def test_legacy_company_request_approval_uses_selected_portal_login(
         assert conn.scalars(select(requests.c.id)).all() == [unrelated_id]
 
 
+@pytest.mark.parametrize("competing_membership", [False, True], ids=["clear-owner", "legacy-owner"])
+def test_admin_private_request_approval_uses_verified_portal_target(
+    legacy_company_references_db, competing_membership,
+):
+    engine = legacy_company_references_db
+    address = "mål@example.test"
+    company_id = _company(FIRST_ORG, address)
+    _, pnr_hash = _person(engine)
+    requests = organization_link_requests_table
+    with engine.begin() as conn:
+        request_id = conn.execute(requests.insert().values(
+            orgnr_normalized=FIRST_ORG, user_personnummer=pnr_hash,
+            user_name="Testperson", user_email="person@example.test",
+        )).inserted_primary_key[0]
+    before = companies.get_company(company_id)
+    assert before["portal_verified"]
+    selected, = [login for login in before["logins"] if login["portal_selected"]]
+    request, = before["requests"]
+    assert request["id"] == request_id and request["status"] == "pending"
+
+    if competing_membership:
+        with engine.begin() as conn:
+            competitor = conn.execute(companies_table.insert().values(
+                name="Annat testföretag", orgnr=SECOND_ORG,
+            )).inserted_primary_key[0]
+            conn.execute(company_users_table.insert().values(
+                company_id=competitor, role="foretagskonto", name="Äldre kontakt",
+                email="\t\u00a0MÅL@EXAMPLE.TEST\u2003\t",
+            ))
+
+    preview = companies.get_company(company_id)
+    expected_approval = not competing_membership
+    assert preview["portal_verified"] is expected_approval
+    current, = [login for login in preview["logins"] if login["portal_selected"]]
+    assert current["portal_verified"] is expected_approval
+    assert (current["id"], current["version"]) == (selected["id"], selected["version"])
+    assert preview["requests"][0]["id"] == request_id
+
+    queued = []
+
+    def queue(_conn, object_id, *, approved):
+        queued.append((object_id, approved))
+        return 27
+
+    decision = {
+        "actor": ACTOR,
+        "decision": "approve",
+        "reason": "Verifierat godkännande",
+        "login_id": selected["id"],
+        "target_login_version": selected["version"],
+        "queue_mail": queue,
+    }
+    if competing_membership:
+        with pytest.raises(companies.CompanyError, match="annan företagsinloggning") as error:
+            companies.resolve_request(company_id, "person", request_id, **decision)
+        assert error.value.status == 409
+        assert queued == []
+    else:
+        assert companies.resolve_request(company_id, "person", request_id, **decision) == 27
+        assert queued == [(request_id, True)]
+
+    assert supervisor_has_access(address, pnr_hash, FIRST_ORG) is expected_approval
+    detail = companies.get_company(company_id)
+    request, = detail["requests"]
+    links = supervisor_connections_table
+    with engine.connect() as conn:
+        stored_references = conn.scalars(
+            select(links.c.supervisor_email).where(links.c.user_personnummer == pnr_hash)
+        ).all()
+    if competing_membership:
+        assert request["status"] == "pending"
+        assert detail["link_history"] == []
+        assert stored_references == []
+    else:
+        assert request["status"] == "approved"
+        assert detail["connections"][0]["login_id"] == selected["id"]
+        assert stored_references == [address]
+
+
 def _preview_company_grant(target, person_id, *, origin=None):
     destination = companies.get_connection_destination(target)
     common = {

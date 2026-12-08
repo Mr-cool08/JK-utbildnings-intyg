@@ -1506,10 +1506,13 @@ def test_admin_link_supervisor_from_company_record(supervisor_setup):
     company = admin_work_companies.get_company(companies[0]["id"])
     login = next(row for row in company["logins"] if row["portal_selected"])
     person = admin_work_people.lookup_person(supervisor_setup["personnummer"])
+    selection = admin_work_companies.get_link_person(person["id"])
+    assert selection is not None
     url = f"/admin/foretag/{companies[0]['id']}"
     form = {
         "csrf_token": "test-token", "action": "add", "confirm": "yes",
         "person_id": person["id"], "reason": "Manuellt handlagt kopplingsärende.",
+        "person_version": selection["version"],
         "target_login_id": login["id"], "target_login_version": login["version"],
     }
     assert client.post(url, data={**form, "target_login_version": "inaktuell"}).status_code == 409
