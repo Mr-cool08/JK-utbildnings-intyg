@@ -1,6 +1,7 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
 import os
 import sys
+from secrets import token_urlsafe
 
 import pytest
 from sqlalchemy import text
@@ -10,13 +11,15 @@ sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 import app  # noqa: E402
 import functions  # noqa: E402
 from course_categories import COURSE_CATEGORIES  # noqa: E402
+from services import admin_work_companies, admin_work_people  # noqa: E402
+
+
+from admin_test_helpers import sign_in_admin
 
 
 def _admin_client():
     client = app.app.test_client()
-    with client.session_transaction() as sess:
-        sess["admin_logged_in"] = True
-        sess["admin_username"] = "admin"
+    sign_in_admin(client, "admin", csrf_token="test-token")
     return client
 
 
@@ -1348,47 +1351,73 @@ def test_user_remove_supervisor_connection(supervisor_setup):
     )
 
 
-def test_admin_create_supervisor_api(empty_db, monkeypatch):
+def test_admin_create_supervisor_and_send_tracked_activation(empty_db, monkeypatch):
     sent = {}
 
     def fake_send(email, link):
         sent["email"] = email
         sent["link"] = link
+        return True
 
+    monkeypatch.setattr(app.email_service, "should_disable_email_sending", lambda: False)
     monkeypatch.setattr(app.email_service, "send_creation_email", fake_send)
 
     client = _admin_client()
-    response = client.post(
+    legacy = client.post(
         "/admin/api/foretagskonto/skapa",
         json={"name": "Chef", "email": "chef@example.com"},
+        headers={"X-CSRF-Token": "test-token"},
     )
-    assert response.status_code == 200
-    data = response.get_json()
-    assert data["status"] == "success"
-    assert "link" in data
+    assert legacy.status_code == 410
+    assert sent == {}
+    created = client.post("/admin/foretag/nytt", data={
+        "csrf_token": "test-token", "name": "Testbolaget AB", "orgnr": "556966-8337",
+        "login_name": "Chef", "email": "chef@example.com",
+        "invoice_address": "Testgatan 1", "invoice_contact": "Testkontakt",
+        "invoice_reference": "TEST-REF",
+    })
+    assert created.status_code == 303
+    assert sent == {}
+    location = created.headers["Location"]
+    company = admin_work_companies.get_company(int(location.split("?")[0].rsplit("/", 1)[-1]))
+    login = company["logins"][0]
+    sent_response = client.post(location, data={
+        "csrf_token": "test-token", "action": "activation", "confirm": "yes",
+        "login_id": login["id"], "version": login["version"], "mail_operation": token_urlsafe(24),
+    })
+    assert sent_response.status_code == 303
     assert sent["email"] == "chef@example.com"
-    assert sent["link"] == data["link"]
+    assert sent["link"] not in sent_response.get_data(as_text=True)
     assert "/foretagskonto/skapa/" in sent["link"]
     assert "chef@example.com" not in sent["link"]
     activation_token = sent["link"].rstrip("/").split("/")[-1]
     assert functions.get_pending_supervisor_email_by_token(activation_token) == "chef@example.com"
 
 
-def test_admin_link_supervisor_api(supervisor_setup):
+def test_admin_link_supervisor_from_company_record(supervisor_setup):
     functions.supervisor_remove_connection(
         supervisor_setup["email_hash"], supervisor_setup["personnummer_hash"]
     )
     client = _admin_client()
-    response = client.post(
+    legacy = client.post(
         "/admin/api/foretagskonto/koppla",
+        headers={"X-CSRF-Token": "test-token"},
         json={
             "orgnr": supervisor_setup["orgnr"],
             "personnummer": supervisor_setup["personnummer"],
         },
     )
-    assert response.status_code == 200
-    payload = response.get_json()
-    assert payload["status"] == "success"
+    assert legacy.status_code == 410
+    assert not functions.supervisor_has_access(
+        supervisor_setup["email_hash"], supervisor_setup["personnummer_hash"],
+    )
+    companies, _ = admin_work_companies.list_companies(q=supervisor_setup["orgnr"])
+    person = admin_work_people.lookup_person(supervisor_setup["personnummer"])
+    response = client.post(f"/admin/foretag/{companies[0]['id']}", data={
+        "csrf_token": "test-token", "action": "add", "confirm": "yes",
+        "person_id": person["id"], "reason": "Manuellt handlagt kopplingsärende.",
+    })
+    assert response.status_code == 303
     assert functions.supervisor_has_access(
         supervisor_setup["email_hash"], supervisor_setup["personnummer_hash"]
     )
@@ -1399,6 +1428,7 @@ def test_admin_supervisor_overview_api(supervisor_setup):
     response = client.post(
         "/admin/api/foretagskonto/oversikt",
         json={"orgnr": supervisor_setup["orgnr"]},
+        headers={"X-CSRF-Token": "test-token"},
     )
     assert response.status_code == 200
     payload = response.get_json()

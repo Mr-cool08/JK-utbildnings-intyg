@@ -115,10 +115,68 @@ def build_editable_pdf_filename(raw_value: str) -> str:
     if not safe_name:
         raise ValueError("Intygsnamnet innehåller inga tillåtna tecken.")
     if len(safe_name) > EDITABLE_PDF_NAME_MAX_LENGTH:
-        raise ValueError(
-            f"Intygsnamnet får vara högst {EDITABLE_PDF_NAME_MAX_LENGTH} tecken."
-        )
+        raise ValueError(f"Intygsnamnet får vara högst {EDITABLE_PDF_NAME_MAX_LENGTH} tecken.")
     return f"{safe_name}.pdf"
+
+
+def resolve_explicit_certificate_expiry(
+    raw: str, *, today: date, current: date | None = None
+) -> date | None:
+    value = raw.strip()
+    if not value:
+        return None
+    try:
+        expires_on = date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError("Välj ett giltigt utgångsdatum.") from exc
+    if expires_on != current and expires_on < today:
+        raise ValueError("Utgångsdatum kan inte vara tidigare än idag.")
+    return expires_on
+
+
+def prepare_pdf_blob(
+    file_storage: FileStorage,
+    categories: Sequence[str],
+    personnummer_hash: str,
+    *,
+    note: str,
+    expires_on: date | None,
+    logger: logging.Logger,
+) -> PdfBlob:
+    """Förbered en fil för lagring med den ordinarie PDF-valideringen."""
+    filename, mime = _pdf_upload_name(file_storage.filename, file_storage.mimetype)
+    return _prepare_pdf_blob(
+        file_storage,
+        filename,
+        mime,
+        categories,
+        note,
+        expires_on,
+        mask_hash(personnummer_hash),
+        logger,
+    )
+
+
+def _prepare_pdf_blob(
+    file_storage: FileStorage,
+    filename: str,
+    mime: str,
+    categories: Sequence[str],
+    note: str,
+    expires_on: date | None,
+    masked_pnr: str,
+    logger: logging.Logger,
+) -> PdfBlob:
+    selected_categories = normalize_category_slugs(categories)
+    if len(selected_categories) != 1:
+        logger.warning(
+            "Ogiltigt antal kategorier (%d) för hash %s",
+            len(selected_categories),
+            masked_pnr,
+        )
+        raise ValueError("Exakt en kurskategori måste väljas.")
+    content = _read_upload_pdf(file_storage, mime, masked_pnr, logger)
+    return PdfBlob(filename, content, selected_categories, note, expires_on)
 
 
 def save_pdf_for_user(
@@ -161,18 +219,12 @@ def save_pdfs_for_user(
         raise ValueError("Ogiltigt utgångsdatum.")
     note = note.strip()
 
-    blobs = []
-    for (file_storage, categories), (filename, mime) in zip(uploads, names_and_mimes):
-        selected_categories = normalize_category_slugs(categories)
-        if len(selected_categories) != 1:
-            logger.warning(
-                "Ogiltigt antal kategorier (%d) för hash %s",
-                len(selected_categories),
-                masked_pnr,
-            )
-            raise ValueError("Exakt en kurskategori måste väljas.")
-        content = _read_upload_pdf(file_storage, mime, masked_pnr, logger)
-        blobs.append(PdfBlob(filename, content, selected_categories, note, expires_on))
+    blobs = [
+        _prepare_pdf_blob(
+            file_storage, filename, mime, categories, note, expires_on, masked_pnr, logger
+        )
+        for (file_storage, categories), (filename, mime) in zip(uploads, names_and_mimes)
+    ]
 
     pdf_ids = store_new_pdf_blobs(pnr_hash, blobs)
     for pdf_id in pdf_ids:

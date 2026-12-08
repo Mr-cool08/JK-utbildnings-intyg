@@ -1,0 +1,20 @@
+{% extends "admin_work_base.html" %}
+{% block title %}Välj nytt administratörslösenord{% endblock %}
+{% block content %}
+<h1>Välj nytt administratörslösenord</h1>
+{% if error %}
+  <p class="notice notice-error" role="alert">{{ error }}</p>
+  <p>Öppna länken i mejlet igen för att försöka på nytt.</p>
+{% else %}
+<form class="panel form-stack" method="post" data-admin-reset>
+  <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+  <input type="hidden" name="token" value="">
+  <label>Nytt lösenord <input type="password" name="password" minlength="14" maxlength="256" autocomplete="new-password" required></label>
+  <label>Bekräfta lösenord <input type="password" name="confirm" minlength="14" maxlength="256" autocomplete="new-password" required></label>
+  <p data-reset-error hidden role="alert">Öppna hela länken från återställningsmejlet.</p>
+  <button type="submit" class="button">Byt lösenord</button>
+</form>
+{% endif %}
+<p><a href="{{ url_for('admin_work.recover') }}">Begär en ny länk</a></p>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

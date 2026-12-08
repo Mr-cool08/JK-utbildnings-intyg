@@ -1,0 +1,31 @@
+{% extends "admin_work_base.html" %}
+{% block title %}Interna intygsimporter{% endblock %}
+{% block content %}
+<p><a href="{{ url_for('admin_advanced') }}">Till avancerad administration</a></p>
+<h1>Interna intygsimporter</h1>
+<p>{{ failed_activations or 0 }} interna aktiveringsjobb med status misslyckat.</p>
+<form class="panel admin-filters" method="get">
+  <label>Intygs-ID <input type="number" name="intyg" min="1" value="{{ pdf_id or '' }}"></label><button class="button">Filtrera</button><a href="{{ url_for('admin_work.integration') }}">Rensa</a>
+</form>
+<div class="panel table-region" aria-label="Registrerade importer" tabindex="0">
+  <table>
+    <thead><tr><th scope="col">Registrerad import</th><th scope="col">Intyg</th><th scope="col">Mottagare</th><th scope="col">Uppladdat</th></tr></thead>
+    <tbody>
+    {% for row in rows %}
+      <tr>
+        <th scope="row">{{ row.id }}</th>
+        <td>{% if row.pdf_id and admin_has_endpoint('admin_work.certificate_detail') %}<a href="{{ url_for('admin_work.certificate_detail', pdf_id=row.pdf_id) }}">{{ row.filename }}</a>{% else %}{{ row.filename or 'Saknar intygsreferens' }}{% endif %}</td>
+        <td>{{ row.owner or 'Uppgift saknas' }}</td>
+        <td>{{ admin_local_time(row.uploaded_at) }}</td>
+      </tr>
+    {% else %}<tr><td colspan="4">Inga registrerade importer matchar filtret.</td></tr>{% endfor %}
+    </tbody>
+  </table>
+</div>
+<nav class="pagination" aria-label="Sidor med importer">
+  {% if page > 1 %}<a href="{{ url_for('admin_work.integration', sida=page - 1, intyg=pdf_id) }}">Föregående</a>{% endif %}
+  <span>Sida {{ page }}</span>
+  {% if has_more %}<a href="{{ url_for('admin_work.integration', sida=page + 1, intyg=pdf_id) }}">Nästa</a>{% endif %}
+</nav>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

@@ -1,0 +1,59 @@
+{% extends 'admin_work_cert_base.html' %}
+{% block title %}{{ 'Resultat av kategoriändring' if results is defined else 'Granska export' if operation == 'export' else 'Granska kategoriändring' }}{% endblock %}
+{% block certificate_content %}
+    <header class="work-cert-head">
+        <div>
+            <a href="{{ back_url }}">Tillbaka till intygslistan</a>
+            <h1>{{ 'Resultat av kategoriändring' if results is defined else 'Granska export' if operation == 'export' else 'Granska kategoriändring' }}</h1>
+        </div>
+    </header>
+    <section class="work-cert-panel" aria-labelledby="cert-batch-heading">
+        {% if results is defined %}
+            <h2 id="cert-batch-heading">{{ results|length }} behandlade intyg</h2>
+            <div class="work-cert-table-container" tabindex="0" role="region" aria-label="Resultat per intyg">
+                <table class="work-cert-table">
+                    <thead><tr><th scope="col">Intyg</th><th scope="col">Resultat</th></tr></thead>
+                    <tbody>
+                        {% for row in results %}
+                            <tr><th scope="row">{{ row.filename }}</th><td>{{ row.message or row.status }}</td></tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        {% else %}
+            <h2 id="cert-batch-heading">{{ rows|length }} valda intyg</h2>
+            {% if operation == 'export' %}
+                <p>CSV-filen innehåller en rad per valt intyg.</p>
+            {% elif category_label %}
+                <p>Kategorin för intygen i listan ändras till <strong>{{ category_label }}</strong>.</p>
+            {% endif %}
+            {% if errors is defined and errors.get('batch') %}<p class="work-cert-error" role="alert">{{ errors.batch }}</p>{% endif %}
+            {% if rows %}
+                <div class="work-cert-table-container" tabindex="0" role="region" aria-label="Urval för batchåtgärd">
+                    <table class="work-cert-table">
+                        <thead><tr><th scope="col">Intyg</th><th scope="col">Nuvarande kategori</th></tr></thead>
+                        <tbody>
+                            {% for row in rows %}
+                                <tr><th scope="row">{{ row.editable_name or row.filename }}</th><td>{{ row.category_labels|join(', ') or 'Ingen kategori' }}</td></tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            {% endif %}
+            {% if batch_token %}
+                <form method="post" action="{{ url_for('admin_work.certificate_batch') }}" class="work-cert-form"
+                      {% if operation != 'export' %}data-cert-pending="Ändrar kategori …"{% endif %}>
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="batch_token" value="{{ batch_token }}">
+                    <input type="hidden" name="return_state" value="{{ return_state }}">
+                    <div class="work-cert-actions">
+                        <button class="btn" type="submit">{{ 'Ladda ner CSV' if operation == 'export' else 'Ändra kategori' }}</button>
+                        <a href="{{ back_url }}">Avbryt</a>
+                        <span class="work-cert-status" data-cert-pending-status role="status"></span>
+                    </div>
+                </form>
+            {% endif %}
+        {% endif %}
+    </section>
+{% endblock %}
+<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->

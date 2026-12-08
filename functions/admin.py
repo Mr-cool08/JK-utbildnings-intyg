@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import re
 
+from flask import g, has_request_context
 from sqlalchemy import func, insert
 from sqlalchemy.engine import Connection
 
@@ -14,18 +16,38 @@ logger = configure_module_logger(__name__)
 
 
 def log_admin_action(
-    admin: str, action: str, details: str, *, conn: Connection | None = None
+    admin: str,
+    action: str,
+    details: str,
+    *,
+    conn: Connection | None = None,
+    object_type: str | None = None,
+    object_id: int | None = None,
+    result: str = "sparad",
+    actor_account_id: int | None = None,
 ) -> None:
     # Spara en revisionspost för administratörsåtgärder.
-    admin_name = admin or "okänd"
-    trimmed_details = details.strip()
+    actor = g.get("admin_actor") if has_request_context() else None
+    admin_name = actor.display_name if actor else admin or "okänd"
+    admin_id = actor_account_id if actor_account_id is not None else actor.id if actor else None
+    if object_type is None:
+        # Äldre anrop skickar referenser och kontaktuppgifter i fri text.
+        match = re.search(r"\b(application_id|pdf_id)=([0-9]{1,9})\b", details)
+        if match:
+            object_type = "ansökan" if match[1] == "application_id" else "intyg"
+            object_id = int(match[2])
+        details = ""
     with (nullcontext(conn) if conn is not None else get_engine().begin()) as connection:
         connection.execute(
             insert(admin_audit_log_table).values(
                 admin=admin_name,
                 action=action,
-                details=trimmed_details[:1000],
+                details=details.strip()[:1000],
+                admin_id=admin_id,
+                object_type=object_type,
+                object_id=object_id,
+                result=result,
                 created_at=func.now(),
             )
         )
-    logger.info("Admin %s utförde %s: %s", admin_name, action, trimmed_details)
+    logger.info("Administratör %s utförde %s", admin_id, action)

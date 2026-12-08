@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 from functools import lru_cache
 import os
 from typing import Any, Optional
 
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 
 from functions.database import (
@@ -265,21 +267,26 @@ def admin_delete_user_account(personnummer: str) -> tuple[bool, dict[str, int]]:
 
 def admin_delete_user_account_by_hash(
     personnummer_hash: str,
+    *,
+    conn: Connection | None = None,
 ) -> tuple[bool, dict[str, int], Optional[str]]:
     # Remove a user and all related records based on hashed personnummer.
     if not _is_valid_hash(personnummer_hash):
         logger.warning("Avvisade ogiltig hash för personnummer")
         return False, {}, None
-    return _admin_delete_user_account_by_hash(personnummer_hash)
+    return _admin_delete_user_account_by_hash(personnummer_hash, conn=conn)
 
 
 def _admin_delete_user_account_by_hash(
     personnummer_hash: str,
+    *,
+    conn: Connection | None = None,
 ) -> tuple[bool, dict[str, int], Optional[str]]:
     from functions.internal_activation import discard_internal_activation
 
     username = None
-    with get_engine().begin() as conn:
+    own_transaction = conn is None
+    with (nullcontext(conn) if conn is not None else get_engine().begin()) as conn:
         lock_private_account_writes(conn, personnummer_hash)
         user_row = conn.execute(
             select(users_table.c.id, users_table.c.username).where(
@@ -380,8 +387,9 @@ def _admin_delete_user_account_by_hash(
             or 0
         )
 
-    verify_certificate.cache_clear()
-    logger.info("Admin raderade konto för %s", mask_hash(personnummer_hash))
+    if own_transaction:
+        verify_certificate.cache_clear()
+        logger.info("Admin raderade konto för %s", mask_hash(personnummer_hash))
     return True, summary, username
 
 
@@ -617,11 +625,13 @@ def _complete_standard_legacy_email(
     email_hash: str,
     normalized_email: str,
     personnummer_hash: str | None,
+    *,
+    conn: Connection | None = None,
 ) -> tuple[bool, dict[str, int] | None, str | None]:
     if personnummer_hash and not _is_valid_hash(personnummer_hash):
         return False, None, "invalid_personnummer"
     email_values = email_lookup_values(normalized_email)
-    with get_engine().begin() as conn:
+    with (nullcontext(conn) if conn is not None else get_engine().begin()) as conn:
         user_conditions = [users_table.c.email == email_hash]
         pending_conditions = [pending_users_table.c.email == email_hash]
         if personnummer_hash:
@@ -905,12 +915,39 @@ def admin_update_user_account(
     personnummer: str, email: str, username: str
 ) -> tuple[bool, dict[str, int] | None, str | None]:
     # Update user or pending user record by personnummer.
+    return admin_update_user_account_by_hash(_hash_personnummer(personnummer), email, username)
+
+
+def _other_account_with_email(
+    conn: Connection, email_values: tuple[str, str], pnr_hash: str
+) -> bool:
+    email_conflicts = select(users_table.c.id).where(
+        users_table.c.email.in_(email_values),
+        users_table.c.personnummer != pnr_hash,
+    ).union_all(
+        select(pending_users_table.c.id).where(
+            pending_users_table.c.email.in_(email_values),
+            pending_users_table.c.personnummer != pnr_hash,
+        )
+    )
+    return bool(conn.scalar(select(email_conflicts.exists())))
+
+
+def admin_update_user_account_by_hash(
+    pnr_hash: str,
+    email: str,
+    username: str,
+    *,
+    conn: Connection | None = None,
+) -> tuple[bool, dict[str, int] | None, str | None]:
     from functions.internal_activation import has_internal_activation, queue_activation
 
-    pnr_hash = _hash_personnummer(personnummer)
+    if not _is_valid_hash(pnr_hash):
+        return False, None, "invalid_personnummer"
     normalized_email = normalize_email(email)
     email_values = email_lookup_values(normalized_email)
-    with get_engine().begin() as conn:
+    own_transaction = conn is None
+    with (nullcontext(conn) if conn is not None else get_engine().begin()) as conn:
         lock_private_account_writes(conn, pnr_hash)
         user_row = conn.execute(
             select(users_table.c.email).where(users_table.c.personnummer == pnr_hash)
@@ -925,16 +962,7 @@ def admin_update_user_account(
 
         previous_emails = tuple(row.email for row in (user_row, pending_row) if row is not None)
         lock_private_account_writes(conn, emails=(normalized_email, *previous_emails))
-        email_conflicts = select(users_table.c.id).where(
-            users_table.c.email.in_(email_values),
-            users_table.c.personnummer != pnr_hash,
-        ).union_all(
-            select(pending_users_table.c.id).where(
-                pending_users_table.c.email.in_(email_values),
-                pending_users_table.c.personnummer != pnr_hash,
-            )
-        )
-        if conn.scalar(select(email_conflicts.exists())):
+        if _other_account_with_email(conn, email_values, pnr_hash):
             return False, None, "email_in_use"
 
         summary: dict[str, int] = {}
@@ -960,6 +988,18 @@ def admin_update_user_account(
             and has_internal_activation(conn, pnr_hash)
         ):
             queue_activation(conn, pending_row.id)
+        if any(previous_email != normalized_email for previous_email in previous_emails):
+            summary["password_resets"] = (
+                conn.execute(
+                    update(password_resets_table)
+                    .where(
+                        password_resets_table.c.personnummer == pnr_hash,
+                        password_resets_table.c.used_at.is_(None),
+                    )
+                    .values(used_at=func.now())
+                ).rowcount
+                or 0
+            )
         summary["organization_link_requests"] = update_organization_request_contact_details(
             pnr_hash,
             username,
@@ -967,8 +1007,6 @@ def admin_update_user_account(
             conn=conn,
         )
 
-    logger.info(
-        "Admin uppdaterade konto för %s",
-        mask_hash(pnr_hash),
-    )
+    if own_transaction:
+        logger.info("Admin uppdaterade konto för %s", mask_hash(pnr_hash))
     return True, summary, None

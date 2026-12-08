@@ -1,0 +1,17 @@
+{% extends 'admin_work_base.html' %}
+{% from 'admin_work_record_components.html' import csrf, field, banner %}
+{% block title %}Personnummeruppslag{% endblock %}
+{% block content %}
+<header class="admin-heading">
+    <div><a href="{{ url_for('admin_work.people_list') }}">Tillbaka till privatkonton</a><h1>Personnummeruppslag</h1></div>
+</header>
+<section class="panel" aria-label="Sök konto">
+    {{ banner(error) }}
+    <form class="form-stack" action="{{ url_for('admin_work.person_lookup') }}" method="post" autocomplete="off">
+        {{ csrf(record_csrf) }}
+        {{ field('personnummer', 'Personnummer', required=true, maximum=32) }}
+        <button class="button" type="submit">Slå upp konto</button>
+    </form>
+</section>
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

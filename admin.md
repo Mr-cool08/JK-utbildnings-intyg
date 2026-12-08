@@ -1,88 +1,64 @@
-# Hur man administrerar systemet
+# Guide för adminpanelen
 
-Den här guiden visas även inne i adminpanelen och beskriver de vanligaste arbetsstegen.
+## Översikt och sökning
 
-## Logga in
+Översikten länkar till ansökningar, väntande aktiveringar, utgångsdatum,
+fakturauppgifter och utskick som behöver följas upp. Sparade vyer finns på
+översikten för ditt eget administratörskonto.
 
-1. Gå till `/admin`.
-2. Logga in med administratörens uppgifter.
-3. Välj rätt sektion i menyn innan du gör ändringar.
+Använd sökrutan för att hitta privatkonton, företag, ansökningar och intyg.
+Ange hela personnumret för att slå upp ett privatkonto. Kontrollera träffens
+kontotyp och status innan du öppnar detaljen.
 
-## Ansökningar
+## Handläggning
 
-På sidan **Ansökningar** kan du:
+Granska kontakt- och fakturauppgifterna i ansökans detalj innan du beslutar.
+Beslut, kontots aktivering och mejlets utfall visas var för sig. Ett
+utskicksfel efter beslut hanteras i Utskick.
 
-- se inkomna ansökningar för både standardkonto och företagskonto
-- öppna detaljer för en enskild ansökan
-- godkänna ansökan och skicka aktiveringslänk
-- avslå ansökan med motivering
+Öppna personens eller företagets detalj för att se kopplingar, intyg och
+administrativ historik. Förklara varför åtkomst behöver ändras och kontrollera
+vem som får eller förlorar åtkomst innan du bekräftar.
 
-## Konton
-
-På sidan **Konton** kan du:
-
-- se både aktiva och väntande konton
-- uppdatera kontouppgifter
-- skicka länk för att skapa lösenord till väntande konto
-- skicka återställning av lösenord till befintligt konto
-- radera konto när det behövs
+Skriv administrativa supportanteckningar i detaljvyn och markera vid behov
+att de ska följas upp. Intygets anteckning hör till intyget och kan visas för
+kontoinnehavaren.
 
 ## Intyg
 
-På sidan **Intyg** kan du:
+Kontrollera mottagaren före uppladdning. Sätt kategori och övriga uppgifter
+för varje fil. Efter uppladdning visar resultatet vilka filer som sparades och
+vilka som behöver rättas. Använd samma uppladdning för återförsök.
 
-- ladda upp ett eller flera intyg till användare
-- sätta eller ändra kategori på uppladdade PDF:er
-- ta bort felaktiga intyg
-- verifiera att rätt användare har rätt dokument
+Intygsvyn visar dokument, uppladdningstid och registrerat utgångsdatum.
+Ett registrerat slutdatum beskriver datumet i systemet. Den som använder
+intyget bedömer dokumentets äkthet och behörighet vid behov.
 
-## Företagskonton
+## Utskick och påminnelser
 
-På sidan **Företagskonton** kan du:
+Ett accepterat utskick betyder att SMTP-servern kvitterade meddelandet.
+Granska mottagare och aktuell åtgärd före återförsök. Vid okänt utfall behöver
+det tidigare försöket kunna bedömas i driftmiljön.
 
-- skapa nytt företagskonto
-- koppla ett företagskonto till en användare
-- byta eller ta bort en befintlig koppling
-- se översikt för ett företagskonto
-- radera företagskonto när det inte längre ska finnas kvar
+Påminnelser visar tidigare körningar och aktuellt urval. Förhandsgranskningen
+skickar inget. Kontrollera urvalet i förhandsgranskningen innan du
+bekräftar en manuell körning.
 
-## Fakturering
+## Faktureringsunderlag
 
-På sidan **Fakturering** kan du:
+Fakturaunderlaget bygger på de registrerade personkopplingarna vid
+rapporttillfället. Öppna företagsraden för att se vilka kopplingar som ingår
+och komplettera fakturauppgifter där underlaget visar en brist.
 
-- se företag som har kopplade användare
-- granska underlag inför fakturering
-- jämföra företagsnamn, organisationsnummer och antal kopplingar
+## Administratörer och drift
 
-## Avancerat
+Registrera en återställningsadress för ditt administratörskonto. Kontots
+återställningslänk gäller i 30 minuter. Inaktivering, lösenordsåterställning och
+ändring av profilen påverkar befintliga adminsessioner.
 
-På sidan **Avancerat** kan du:
-
-- se schema för vissa databastabeller
-- läsa rader direkt från adminverktyget
-- skapa, uppdatera och ta bort poster i stödtabeller
-
-Använd den här delen försiktigt. Om du är osäker ska du hellre pausa och be om hjälp.
-
-## Säkerhet
-
-- Dela aldrig admin-lösenord eller återställningslänkar.
-- Kontrollera personnummer, e-post och organisationsnummer innan du sparar.
-- Var extra försiktig vid radering av konton, kopplingar och intyg.
-- Rapportera misstänkt aktivitet eller ovanliga fel direkt.
-
-## Om något går fel
-
-1. Skriv ned vad du försökte göra.
-2. Notera tidpunkt och vilket konto eller vilken ansökan som berörs.
-3. Ta skärmbild om felet syns i gränssnittet.
-4. Skapa en issue eller kontakta ansvarig utvecklare.
-
-## Snabblänkar
-
-- Admin: <https://utbildningsintyg.se/admin>
-- Ansökningar: <https://utbildningsintyg.se/admin/ansokningar>
-- Fakturering: <https://utbildningsintyg.se/admin/fakturering>
-- Support: <mailto:support@utbildningsintyg.se>
+Historiken visar registrerade administrativa åtgärder. Äldre händelser kan
+sakna konto- eller objektreferens. Avancerat visar tillgängliga observationer
+om databasen, påminnelsekörningar och interna importer. Kontrollera
+säkerhetskopieringens senaste resultat i driftmiljön.
 
 <!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

@@ -2,6 +2,7 @@
 import io
 import logging
 import os
+import re
 import sys
 
 import pytest
@@ -25,10 +26,12 @@ def _file_storage(data: bytes, filename: str) -> FileStorage:
     return FileStorage(stream=io.BytesIO(data), filename=filename, content_type="application/pdf")
 
 
+from admin_test_helpers import sign_in_admin
+
+
 def _admin_client():
     client = app.app.test_client()
-    with client.session_transaction() as sess:
-        sess["admin_logged_in"] = True
+    sign_in_admin(client, "testadmin", csrf_token="test-token")
     return client
 
 
@@ -76,40 +79,51 @@ def test_login_logging_masks_personnummer(user_db, caplog):
 
 
 def test_admin_upload_logging_masks_sensitive_data(empty_db, caplog):
-    pdf_bytes = b"%PDF-1.4 admin"
-    data = {
-        "email": "new.user@example.com",
-        "username": "Ny Anvandare",
-        "personnummer": "19900101-1234",
-        "pdf": (io.BytesIO(pdf_bytes), "upload.pdf"),
-        "categories": COURSE_CATEGORIES[0][0],
-    }
-
-    normalized_pnr = functions.normalize_personnummer(data["personnummer"])
+    personnummer = "19900101-1234"
+    email = "new.user@example.com"
+    normalized_pnr = functions.normalize_personnummer(personnummer)
     hashed_pnr = functions.hash_value(normalized_pnr)
-    normalized_email = functions.normalize_email(data["email"])
+    normalized_email = functions.normalize_email(email)
     hashed_email = functions.hash_value(normalized_email)
 
     with empty_db.begin() as conn:
-        conn.execute(
+        owner_id = conn.execute(
             functions.users_table.insert().values(
-                username=data["username"],
+                username="Ny Användare",
                 email=hashed_email,
                 password=functions.hash_password("hemligt"),
                 personnummer=hashed_pnr,
             )
-        )
+        ).inserted_primary_key[0]
 
     caplog.set_level(logging.DEBUG, logger="functions")
     with caplog.at_level(logging.DEBUG, logger="app"):
         with _admin_client() as client:
-            response = client.post("/admin", data=data, content_type="multipart/form-data")
+            lookup = client.post("/admin/konton/personnummer", data={
+                "personnummer": personnummer, "csrf_token": "test-token",
+            })
+            assert lookup.status_code == 303
+            upload = "/admin/intyg/ladda-upp"
+            owner = {"owner_kind": "active", "owner_id": owner_id}
+            page = client.get(upload, query_string=owner)
+            assert page.status_code == 200
+            token = re.search(r'name="upload_token" value="([^"]+)"', page.get_data(as_text=True))
+            assert token is not None
+            response = client.post(upload, data={
+                **owner,
+                "csrf_token": "test-token", "upload_token": token.group(1),
+                "common_category": COURSE_CATEGORIES[0][0], "row": "0",
+                "file_0": (io.BytesIO(b"%PDF-1.4 admin"), "upload.pdf"),
+            })
 
     assert response.status_code == 200
+    with empty_db.connect() as conn:
+        uploads = conn.execute(functions.user_pdfs_table.select()).all()
+    assert len(uploads) == 1
     log_text = caplog.text
-    assert data["personnummer"] not in log_text
+    assert personnummer not in log_text
     assert normalized_pnr not in log_text
     assert hashed_pnr not in log_text
-    assert data["email"] not in log_text
+    assert email not in log_text
     assert normalized_email not in log_text
     assert hashed_email not in log_text

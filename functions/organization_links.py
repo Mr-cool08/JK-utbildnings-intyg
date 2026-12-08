@@ -274,6 +274,21 @@ def approve_organization_link_request(
         if not account_exists:
             return False, None, "missing_user"
 
+        handled = conn.execute(
+            update(organization_link_requests_table)
+            .where(
+                organization_link_requests_table.c.id == request_row.id,
+                organization_link_requests_table.c.status == "pending",
+            )
+            .values(
+                status="approved",
+                handled_by_supervisor_email=supervisor_email_reference,
+                handled_at=func.now(),
+            )
+        )
+        if handled.rowcount != 1:
+            return False, None, "handled_request"
+
         existing_connection = conn.execute(
             select(supervisor_connections_table.c.id).where(
                 supervisor_connections_table.c.supervisor_email.in_(supervisor_email_values),
@@ -288,16 +303,6 @@ def approve_organization_link_request(
                     created_at=func.now(),
                 )
             )
-
-        conn.execute(
-            update(organization_link_requests_table)
-            .where(organization_link_requests_table.c.id == request_row.id)
-            .values(
-                status="approved",
-                handled_by_supervisor_email=supervisor_email_reference,
-                handled_at=func.now(),
-            )
-        )
 
     return (
         True,
@@ -343,15 +348,20 @@ def reject_organization_link_request(
         if request_row.status != "pending":
             return False, None, "handled_request"
 
-        conn.execute(
+        handled = conn.execute(
             update(organization_link_requests_table)
-            .where(organization_link_requests_table.c.id == request_row.id)
+            .where(
+                organization_link_requests_table.c.id == request_row.id,
+                organization_link_requests_table.c.status == "pending",
+            )
             .values(
                 status="rejected",
                 handled_by_supervisor_email=supervisor_email_reference,
                 handled_at=func.now(),
             )
         )
+        if handled.rowcount != 1:
+            return False, None, "handled_request"
 
     return (
         True,

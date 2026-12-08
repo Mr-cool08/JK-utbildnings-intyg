@@ -1,0 +1,42 @@
+{% extends "admin_work_base.html" %}
+{% block title %}Administrativ historik{% endblock %}
+{% block content %}
+<h1>Administrativ historik</h1>
+<form class="panel admin-filters" method="get">
+  <label>Administratörens ID <input type="number" name="aktor" min="1" value="{{ actor or '' }}"></label>
+  <label>Objekttyp
+    <select name="typ">
+      <option value="">Alla</option>
+      {% for option in ['administratör', 'ansökan', 'person', 'företag', 'intyg', 'utskick'] %}
+      <option value="{{ option }}"{% if option == kind %} selected{% endif %}>{{ option|capitalize }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>Objektets ID <input type="number" name="post" min="1" value="{{ object_id or '' }}"></label>
+  <button class="button">Filtrera</button>
+  <a href="{{ url_for('admin_work.audit') }}">Rensa filter</a>
+</form>
+{% if rows %}
+<section class="panel table-region" aria-label="Registrerade händelser" tabindex="0">
+<table>
+  <thead><tr><th scope="col">Tid</th><th scope="col">Åtgärd</th><th scope="col">Administratör</th><th scope="col">Objekt och resultat</th></tr></thead>
+  <tbody>
+  {% for row in rows %}
+    <tr>
+      <td>{{ admin_local_time(row.created_at) }}</td>
+      <th scope="row">{{ row.action }}</th>
+      <td>{{ row.admin }}{% if row.admin_id %} · ID {{ row.admin_id }}{% endif %}</td>
+      <td>{{ row.object_type|default('Uppgift saknas', true) }}{% if row.object_id %} · {{ row.object_id }}{% endif %}{% if row.result %} · {{ row.result }}{% endif %}{% if row.details and row.object_type %}<small>{{ row.details }}</small>{% endif %}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</section>
+{% else %}<p>Inga händelser matchar filtret.</p>{% endif %}
+<nav class="pagination" aria-label="Sidor med administrativa händelser">
+  {% if page > 1 %}<a href="{{ url_for('admin_work.audit', sida=page - 1, aktor=actor, typ=kind, post=object_id) }}">Föregående</a>{% endif %}
+  <span>Sida {{ page }}</span>
+  {% if has_more %}<a href="{{ url_for('admin_work.audit', sida=page + 1, aktor=actor, typ=kind, post=object_id) }}">Nästa</a>{% endif %}
+</nav>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

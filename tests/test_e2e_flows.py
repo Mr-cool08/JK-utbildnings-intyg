@@ -13,12 +13,13 @@ def _csrf_token(client) -> str:
 
 
 def _admin_login(client) -> None:
+    assert client.get("/login_admin").status_code == 200
     response = client.post(
         "/login_admin",
-        data={"username": "test_admin", "password": "test_password_123"},
+        data={"username": "test_admin", "password": "test_password_123", "csrf_token": _csrf_token(client)},
         follow_redirects=False,
     )
-    assert response.status_code == 302
+    assert response.status_code == 303
     assert response.headers.get("Location", "").endswith("/admin")
 
 
@@ -176,7 +177,9 @@ def test_e2e_standardkonto_flow_registration_to_upload_and_share(empty_db, monke
 
 
 @pytest.mark.allow_public_rate_limited
-def test_e2e_foretagskonto_flow_application_to_link_request_and_acceptance(empty_db):
+def test_e2e_foretagskonto_flow_application_to_link_request_and_acceptance(
+    empty_db, monkeypatch,
+):
     personnummer = "9112121234"
     personnummer_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
     assert functions.admin_create_user("e2e.user@example.com", "E2E User", personnummer)
@@ -217,6 +220,15 @@ def test_e2e_foretagskonto_flow_application_to_link_request_and_acceptance(empty
 
     assert application is not None
     application_id = application.id
+    outgoing_links = []
+
+    def capture_creation_mail(email, link):
+        assert email == "e2e.foretag@example.com"
+        outgoing_links.append(link)
+        return True
+
+    monkeypatch.setattr(app.email_service, "should_disable_email_sending", lambda: False)
+    monkeypatch.setattr(app.email_service, "send_creation_email", capture_creation_mail)
 
     admin_client = app.app.test_client()
     _admin_login(admin_client)
@@ -225,18 +237,14 @@ def test_e2e_foretagskonto_flow_application_to_link_request_and_acceptance(empty
     admin_csrf = _csrf_token(admin_client)
 
     approve_response = admin_client.post(
-        f"/admin/api/ansokningar/{application_id}/godkann",
-        json={"csrf_token": admin_csrf},
-        headers={"X-CSRF-Token": admin_csrf},
+        f"/admin/ansokningar/{application_id}",
+        data={"csrf_token": admin_csrf, "action": "approved", "confirm": "yes"},
     )
-    assert approve_response.status_code == 200
-    approve_payload = approve_response.get_json()
-    assert approve_payload is not None
-    assert approve_payload["status"] == "success"
-    assert approve_payload["data"]["account_type"] == "foretagskonto"
-    supervisor_hash = approve_payload["data"]["supervisor_email_hash"]
-    creation_link = approve_payload["creation_link"]
-    activation_path = urlparse(creation_link).path
+    assert approve_response.status_code == 303
+    assert len(outgoing_links) == 1
+    activation_path = urlparse(outgoing_links[0]).path
+    assert activation_path.startswith("/foretagskonto/skapa/")
+    assert activation_path not in approve_response.get_data(as_text=True)
 
     supervisor_activation_client = app.app.test_client()
     activation_get = supervisor_activation_client.get(activation_path)
@@ -248,6 +256,7 @@ def test_e2e_foretagskonto_flow_application_to_link_request_and_acceptance(empty
     )
     assert activation_post.status_code == 302
     assert activation_post.headers.get("Location", "").endswith("/foretagskonto/login")
+    supervisor_hash = functions.get_supervisor_email_hash("e2e.foretag@example.com")
 
     supervisor_client = app.app.test_client()
     _supervisor_login(supervisor_client, "5569668337", "Supervisor123")

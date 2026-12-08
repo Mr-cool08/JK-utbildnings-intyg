@@ -1,0 +1,201 @@
+{% extends 'admin_work_cert_base.html' %}
+{% block title %}Intyg{% endblock %}
+{% block certificate_content %}
+    <header class="work-cert-head">
+        <h1>Intyg</h1>
+        <a class="btn" href="{{ url_for('admin_work.certificate_upload', return_state=return_state or none) }}">Ladda upp intyg</a>
+    </header>
+
+    {% if filter_error %}<p class="work-cert-error" role="alert">{{ filter_error }}</p>{% endif %}
+    <form class="work-cert-form work-cert-panel" method="get" action="{{ url_for('admin_work.certificates') }}">
+        {% if filters.person_id %}
+            <input type="hidden" name="person_id" value="{{ filters.person_id }}">
+            <input type="hidden" name="person_kind" value="{{ filters.person_kind }}">
+        {% endif %}
+        {% if filters.company_id %}<input type="hidden" name="company_id" value="{{ filters.company_id }}">{% endif %}
+        <div class="work-cert-fields">
+            <label class="work-cert-field" for="cert-search">
+                Sök intyg eller person
+                <input id="cert-search" type="search" name="q" value="{{ filters.q or '' }}" maxlength="120" autocomplete="off">
+            </label>
+            <label class="work-cert-field" for="cert-category">
+                Kategori
+                <select id="cert-category" name="category">
+                    <option value="">Alla kategorier</option>
+                    {% for slug, label in categories.items() %}
+                        <option value="{{ slug }}" {% if filters.category == slug %}selected{% endif %}>{{ label }}</option>
+                    {% endfor %}
+                </select>
+            </label>
+            <label class="work-cert-field" for="cert-expiry-status">
+                Utgångsdatum
+                <select id="cert-expiry-status" name="expiry">
+                    <option value="">Alla datumlägen</option>
+                    <option value="expired" {% if filters.expiry == 'expired' %}selected{% endif %}>Passerat datum</option>
+                    <option value="upcoming" {% if filters.expiry == 'upcoming' %}selected{% endif %}>Kommande datum</option>
+                    <option value="missing" {% if filters.expiry == 'missing' %}selected{% endif %}>Datum saknas</option>
+                </select>
+            </label>
+            <label class="work-cert-field" for="cert-sort">
+                Sortera
+                <select id="cert-sort" name="sort">
+                    <option value="newest" {% if filters.sort == 'newest' %}selected{% endif %}>Senast uppladdade</option>
+                    <option value="oldest" {% if filters.sort == 'oldest' %}selected{% endif %}>Äldst uppladdade</option>
+                    <option value="name" {% if filters.sort == 'name' %}selected{% endif %}>Intygsnamn</option>
+                    <option value="expiry" {% if filters.sort == 'expiry' %}selected{% endif %}>Utgångsdatum</option>
+                </select>
+            </label>
+        </div>
+        <details class="work-cert-filter" {% if filters.uploaded_from or filters.uploaded_to or filters.expires_from or filters.expires_to %}open{% endif %}>
+            <summary>Filtrera på datumintervall</summary>
+            <div class="work-cert-fields">
+                <label class="work-cert-field" for="cert-uploaded-from">
+                    Uppladdat från och med
+                    <input id="cert-uploaded-from" name="uploaded_from" type="date" value="{{ filters.uploaded_from or '' }}">
+                </label>
+                <label class="work-cert-field" for="cert-uploaded-to">
+                    Uppladdat till och med
+                    <input id="cert-uploaded-to" name="uploaded_to" type="date" value="{{ filters.uploaded_to or '' }}">
+                </label>
+                <label class="work-cert-field" for="cert-expires-from">
+                    Utgångsdatum från och med
+                    <input id="cert-expires-from" name="expires_from" type="date" value="{{ filters.expires_from or '' }}">
+                </label>
+                <label class="work-cert-field" for="cert-expires-to">
+                    Utgångsdatum till och med
+                    <input id="cert-expires-to" name="expires_to" type="date" value="{{ filters.expires_to or '' }}">
+                </label>
+            </div>
+        </details>
+        <div class="work-cert-actions">
+            <button type="submit" class="btn">Visa resultat</button>
+            <a href="{{ url_for('admin_work.certificates') }}">Återställ filter</a>
+        </div>
+    </form>
+
+    <details class="work-cert-filter work-cert-panel" {% if picker or filters.person_id or filters.company_id %}open{% endif %}>
+        <summary>Filtrera på person eller företag</summary>
+        {% if filters.person_id or filters.company_id %}
+            <ul class="work-cert-active-filters" aria-label="Vald person och valt företag">
+                {% if filters.person_id %}
+                    <li>Person <strong>{{ picked_person or 'Valt privatkonto' }}</strong>
+                        {% if clear_person_url %}<a href="{{ clear_person_url }}">Rensa personfiltret</a>{% endif %}</li>
+                {% endif %}
+                {% if filters.company_id %}
+                    <li>Företag <strong>{{ picked_company or 'Valt företag' }}</strong>
+                        {% if clear_company_url %}<a href="{{ clear_company_url }}">Rensa företagsfiltret</a>{% endif %}</li>
+                {% endif %}
+            </ul>
+        {% endif %}
+        <form class="work-cert-form" method="get" action="{{ url_for('admin_work.certificates') }}">
+            <input type="hidden" name="return_state" value="{{ return_state }}">
+            <div class="work-cert-fields">
+                <label class="work-cert-field" for="cert-picker-kind">
+                    Sök efter
+                    <select id="cert-picker-kind" name="picker">
+                        <option value="person" {% if picker == 'person' %}selected{% endif %}>Person</option>
+                        <option value="company" {% if picker == 'company' %}selected{% endif %}>Företag</option>
+                    </select>
+                </label>
+                <label class="work-cert-field" for="cert-picker-query">
+                    Namn
+                    <input id="cert-picker-query" type="search" name="picker_q" value="{{ picker_q or '' }}" maxlength="120" autocomplete="off" required>
+                </label>
+            </div>
+            <div class="work-cert-actions">
+                <button class="btn btn-secondary" type="submit">Sök i registret</button>
+            </div>
+        </form>
+        {% if picker_error %}
+            <p class="work-cert-error" role="alert">{{ picker_error }}</p>
+        {% elif picker_results %}
+            <ul class="work-cert-recipients">
+                {% for match in picker_results %}
+                    <li>
+                        <div><strong>{{ match.name }}</strong>{% if match.label %}<p class="work-cert-status">{{ match.label }}</p>{% endif %}</div>
+                        <a class="btn btn-secondary" href="{{ match.url }}" aria-label="Filtrera på {{ match.name }}">Använd som filter</a>
+                    </li>
+                {% endfor %}
+            </ul>
+        {% elif picker and picker_q %}
+            <p>Inga träffar i registret för valt namn.</p>
+        {% endif %}
+    </details>
+
+    <section class="work-cert-panel" aria-labelledby="cert-results">
+        <header class="work-cert-list-head">
+            <h2 id="cert-results">Sökresultat</h2>
+            <p>{{ total }} intyg</p>
+        </header>
+        {% if rows %}
+            <form method="post" action="{{ url_for('admin_work.certificate_batch') }}" data-cert-selection>
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="return_state" value="{{ return_state }}">
+                <input type="hidden" name="selection_token" value="{{ selection_token }}">
+                <p class="work-cert-table-hint work-cert-help">Rulla tabellen i sidled för att se fler kolumner.</p>
+                <div class="work-cert-table-container" tabindex="0" role="region" aria-label="Intyg på den här sidan">
+                    <table class="work-cert-table work-cert-table--list">
+                        <thead>
+                            <tr>
+                                <th scope="col">
+                                    <span class="work-cert-sr-only">Urval</span>
+                                    <input type="checkbox" aria-label="Markera alla intyg på den här sidan" data-cert-select-all hidden>
+                                </th>
+                                <th scope="col">Intyg</th>
+                                <th scope="col">Ägare</th>
+                                <th scope="col">Kategori</th>
+                                <th scope="col">Uppladdat</th>
+                                <th scope="col">Utgångsdatum</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for row in rows %}
+                                <tr>
+                                    <td><label>
+                                        <input type="checkbox" name="ids" value="{{ row.id }}" data-cert-entry>
+                                        <span class="work-cert-sr-only">Markera {{ row.editable_name or row.filename }}</span>
+                                    </label></td>
+                                    <th scope="row"><a href="{{ row.detail_url }}">{{ row.editable_name or row.filename }}</a></th>
+                                    <td>
+                                        {% if row.owner_url %}<a href="{{ row.owner_url }}">{{ row.owner_name }}</a>
+                                        {% else %}{{ row.owner_name or 'Ägare saknas' }}{% endif %}
+                                    </td>
+                                    <td>{{ row.category_labels|join(', ') or 'Ingen kategori' }}</td>
+                                    <td>{{ row.uploaded_label or row.uploaded_at or 'Datum saknas' }}</td>
+                                    <td>
+                                        {% if row.expires_on %}<time datetime="{{ row.expires_on }}">{{ row.expires_on }}</time>{% endif %}
+                                        <span class="work-cert-state">{{ row.expiry_label }}</span>
+                                    </td>
+                                </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+                <p class="work-cert-status" data-cert-selection-count role="status">Markera intyg på den här sidan.</p>
+                <div class="work-cert-actions work-cert-batch-actions">
+                    <label class="work-cert-field" for="cert-batch-category">
+                        Ny kategori
+                        <select id="cert-batch-category" name="category">
+                            <option value="">Välj kategori</option>
+                            {% for slug, label in categories.items() %}<option value="{{ slug }}">{{ label }}</option>{% endfor %}
+                        </select>
+                    </label>
+                    <button class="btn btn-secondary" type="submit" name="operation" value="category" data-cert-selection-action>Granska kategoriändring</button>
+                    <button class="btn btn-secondary" type="submit" name="operation" value="export" data-cert-selection-action>Granska export</button>
+                </div>
+            </form>
+            {% if pages > 1 %}
+                <nav class="work-cert-pagination" aria-label="Sidor i intygslistan">
+                    <span>Sida {{ page }} av {{ pages }}</span>
+                    <div class="work-cert-actions">
+                        {% if page > 1 %}<a class="btn btn-secondary" href="{{ page_url(page - 1) }}" rel="prev">Föregående</a>{% endif %}
+                        {% if page < pages %}<a class="btn btn-secondary" href="{{ page_url(page + 1) }}" rel="next">Nästa</a>{% endif %}
+                    </div>
+                </nav>
+            {% endif %}
+        {% else %}
+            <p class="work-cert-empty">Inga intyg matchar dina filter. Prova en annan sökning eller återställ filtren.</p>
+        {% endif %}
+    </section>
+{% endblock %}
+<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->

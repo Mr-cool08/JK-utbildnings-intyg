@@ -1,0 +1,104 @@
+{% extends 'admin_work_base.html' %}
+{% from 'admin_work_record_components.html' import banner, field, badge, csrf, confirm, history_section %}
+{% block title %}Ansökan {{ item.id }}{% endblock %}
+{% block content %}
+<header class="admin-heading">
+    <div>
+        <a href="{{ url_for('admin_work.applications_list', **state) }}">Tillbaka till ansökningar</a>
+        <h1>{{ item.company_name or item.name or 'Ansökan' }}</h1>
+        <p>{{ application_types.get(item.account_type, 'Kontotyp saknas') }} · Ärende {{ item.id }} · {{ record_time(item.created_at) }}</p>
+    </div>
+    {{ badge(application_statuses.get(item.status, 'Okänt beslut')) }}
+</header>
+
+{{ banner(error|default(none), error_field|default(none)) }}
+
+<div class="overview-grid">
+    <section class="panel" aria-labelledby="application-details-heading">
+        <h2 id="application-details-heading">Inlämnade uppgifter</h2>
+        <dl class="facts">
+            <div><dt>Kontaktperson</dt><dd>{{ item.name or 'Saknas' }}</dd></div>
+            <div><dt>E-post</dt><dd>{{ item.email or 'Saknas' }}</dd></div>
+            {% if item.account_type == 'foretagskonto' %}
+            <div><dt>Företag</dt><dd>{{ item.company_name or 'Saknas' }}</dd></div>
+            <div><dt>Organisationsnummer</dt><dd>{{ item.orgnr_normalized or 'Saknas' }}</dd></div>
+            <div><dt>Fakturakontakt</dt><dd>{{ item.invoice_contact or 'Saknas' }}</dd></div>
+            <div><dt>Fakturaadress</dt><dd class="admin-note-body">{{ item.invoice_address or 'Saknas' }}</dd></div>
+            <div><dt>Fakturareferens</dt><dd>{{ item.invoice_reference or 'Saknas' }}</dd></div>
+            {% endif %}
+            {% if item.comment %}
+            <div><dt>Meddelande från den sökande</dt><dd class="admin-note-body">{{ item.comment }}</dd></div>
+            {% endif %}
+        </dl>
+        {% if item.warnings or item.blockers %}
+        <h3>Uppgifter som behöver granskas</h3>
+        <ul>
+            {% for issue in item.blockers %}<li>{{ issue }}</li>{% endfor %}
+            {% for issue in item.warnings %}<li>{{ issue }}</li>{% endfor %}
+        </ul>
+        {% endif %}
+    </section>
+
+    <section class="panel" aria-labelledby="application-state-heading">
+        <h2 id="application-state-heading">Beslut, konto och mejl</h2>
+        <dl class="facts">
+            <div><dt>Beslut</dt><dd>{{ application_statuses.get(item.status, 'Uppgift saknas') }}</dd></div>
+            <div><dt>Handläggare</dt><dd>{{ item.reviewed_by or 'Uppgift saknas' }}</dd></div>
+            <div><dt>Beslutstidpunkt</dt><dd>{{ record_time(item.reviewed_at) }}</dd></div>
+            {% if item.decision_reason %}<div><dt>Motivering</dt><dd class="admin-note-body">{{ item.decision_reason }}</dd></div>{% endif %}
+            <div><dt>Kontoaktivering</dt><dd>{{ person_statuses.get(item.activation_status, 'Uppgift saknas') }}</dd></div>
+            <div><dt>Mejlstatus</dt><dd>{{ mail.status_label if mail else mail_statuses.get(item.mail_status, 'Uppgift saknas') }}</dd></div>
+            {% if mail %}
+            <div><dt>Aktuell mottagare</dt><dd>{{ mail.recipient or 'Uppgift saknas' }}</dd></div>
+            <div><dt>Senaste försök</dt><dd>{{ record_time(mail.last_attempt_at) }}</dd></div>
+            {% if mail.error %}<div><dt>Utfall</dt><dd>{{ mail.error }}</dd></div>{% endif %}
+            {% endif %}
+            {% if item.company_id %}
+            <div><dt>Företag</dt><dd><a href="{{ url_for('admin_work.company_detail', company_id=item.company_id) }}">Öppna företagsdetaljen</a></dd></div>
+            {% endif %}
+            {% if item.person_id and item.person_kind in ['active', 'pending'] %}
+            <div><dt>Privatkonto</dt><dd><a href="{{ url_for('admin_work.account_detail', kind=item.person_kind, account_id=item.person_id) }}">Öppna personvyn</a></dd></div>
+            {% endif %}
+        </dl>
+        {% set retry_url = related_url('admin_work.mail_retry_preview', object_id=item.id, scope='application') %}
+        {% if mail and mail.retryable and retry_url %}
+        <form class="form-stack" method="post" action="{{ retry_url }}">
+            {{ csrf(record_csrf) }}
+            <input type="hidden" name="selected" value="{{ mail.id }}">
+            <button type="submit" class="button secondary">Granska och försök skicka mejlet</button>
+        </form>
+        {% endif %}
+    </section>
+</div>
+
+{% if item.status == 'pending' %}
+<section class="panel" aria-labelledby="decision-heading">
+    <h2 id="decision-heading">Handlägg ansökan</h2>
+    {% if not item.blockers %}
+    <details class="record-disclosure"{% if failed_action == 'approved' %} open{% endif %}>
+        <summary>Godkänn ansökan</summary>
+        <form class="form-stack" method="post" data-track-changes>
+            {{ csrf(record_csrf) }}
+            <input type="hidden" name="action" value="approved">
+            {{ field('reason__approval', 'Motivering (valfri)', form.get('reason') if failed_action == 'approved' else '', type='textarea', maximum=2000) }}
+            {{ confirm('Jag har granskat uppgifterna och vill spara godkännandet och förbereda utskicket.') }}
+            <button type="submit" class="button">Spara godkännande</button>
+        </form>
+    </details>
+    {% endif %}
+    <details class="record-disclosure"{% if failed_action == 'rejected' %} open{% endif %}>
+        <summary>Avslå ansökan</summary>
+        <form class="form-stack" method="post" data-track-changes>
+            {{ csrf(record_csrf) }}
+            <input type="hidden" name="action" value="rejected">
+            {{ field('reason__rejection', 'Motivering till den sökande', form.get('reason') if failed_action == 'rejected' else '', type='textarea', required=true, maximum=2000) }}
+            {{ confirm('Jag vill spara avslaget och förbereda ett mejl till den sökande.') }}
+            <button type="submit" class="button secondary">Spara avslag</button>
+        </form>
+    </details>
+</section>
+{% endif %}
+
+{{ history_section(history, record_time, related_url('admin_work.audit', typ='application', post=item.id)) }}
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

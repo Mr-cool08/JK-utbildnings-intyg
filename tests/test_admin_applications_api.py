@@ -1,375 +1,291 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
+from unittest.mock import Mock
+from urllib.parse import urlsplit
+
+import pytest
+from sqlalchemy import select
+
 import app
 import functions
+from admin_test_helpers import sign_in_admin
+from functions import outbound_mail
 
 
-def _admin_session(client):
-    with client.session_transaction() as sess:
-        sess['admin_logged_in'] = True
-        sess['admin_username'] = 'admin'
-        sess['csrf_token'] = 'test-csrf'
+CSRF_TOKEN = "test-csrf"
+COMPANY_ORGNR = "5569668337"
+COMPANY_EMAIL = "kontakt@example.com"
 
 
-def test_admin_list_applications(empty_db):
+@pytest.fixture
+def admin_client(empty_db):
     client = app.app.test_client()
-    _admin_session(client)
+    sign_in_admin(client, "admin", csrf_token=CSRF_TOKEN)
+    return client
 
-    first = functions.create_application_request(
-        'foretagskonto',
-        'Test',
-        'api@example.com',
-        '5569668337',
-        'API Bolaget',
-        'Hej',
-        'Adress 1',
-        'Kontakt 1',
-        'Ref 1',
+
+def _company_application(email=COMPANY_EMAIL):
+    return functions.create_application_request(
+        "foretagskonto",
+        "Ansökande kontakt",
+        email,
+        COMPANY_ORGNR,
+        "Exempelbolaget AB",
+        "Kommentar",
+        "Fakturavägen 1",
+        "Fakturakontakt",
+        "Referens 123",
     )
 
-    response = client.get('/admin/api/ansokningar')
-    assert response.status_code == 200
-    payload = response.get_json()
-    assert payload['status'] == 'success'
-    assert any(entry['id'] == first for entry in payload['data'])
 
-
-def test_admin_get_application_by_id(empty_db):
-    client = app.app.test_client()
-    _admin_session(client)
-
-    application_id = functions.create_application_request(
-        'foretagskonto',
-        'Hämtning Test',
-        'get@example.com',
-        '5569668337',
-        'Hämtning AB',
-        'Kommentar',
-        'Adress 1',
-        'Kontaktperson',
-        'Ref-GET',
-    )
-
-    response = client.get(f'/admin/api/ansokningar/{application_id}')
-    assert response.status_code == 200
-
-    payload = response.get_json()
-    assert payload['status'] == 'success'
-    assert payload['data']['id'] == application_id
-    assert payload['data']['email'] == 'get@example.com'
-    assert payload['data']['account_type'] == 'foretagskonto'
-    assert payload['data']['company_name'] == 'Hämtning AB'
-
-
-def test_admin_approve_application_api(empty_db, monkeypatch):
-    client = app.app.test_client()
-    _admin_session(client)
-
-    creation_sent = {}
-
-    monkeypatch.setattr(
-        app.email_service,
-        'send_creation_email',
-        lambda email, link: creation_sent.update({'email': email, 'link': link}),
-    )
-
-    application_id = functions.create_application_request(
-        'foretagskonto',
-        'Företagskonto',
-        'foretagskonto@example.com',
-        '5569668337',
-        'Handledarbolaget',
-        'Test',
-        'Fakturavägen 1',
-        'Kontaktperson',
-        'Ref-ABC',
-    )
-
-    response = client.post(
-        f'/admin/api/ansokningar/{application_id}/godkann',
-        json={'csrf_token': 'test-csrf'},
-        headers={'X-CSRF-Token': 'test-csrf'},
-    )
-    assert response.status_code == 200
-    payload = response.get_json()
-    assert payload['status'] == 'success'
-    assert payload['data']['account_type'] == 'foretagskonto'
-    assert payload['data']['supervisor_email'] == 'foretagskonto@example.com'
-    assert creation_sent['email'] == 'foretagskonto@example.com'
-    assert 'creation_link' in payload
-    assert creation_sent['link'] == payload['creation_link']
-    assert "/foretagskonto/skapa/" in creation_sent['link']
-    assert "foretagskonto@example.com" not in creation_sent['link']
-    activation_token = creation_sent['link'].rstrip('/').split('/')[-1]
-    assert (
-        functions.get_pending_supervisor_email_by_token(activation_token)
-        == 'foretagskonto@example.com'
-    )
-
-    with empty_db.connect() as conn:
-        application = conn.execute(
-            functions.application_requests_table.select().where(
-                functions.application_requests_table.c.id == application_id
-            )
-        ).first()
-        assert application.status == 'approved'
-        pending_supervisor = conn.execute(
-            functions.pending_supervisors_table.select()
-        ).first()
-        assert pending_supervisor is not None
-
-
-def test_admin_approve_standard_application_creates_activation_link(
-    empty_db, monkeypatch
-):
-    client = app.app.test_client()
-    _admin_session(client)
-
-    creation_sent: dict[str, str] = {}
-
-    monkeypatch.setattr(
-        app.email_service,
-        'send_creation_email',
-        lambda email, link: creation_sent.update({'email': email, 'link': link}),
-    )
-
-    application_id = functions.create_application_request(
-        'standard',
-        'Standard Användare',
-        'standard@example.com',
-        '',
-        '',
-        'Hej',
-        personnummer='9001011234',
-    )
-
-    response = client.post(
-        f'/admin/api/ansokningar/{application_id}/godkann',
-        json={'csrf_token': 'test-csrf'},
-        headers={'X-CSRF-Token': 'test-csrf'},
-    )
-    assert response.status_code == 200
-    payload = response.get_json()
-    assert payload['status'] == 'success'
-    assert payload['data']['account_type'] == 'standard'
-    assert creation_sent['email'] == 'standard@example.com'
-    assert 'creation_link' in payload
-    assert creation_sent['link'] == payload['creation_link']
-
-    with empty_db.connect() as conn:
-        application = conn.execute(
-            functions.application_requests_table.select().where(
-                functions.application_requests_table.c.id == application_id
-            )
-        ).first()
-        assert application.status == 'approved'
-        pending_user = conn.execute(
-            functions.pending_users_table.select()
-        ).first()
-        assert pending_user is not None
-        assert pending_user.email == functions.normalize_email('standard@example.com')
-        pending_supervisor = conn.execute(
-            functions.pending_supervisors_table.select()
-        ).fetchall()
-        assert pending_supervisor == []
-
-
-
-
-def test_admin_approve_application_form_post_sends_activation_email(
-    empty_db, monkeypatch
-):
-    client = app.app.test_client()
-    _admin_session(client)
-
-    creation_sent: dict[str, str] = {}
-
-    monkeypatch.setattr(
-        app.email_service,
-        'send_creation_email',
-        lambda email, link: creation_sent.update({'email': email, 'link': link}),
-    )
-
-    application_id = functions.create_application_request(
-        'foretagskonto',
-        'Formulär Företagskonto',
-        'formular@example.com',
-        '5569668337',
-        'Formulärbolaget',
-        'Kommentar',
-        'Adress 1',
-        'Kontaktperson',
-        'Ref-FORM',
-    )
-
-    response = client.post(
-        '/admin/ansokningar',
+def _post_decision(client, application_id, action, reason=""):
+    return client.post(
+        f"/admin/ansokningar/{application_id}",
         data={
-            'application_id': str(application_id),
-            'application_status': 'approved',
-            'csrf_token': 'test-csrf',
+            "action": action,
+            "confirm": "yes",
+            "reason": reason,
+            "csrf_token": CSRF_TOKEN,
         },
     )
 
+
+def _assert_no_account_or_mail_writes(engine):
+    tables = (
+        functions.companies_table,
+        functions.company_users_table,
+        functions.pending_supervisors_table,
+        functions.supervisors_table,
+        functions.pending_users_table,
+        functions.users_table,
+        functions.supervisor_password_resets_table,
+        functions.password_resets_table,
+        outbound_mail.mail_deliveries_table,
+    )
+    with engine.connect() as conn:
+        for table in tables:
+            assert conn.execute(select(table.c.id).limit(1)).first() is None, table.name
+
+
+def test_admin_list_applications(admin_client):
+    application_id = _company_application()
+
+    response = admin_client.get("/admin/api/ansokningar?status=pending")
     assert response.status_code == 200
     payload = response.get_json()
-    assert payload['status'] == 'success'
-    assert payload['message'] == (
-        'Ansökan godkänd. Aktiveringsmejl skickat till företagskontot.'
+    assert payload["status"] == "success"
+    assert [entry["id"] for entry in payload["data"]] == [application_id]
+
+    listing = admin_client.get("/admin/ansokningar?status=pending&account_type=foretagskonto")
+    assert listing.status_code == 200
+    assert f"/admin/ansokningar/{application_id}" in listing.get_data(as_text=True)
+    assert "Exempelbolaget AB" in listing.get_data(as_text=True)
+
+
+def test_admin_get_application_by_id(admin_client):
+    application_id = _company_application()
+
+    response = admin_client.get(f"/admin/api/ansokningar/{application_id}")
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["status"] == "success"
+    assert payload["data"]["id"] == application_id
+    assert payload["data"]["email"] == COMPANY_EMAIL
+    assert payload["data"]["account_type"] == "foretagskonto"
+    assert payload["data"]["company_name"] == "Exempelbolaget AB"
+
+    detail = admin_client.get(f"/admin/ansokningar/{application_id}")
+    assert detail.status_code == 200
+    body = detail.get_data(as_text=True)
+    assert COMPANY_EMAIL in body
+    assert "Exempelbolaget AB" in body
+    assert "Fakturavägen 1" in body
+
+
+@pytest.mark.allow_public_rate_limited
+def test_company_application_approval_sends_usable_link_only_by_email(admin_client, monkeypatch):
+    customer = app.app.test_client()
+    assert customer.get("/ansok/foretagskonto").status_code == 200
+    with customer.session_transaction() as session:
+        public_csrf = session["csrf_token"]
+    submitted = customer.post(
+        "/ansok/foretagskonto",
+        data={
+            "csrf_token": public_csrf,
+            "name": "Ansökande kontakt",
+            "email": COMPANY_EMAIL,
+            "orgnr": COMPANY_ORGNR,
+            "company_name": "Exempelbolaget AB",
+            "invoice_address": "Fakturavägen 1",
+            "invoice_contact": "Fakturakontakt",
+            "invoice_reference": "Referens 123",
+            "terms_confirmed": "1",
+        },
+        follow_redirects=True,
     )
-    assert creation_sent['email'] == 'formular@example.com'
-    assert payload['creation_link'] == creation_sent['link']
-    assert payload['access_link'] == creation_sent['link']
-    assert payload['access_link_type'] == 'activation'
+    assert submitted.status_code == 200
+    assert "Tack! Vi hör av oss så snart vi granskat ansökan." in submitted.get_data(as_text=True)
+    application, = functions.list_application_requests("pending")
 
+    send_creation = Mock(return_value=True)
+    monkeypatch.setattr(app.email_service, "should_disable_email_sending", lambda: False)
+    monkeypatch.setattr(app.email_service, "send_creation_email", send_creation)
+    approved = _post_decision(admin_client, application["id"], "approved")
 
-def test_admin_approve_application_api_sends_access_email_for_active_supervisor(
-    empty_db, monkeypatch
-):
-    client = app.app.test_client()
-    _admin_session(client)
+    assert approved.status_code == 303
+    assert approved.location == f"/admin/ansokningar/{application['id']}"
+    send_creation.assert_called_once()
+    recipient, link = send_creation.call_args.args
+    assert recipient == COMPANY_EMAIL
+    activation_path = urlsplit(link).path
+    assert activation_path.startswith("/foretagskonto/skapa/")
+    assert COMPANY_EMAIL not in link
+    activation_token = activation_path.rsplit("/", 1)[-1]
+    assert functions.get_pending_supervisor_email_by_token(activation_token) == COMPANY_EMAIL
 
-    normalized_email = functions.normalize_email('foretagskonto@example.com')
-    assert functions.admin_create_supervisor(normalized_email, 'Aktivt Företagskonto')
-    assert functions.supervisor_activate_account(normalized_email, 'StarktLosen123')
+    detail = admin_client.get(approved.location)
+    assert "Godkänd" in detail.get_data(as_text=True)
+    assert activation_token not in approved.get_data(as_text=True)
+    assert activation_token not in detail.get_data(as_text=True)
+    assert functions.get_application_request(application["id"])["status"] == "approved"
 
-    creation_sent = {'called': False}
-    reset_sent: dict[str, str] = {}
-
-    monkeypatch.setattr(
-        app.email_service,
-        'send_creation_email',
-        lambda _email, _link: creation_sent.update({'called': True}),
+    assert customer.get(activation_path).status_code == 200
+    activated = customer.post(
+        activation_path,
+        data={"password": "Foretagskonto123", "confirm": "Foretagskonto123"},
     )
-    monkeypatch.setattr(
-        app.email_service,
-        'send_password_reset_email',
-        lambda email, link: reset_sent.update({'email': email, 'link': link}),
-    )
+    assert activated.status_code == 302
+    assert activated.location.endswith("/foretagskonto/login")
+    assert functions.verify_supervisor_credentials(COMPANY_EMAIL, "Foretagskonto123")
+    assert functions.get_pending_supervisor_email_by_token(activation_token) is None
 
+
+def test_legacy_standard_application_approval_sends_private_activation(admin_client, monkeypatch):
+    personnummer = "9001011234"
+    email = "standard@example.com"
     application_id = functions.create_application_request(
-        'foretagskonto',
-        'Redan Aktivt Företagskonto',
-        normalized_email,
-        '5569668337',
-        'Handledarbolaget',
-        'Behöver åtkomst',
-        'Adress 2',
-        'Kontaktperson 2',
-        'Ref-AKTIV',
+        "standard", "Standard Användare", email, "", "", "Hej", personnummer=personnummer,
     )
+    send_creation = Mock(return_value=True)
+    monkeypatch.setattr(app.email_service, "should_disable_email_sending", lambda: False)
+    monkeypatch.setattr(app.email_service, "send_creation_email", send_creation)
 
-    response = client.post(
-        f'/admin/api/ansokningar/{application_id}/godkann',
-        json={'csrf_token': 'test-csrf'},
-        headers={'X-CSRF-Token': 'test-csrf'},
-    )
+    approved = _post_decision(admin_client, application_id, "approved")
 
-    assert response.status_code == 200
-    payload = response.get_json()
-    assert payload['status'] == 'success'
-    assert payload['message'] == (
-        'Ansökan godkänd. Företagskontot finns redan och ett åtkomstmejl har skickats.'
-    )
-    assert payload['data']['account_type'] == 'foretagskonto'
-    assert payload['data']['supervisor_activation_required'] is False
-    assert creation_sent['called'] is False
-    assert reset_sent['email'] == normalized_email
-    assert payload['access_link'] == reset_sent['link']
-    assert payload['access_link_type'] == 'password_reset'
-    assert payload['access_link_label'] == 'Återställningslänk'
-    assert 'creation_link' not in payload
-
-    reset_token = reset_sent['link'].rstrip('/').split('/')[-1]
-    reset_info = functions.get_supervisor_password_reset(reset_token)
-    assert reset_info is not None
-    assert reset_info['email'] == normalized_email
+    assert approved.status_code == 303
+    send_creation.assert_called_once()
+    recipient, link = send_creation.call_args.args
+    assert recipient == email
+    activation_path = urlsplit(link).path
+    assert activation_path == f"/create_user/{functions.hash_value(personnummer)}"
+    assert activation_path not in approved.get_data(as_text=True)
+    assert app.app.test_client().get(activation_path).status_code == 200
+    assert functions.get_application_request(application_id)["status"] == "approved"
+    with functions.get_engine().connect() as conn:
+        assert conn.scalar(select(functions.pending_users_table.c.email)) == email
+        assert conn.execute(select(functions.pending_supervisors_table.c.id)).first() is None
 
 
-def test_admin_approve_application_validation_error_returns_400(empty_db, monkeypatch):
-    client = app.app.test_client()
-    _admin_session(client)
+def test_active_supervisor_receives_access_email_on_approval(admin_client, monkeypatch):
+    assert functions.admin_create_supervisor(COMPANY_EMAIL, "Aktivt Företagskonto")
+    assert functions.supervisor_activate_account(COMPANY_EMAIL, "Foretagskonto123")
+    application_id = _company_application()
+    send_creation = Mock(return_value=True)
+    send_reset = Mock(return_value=True)
+    monkeypatch.setattr(app.email_service, "should_disable_email_sending", lambda: False)
+    monkeypatch.setattr(app.email_service, "send_creation_email", send_creation)
+    monkeypatch.setattr(app.email_service, "send_password_reset_email", send_reset)
 
+    approved = _post_decision(admin_client, application_id, "approved")
+
+    assert approved.status_code == 303
+    assert functions.get_application_request(application_id)["status"] == "approved"
+    send_creation.assert_not_called()
+    send_reset.assert_called_once()
+    recipient, link = send_reset.call_args.args
+    assert recipient == COMPANY_EMAIL
+    reset_path = urlsplit(link).path
+    assert reset_path.startswith("/foretagskonto/aterstall-losenord/")
+    reset_token = reset_path.rsplit("/", 1)[-1]
+    assert functions.get_supervisor_password_reset(reset_token)["email"] == COMPANY_EMAIL
+    assert reset_token not in approved.get_data(as_text=True)
+    assert reset_token not in admin_client.get(approved.location).get_data(as_text=True)
+    assert app.app.test_client().get(reset_path).status_code == 200
+
+
+def test_new_rejection_requires_reason_and_sends_rejection_email(admin_client, monkeypatch):
+    application_id = _company_application()
+    send_rejection = Mock(return_value=True)
+    monkeypatch.setattr(app.email_service, "should_disable_email_sending", lambda: False)
+    monkeypatch.setattr(app.email_service, "send_application_rejection_email", send_rejection)
+
+    missing_reason = _post_decision(admin_client, application_id, "rejected")
+    assert missing_reason.status_code == 400
+    assert "Ange en motivering för avslaget." in missing_reason.get_data(as_text=True)
+    assert functions.get_application_request(application_id)["status"] == "pending"
+    send_rejection.assert_not_called()
+
+    reason = "Ofullständig ansökan"
+    rejected = _post_decision(admin_client, application_id, "rejected", reason)
+    assert rejected.status_code == 303
+    send_rejection.assert_called_once_with(COMPANY_EMAIL, "Exempelbolaget AB", reason)
+    application = functions.get_application_request(application_id)
+    assert application["status"] == "rejected"
+    assert application["decision_reason"] == reason
+
+
+def test_rejection_queue_error_rolls_back_the_decision(admin_client, empty_db, monkeypatch):
+    application_id = _company_application()
+    before = functions.get_application_request(application_id)
+    monkeypatch.setitem(app.app.config, "PROPAGATE_EXCEPTIONS", False)
     monkeypatch.setattr(
-        functions,
-        'approve_application_request',
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError('invalid state')),
+        outbound_mail, "queue_application_mail", Mock(side_effect=RuntimeError("Testfel i kön")),
     )
 
-    response = client.post(
-        '/admin/api/ansokningar/1/godkann',
-        json={'csrf_token': 'test-csrf'},
-        headers={'X-CSRF-Token': 'test-csrf'},
-    )
-    assert response.status_code == 400
-    payload = response.get_json()
-    assert payload['status'] == 'error'
+    response = _post_decision(admin_client, application_id, "rejected", "Ofullständig ansökan")
 
-
-def test_admin_reject_application_system_error_returns_500(empty_db, monkeypatch):
-    client = app.app.test_client()
-    _admin_session(client)
-
-    def _raise_runtime(*_args, **_kwargs):
-        raise RuntimeError('boom')
-
-    monkeypatch.setattr(functions, 'reject_application_request', _raise_runtime)
-
-    response = client.post(
-        '/admin/api/ansokningar/1/avslag',
-        json={'csrf_token': 'test-csrf', 'reason': 'Test'},
-        headers={'X-CSRF-Token': 'test-csrf'},
-    )
     assert response.status_code == 500
-    payload = response.get_json()
-    assert payload['status'] == 'error'
+    assert functions.get_application_request(application_id) == before
+    _assert_no_account_or_mail_writes(empty_db)
 
-def test_admin_reject_application_api(empty_db, monkeypatch):
-    """
-    Verifies that the admin reject-application API records a rejection, sends a rejection email, and persists the decision reason.
-    
-    Sends a POST to the admin rejection endpoint for a created application, asserts a 200 response with a success payload containing the supplied reason, checks that a rejection email was sent to the applicant, and verifies the application row in the database has status 'rejected' and the decision_reason set to the provided reason.
-    """
-    client = app.app.test_client()
-    _admin_session(client)
 
-    sent = {}
+@pytest.mark.parametrize(
+    ("route", "decision"),
+    [
+        ("godkann", "approved"),
+        ("avslag", "rejected"),
+        ("form", "approved"),
+        ("form", "rejected"),
+    ],
+)
+def test_retired_application_post_returns_gone_without_side_effects(
+    admin_client, empty_db, monkeypatch, route, decision,
+):
+    application_id = _company_application()
+    before = functions.get_application_request(application_id)
+    send_creation = Mock()
+    send_rejection = Mock()
+    monkeypatch.setattr(app.email_service, "send_creation_email", send_creation)
+    monkeypatch.setattr(app.email_service, "send_application_rejection_email", send_rejection)
 
-    def fake_send(email, company_name, reason):
-        sent['email'] = email
-        sent['company'] = company_name
-        sent['reason'] = reason
+    if route == "form":
+        response = admin_client.post(
+            "/admin/ansokningar",
+            data={
+                "application_id": str(application_id),
+                "application_status": decision,
+                "reason": "Syntetisk motivering",
+                "csrf_token": CSRF_TOKEN,
+            },
+        )
+    else:
+        response = admin_client.post(
+            f"/admin/api/ansokningar/{application_id}/{route}",
+            headers={"X-CSRF-Token": CSRF_TOKEN},
+            json={"csrf_token": CSRF_TOKEN, "reason": "Syntetisk motivering"},
+        )
 
-    monkeypatch.setattr(app.email_service, 'send_application_rejection_email', fake_send)
-
-    application_id = functions.create_application_request(
-        'foretagskonto',
-        'Avslag Test',
-        'reject@example.com',
-        '5569668337',
-        'Avslag AB',
-        None,
-        'Avslagsgatan 5',
-        'Avslag Kontakt',
-        'Avslag Ref',
-    )
-
-    response = client.post(
-        f'/admin/api/ansokningar/{application_id}/avslag',
-        json={'csrf_token': 'test-csrf', 'reason': 'Ofullständig ansökan'},
-        headers={'X-CSRF-Token': 'test-csrf'},
-    )
-    assert response.status_code == 200
-    payload = response.get_json()
-    assert payload['status'] == 'success'
-    assert sent['email'] == 'reject@example.com'
-    assert sent['reason'] == 'Ofullständig ansökan'
-    assert payload['data']['decision_reason'] == 'Ofullständig ansökan'
-
-    with empty_db.connect() as conn:
-        application = conn.execute(
-            functions.application_requests_table.select().where(
-                functions.application_requests_table.c.id == application_id
-            )
-        ).first()
-        assert application.status == 'rejected'
-        assert application.decision_reason == 'Ofullständig ansökan'
+    assert response.status_code == 410
+    assert functions.get_application_request(application_id) == before
+    _assert_no_account_or_mail_writes(empty_db)
+    send_creation.assert_not_called()
+    send_rejection.assert_not_called()

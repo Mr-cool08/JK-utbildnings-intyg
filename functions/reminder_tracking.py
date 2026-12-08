@@ -1,0 +1,229 @@
+"""Durable reminder run history and per-certificate delivery reservations."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from sqlalchemy import JSON, Column, DateTime, Index, Integer, String, Table
+from sqlalchemy import insert, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.engine import RowMapping
+
+from functions.database import get_engine, metadata, user_pdfs_table
+
+
+MAX_DELIVERY_ATTEMPTS = 3
+
+reminder_runs_table = Table(
+    "certificate_expiry_reminder_runs",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("started_at", DateTime(timezone=True), nullable=False),
+    Column("finished_at", DateTime(timezone=True)),
+    Column("source", String(12), nullable=False),
+    Column("actor_id", Integer),
+    Column("status", String(20), nullable=False),
+    Column("result", JSON),
+)
+
+reminder_deliveries_table = Table(
+    "certificate_expiry_reminder_deliveries",
+    metadata,
+    Column("period", String(7), primary_key=True),
+    Column("pdf_id", Integer, primary_key=True),
+    Column("recipient_type", String(12), primary_key=True),
+    Column("recipient_id", Integer, primary_key=True),
+    Column("attempts", Integer, nullable=False),
+    Column("status", String(20), nullable=False),
+    Column("changed_at", DateTime(timezone=True), nullable=False),
+    Column("run_id", Integer, nullable=False),
+    Index("ix_expiry_reminder_deliveries_pdf_id", "pdf_id"),
+    Index("ix_expiry_reminder_deliveries_run_id", "run_id"),
+)
+
+
+@dataclass(frozen=True)
+class DeliveryState:
+    status: str
+    attempts: int
+
+
+def latest_expiry_reminder_run(*, scheduled_only: bool = False) -> RowMapping | None:
+    query = select(reminder_runs_table)
+    if scheduled_only:
+        query = query.where(reminder_runs_table.c.source == "scheduled")
+    with get_engine().connect() as conn:
+        return (
+            conn.execute(query.order_by(reminder_runs_table.c.id.desc()).limit(1))
+            .mappings()
+            .first()
+        )
+
+
+def start_expiry_reminder_run(
+    started_at: datetime,
+    *,
+    manual: bool,
+    actor_id: int | None,
+) -> int:
+    with get_engine().begin() as conn:
+        return conn.execute(
+            insert(reminder_runs_table)
+            .values(
+                started_at=started_at,
+                source="manual" if manual else "scheduled",
+                actor_id=actor_id,
+                status="started",
+            )
+            .returning(reminder_runs_table.c.id)
+        ).scalar_one()
+
+
+def finish_expiry_reminder_run(
+    run_id: int,
+    *,
+    status: str,
+    result: dict[str, object] | None,
+) -> None:
+    with get_engine().begin() as conn:
+        conn.execute(
+            update(reminder_runs_table)
+            .where(reminder_runs_table.c.id == run_id)
+            .values(finished_at=datetime.now(timezone.utc), status=status, result=result)
+        )
+
+
+def load_delivery_states(
+    period: str,
+    pdf_ids: list[int],
+    *,
+    earliest_recent: datetime,
+) -> dict[tuple[int, str, int], DeliveryState]:
+    delivery = reminder_deliveries_table.c
+    states: dict[tuple[int, str, int], DeliveryState] = {}
+    with get_engine().connect() as conn:
+        for offset in range(0, len(pdf_ids), 500):
+            rows = conn.execute(
+                select(reminder_deliveries_table).where(
+                    delivery.pdf_id.in_(pdf_ids[offset : offset + 500]),
+                    or_(delivery.period == period, delivery.changed_at > earliest_recent),
+                )
+            )
+            for row in rows:
+                key = (row.pdf_id, row.recipient_type, row.recipient_id)
+                if row.period == period:
+                    states[key] = DeliveryState(row.status, row.attempts)
+                elif row.status in ("accepted", "sending", "uncertain"):
+                    # Preserve the duplicate guard across the month boundary, even
+                    # after a partial or uncertain send that left no certificate marker.
+                    states.setdefault(key, DeliveryState("recent", row.attempts))
+    return states
+
+
+class _DeliveryAlreadyClaimed(Exception):
+    pass
+
+
+def claim_deliveries(
+    period: str,
+    expected_attempts: dict[int, int],
+    recipient_type: str,
+    recipient_id: int,
+    run_id: int,
+    now: datetime,
+    *,
+    guard_since: datetime | None,
+) -> bool:
+    delivery = reminder_deliveries_table.c
+    try:
+        with get_engine().begin() as conn:
+            dialect_insert = (
+                postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
+            )
+            insert_claim = dialect_insert(reminder_deliveries_table)
+            claim = insert_claim.on_conflict_do_update(
+                index_elements=[
+                    delivery.period,
+                    delivery.pdf_id,
+                    delivery.recipient_type,
+                    delivery.recipient_id,
+                ],
+                set_={
+                    "attempts": delivery.attempts + 1,
+                    "status": "sending",
+                    "changed_at": now,
+                    "run_id": run_id,
+                },
+                where=(
+                    (delivery.status == "failed")
+                    & (delivery.attempts < MAX_DELIVERY_ATTEMPTS)
+                    & (delivery.attempts + 1 == insert_claim.excluded.attempts)
+                ),
+            )
+            ordered_ids = sorted(expected_attempts)
+            for offset in range(0, len(ordered_ids), 100):
+                ids = ordered_ids[offset : offset + 100]
+                if guard_since is not None and conn.dialect.name == "postgresql":
+                    # Serialize adjacent periods on the same certificate. SQLite
+                    # serializes writers before the conflict check below.
+                    pdf_id = user_pdfs_table.c.id
+                    conn.execute(
+                        select(pdf_id).where(pdf_id.in_(ids)).order_by(pdf_id).with_for_update()
+                    ).all()
+                rows = conn.execute(
+                    claim.values(
+                        [
+                            {
+                                "period": period,
+                                "pdf_id": pdf_id,
+                                "recipient_type": recipient_type,
+                                "recipient_id": recipient_id,
+                                "attempts": expected_attempts[pdf_id] + 1,
+                                "status": "sending",
+                                "changed_at": now,
+                                "run_id": run_id,
+                            }
+                            for pdf_id in ids
+                        ]
+                    ).returning(delivery.pdf_id)
+                ).all()
+                if len(rows) != len(ids):
+                    # Roll back the entire batch to keep the confirmed group intact.
+                    raise _DeliveryAlreadyClaimed
+                if (
+                    guard_since is not None
+                    and conn.execute(
+                        select(delivery.pdf_id)
+                        .where(
+                            delivery.pdf_id.in_(ids),
+                            delivery.period != period,
+                            delivery.recipient_type == recipient_type,
+                            delivery.recipient_id == recipient_id,
+                            delivery.changed_at > guard_since,
+                            delivery.status.in_(("accepted", "sending", "uncertain")),
+                        )
+                        .limit(1)
+                    ).first()
+                ):
+                    raise _DeliveryAlreadyClaimed
+    except _DeliveryAlreadyClaimed:
+        return False
+    return True
+
+
+def finish_deliveries(run_id: int, *, status: str, now: datetime) -> None:
+    delivery = reminder_deliveries_table.c
+    values: dict[str, object] = {"status": status, "changed_at": now}
+    if status in ("suppressed", "released"):
+        values = {"status": "failed", "attempts": delivery.attempts - 1, "changed_at": now}
+    with get_engine().begin() as conn:
+        conn.execute(
+            update(reminder_deliveries_table)
+            .where(delivery.run_id == run_id, delivery.status == "sending")
+            .values(**values)
+        )
+
+
+# Copyright (c) Liam Suorsa and Mika Suorsa

@@ -1,0 +1,9 @@
+{% extends "admin_work_base.html" %}
+{% block title %}Åtgärden kunde inte genomföras{% endblock %}
+{% block content %}
+<h1>Åtgärden kunde inte genomföras</h1>
+<p class="notice notice-error" role="alert">{{ message }}</p>
+{% if destination %}<p><a href="{{ destination }}">Öppna arbetsvyn</a></p>{% endif %}
+{% if admin_identity %}<p><a href="{{ url_for('admin') }}">Till översikten</a></p>{% else %}<p><a href="{{ url_for('login_admin') }}">Till inloggningen</a></p>{% endif %}
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

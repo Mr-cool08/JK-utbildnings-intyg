@@ -1,81 +1,79 @@
-<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->
 # Adminpanelen
 
-Det här dokumentet beskriver adminpanelen utifrån dagens routes, mallar och API:er.
+Adminpanelen använder egna mallar, stilmallar och JavaScript. Publika
+registreringssidor, privatkontots flöden och företagsportalens ordinarie flöden
+använder sina befintliga gränssnitt.
 
-## Översikt
+## Arbetsytor
 
-Adminpanelen består i huvudsak av följande sidor:
+- **Översikt** visar arbetskö, sparade vyer och senaste administrativa händelser.
+  Sökning öppnar arbetsobjekt via interna ID:n. Exakta personnummeruppslag
+  skickas i formulärkroppen.
+- **Ansökningar, Konton och Företag** samlar uppgifter, beslut och beroenden i
+  detaljvyer. Administrativa åtkomständringar bekräftas och revisionsloggas.
+- **Intyg** har skyddad filvisning, redigering, valda batchåtgärder och
+  radindelade uppladdningsresultat. Verksamhetens skanning och filvalidering
+  körs även vid administrativ uppladdning.
+- **Utskick och påminnelser** visar försök och resultat. Bekräftat återförsök
+  arbetar med det sparade verksamhetsobjektet. Påminnelseförhandsgranskningen
+  använder jobbets urval utan att skicka meddelanden.
+- **Faktureringsunderlag** visar aktuella personkopplingar, fakturauppgifter
+  och CSV. Underlaget avser ögonblicksbilden vid rapporttillfället.
+- **Avancerat** visar driftobservationer och interna intygsimporter. Äldre
+  generella skriv-API:er har spärrats. Rätta poster i respektive arbetsvy.
 
-- `/admin` - startsida för admin
-- `/admin/guide` - renderar innehållet från `admin.md`
-- `/admin/konton` - kontohantering
-- `/admin/intyg` - uppladdade och kopplade intyg
-- `/admin/foretagskonto` - företagskonton och användarkopplingar
-- `/admin/ansokningar` - inkomna ansökningar
-- `/admin/fakturering` - översikt för faktureringsunderlag
-- `/admin/avancerat` - avancerad CRUD mot utvalda tabeller
+Använd de aktuella arbetsvyerna för ansökningsbeslut, intygsändringar,
+kontoåtgärder och företagskopplingar. De ersatta skrivvägarna svarar med
+HTTP 410 och hänvisar till arbetsvyn.
 
-## Ansökningar
+## Administratörskonton
 
-Admin-API för ansökningar inkluderar bland annat:
+Första lyckade inloggningen med den befintliga driftens `admin_username` och
+`admin_password` skapar det första databaskontot. Lösenordet lagras hashat.
+När ett administratörskonto finns autentiseras alla administratörer mot
+databasen. Efter verifierad övergång kan de äldre bootstrapuppgifterna tas
+bort från driftskonfigurationen.
 
-- `GET /admin/api/ansokningar`
-- `GET /admin/api/ansokningar/<id>`
-- `POST /admin/api/ansokningar/<id>/godkann`
-- `POST /admin/api/ansokningar/<id>/avslag`
+Aktiva administratörer kan hantera administratörskonton. Administratörstabellen
+är skild från företagskonton och ett stabilt konto-ID följer varje åtgärd.
+En separat framtida rolltabell kan bindas till samma ID. Alla aktiva
+administratörer har samma behörighet i denna version.
 
-Godkännande kan skapa aktiveringslänk både för standardkonto och företagskonto.
+Adminsessionen har en absolut giltighetstid på åtta timmar och kontroll av
+aktiv status och kontoversion vid varje administrativt anrop. Ändringsanrop
+kräver sessionens CSRF-token från formulär, JSON eller HTTP-header.
 
-## Konton
+Lösenordsåterställningen använder en 30 minuter lång engångslänk med
+lagrad digest och kontoversion. Standardursprunget är
+`https://utbildningsintyg.se`. Använd `ADMIN_RECOVERY_ORIGIN` för en
+alternativ HTTPS-adress. Lokal testkörning får använda en loopback-adress.
+Skydda återställningsadressen med samma interna rutiner som andra administrativa
+kontaktvägar.
 
-Kontohanteringen stödjer bland annat:
+## Införande och återställning
 
-- listning av aktiva och väntande konton
-- uppdatering av kontouppgifter
-- lösenordsstatus
-- skapande av länk för att skapa lösenord
-- återställning av lösenord
-- borttagning av konto
+1. Verifiera aktuell PostgreSQL-backup och anteckna den körande Git-revisionen.
+2. Låt pågående körningar av det schemalagda påminnelsejobbet och jobbet för
+   interna aktiveringsmejl slutföras och pausa nya körningar. Uppdatera appen
+   och jobben tillsammans i befintligt Compose-projekt. Behåll datavolymer,
+   normala proxyvägar och driftens övriga inställningar. Låt `DEV_MODE` vara avstängt.
+3. Databasen migreras vid uppstart. Logga in med det befintliga
+   administratörskontot, registrera återställningsadressen och prova en extra
+   administratör innan bootstrapuppgifter tas bort.
+4. Prova kontostatus, ansökningsbeslut, en intygsuppladdning, en
+   påminnelseförhandsgranskning och ett kontrollerat utskick. Kontrollera
+   det ordinarie backupjobbet separat. Starta sedan de schemalagda jobben
+   med den nya revisionen.
 
-Det finns även stöd för komplettering av äldre e-posthashar i admin-API:t.
-
-## Intyg
-
-Admin kan:
-
-- ladda upp flera PDF:er samtidigt
-- kräva kategori per uppladdning
-- uppdatera kategorier
-- ta bort felaktiga dokument
-
-## Företagskonton
-
-Admin-API:t för företagskonton stödjer:
-
-- skapande av företagskonto
-- koppling mellan organisationsnummer och användare
-- översikt per organisationsnummer
-- borttagning eller byte av koppling
-- radering av företagskonto
-
-## Avancerat läge
-
-`/admin/avancerat` använder tabelladministration för utvalda tabeller och har endpoints för:
-
-- schema
-- listning av rader
-- skapande av rad
-- uppdatering av rad
-- radering av rad
-
-Det här läget är till för felsökning och kontrollerad administration, inte för vardaglig handläggning.
-
-## Säkerhet
-
-- Adminsidor kräver inloggning.
-- Flera POST- och PUT-anrop kräver CSRF-token.
-- Felaktiga eller obehöriga anrop loggas.
-- Guiden i `/admin/guide` läser från `admin.md`, så den filen är en del av det faktiska gränssnittet.
+Migrationerna 0026–0029 lägger till administrativ historik och separata
+tabeller för identiteter, stödanteckningar, uppladdningskvitton, utskick och
+påminnelsekörningar. Ett äldre aktiveringsärende som var reserverat när
+migreringen kördes får status Osäkert. Kontrollera utskicket innan någon
+försöker skicka det igen. Vid återgång till äldre kod behöver appen och utskicksjobben
+hanteras tillsammans. En gammal revision använder sin tidigare
+inloggningsmodell, vilket innebär att återställning av den revisionen
+kräver åtkomst till de tidigare bootstrapuppgifterna. Om databasåterställning
+behövs används en kontrollerad backup med plan för verksamhetsdata som
+har tillkommit sedan backupen skapades.
 
 <!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

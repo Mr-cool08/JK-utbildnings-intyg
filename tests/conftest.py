@@ -105,6 +105,42 @@ def unused_empty_db(empty_db):
 
 
 @pytest.fixture
+def admin_postgres(monkeypatch):
+    from uuid import uuid4
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.engine import make_url
+
+    address = os.getenv("TEST_ADMIN_POSTGRES_URL")
+    if not address:
+        pytest.skip("En lokal PostgreSQL-testserver behövs för detta samtidighetstest.")
+    url = make_url(address)
+    if (
+        url.get_backend_name() != "postgresql" or url.host not in {"127.0.0.1", "::1"}
+        or url.database != "postgres" or url.query
+    ):
+        pytest.fail("Ange en lokal PostgreSQL-testserver med databasen postgres.")
+    name = f"jkadmin_{uuid4().hex}"
+    server = create_engine(url, isolation_level="AUTOCOMMIT", connect_args={"connect_timeout": 5})
+    try:
+        with server.connect() as conn:
+            conn.exec_driver_sql(f"CREATE DATABASE {name} TEMPLATE template0")
+        try:
+            monkeypatch.setenv("DATABASE_URL", url.set(database=name).render_as_string(hide_password=False))
+            monkeypatch.setenv("DEV_MODE", "false")
+            monkeypatch.setenv("DATABASE_INIT_MAX_ATTEMPTS", "1")
+            functions.reset_engine()
+            functions.create_database()
+            yield functions.get_engine()
+        finally:
+            functions.reset_engine()
+            with server.connect() as conn:
+                conn.exec_driver_sql(f"DROP DATABASE {name}")
+    finally:
+        server.dispose()
+
+
+@pytest.fixture
 def user_db(tmp_path, monkeypatch):
     # Provide a database pre-populated with a default user.
     _prepare_database(monkeypatch, tmp_path)

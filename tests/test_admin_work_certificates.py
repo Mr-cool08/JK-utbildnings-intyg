@@ -1,0 +1,605 @@
+from __future__ import annotations
+
+import csv
+import io
+import os
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
+from html.parser import HTMLParser
+from itertools import count
+from threading import Barrier
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from PIL import Image
+from sqlalchemy import insert, select
+from werkzeug.datastructures import MultiDict
+
+import app
+import functions
+from course_categories import COURSE_CATEGORIES
+from scripts import send_expiry_reminders
+from services.pdf_scanner import ScanVerdict
+
+
+DEFAULT_CATEGORY, ALTERNATIVE_CATEGORY = (
+    COURSE_CATEGORIES[0][0],
+    COURSE_CATEGORIES[1][0],
+)
+PERSONNUMMER = "9001011234"
+OWNER_EMAIL = "admin-intyg-test@example.com"
+PDF_CONTENT = b"%PDF-1.4 testintyg"
+CERTIFICATES_URL = "/admin/intyg"
+UPLOAD_URL = f"{CERTIFICATES_URL}/ladda-upp"
+BATCH_URL = f"{CERTIFICATES_URL}/batch"
+LOGIN_CLIENT_NUMBERS = count(1)
+
+
+class _FormInputs(HTMLParser):
+    def __init__(self, response):
+        super().__init__()
+        self.values = {}
+        self.links = []
+        self.feed(response.get_data(as_text=True))
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "input" and "name" in attrs and "value" in attrs:
+            self.values.setdefault(attrs["name"], attrs["value"])
+        if tag == "a" and "href" in attrs:
+            self.links.append(attrs["href"])
+
+
+@pytest.fixture
+def admin_client(empty_db):
+    return _logged_in_admin()
+
+
+def _logged_in_admin():
+    client = app.app.test_client()
+    # Varje testklient har en egen adress så att svitens inloggningar hålls isär.
+    client.environ_base["REMOTE_ADDR"] = f"198.51.100.{next(LOGIN_CLIENT_NUMBERS)}"
+    login_page = client.get("/login_admin")
+    response = client.post(
+        "/login_admin",
+        data={
+            "username": os.environ["admin_username"],
+            "password": os.environ["admin_password"],
+            "csrf_token": _FormInputs(login_page).values.get("csrf_token", ""),
+        },
+    )
+    assert 300 <= response.status_code < 400
+    return client
+
+
+def _insert_owner(engine, *, personnummer=PERSONNUMMER, email=OWNER_EMAIL):
+    owner_hash = functions.hash_value(personnummer)
+    with engine.begin() as conn:
+        owner_id = conn.execute(
+            functions.users_table.insert().values(
+                username="Testperson",
+                email=email,
+                password=functions.hash_password("Testkonto123"),
+                personnummer=owner_hash,
+            )
+        ).inserted_primary_key[0]
+    return owner_id, owner_hash
+
+
+def _pdf_rows(engine):
+    with engine.connect() as conn:
+        return (
+            conn.execute(select(functions.user_pdfs_table).order_by(functions.user_pdfs_table.c.id))
+            .mappings()
+            .all()
+        )
+
+
+def _png_content():
+    with Image.new("RGB", (6, 6), color="white") as image:
+        output = io.BytesIO()
+        image.save(output, format="PNG")
+    return output.getvalue()
+
+
+def _seed_pdf(engine, *, filename="testintyg.pdf", expires_on: date | None = None):
+    owner_id, owner_hash = _insert_owner(engine)
+    pdf_id = functions.store_pdf_blob(
+        owner_hash,
+        filename,
+        PDF_CONTENT,
+        [DEFAULT_CATEGORY],
+        expires_on=expires_on,
+    )
+    return owner_id, owner_hash, pdf_id
+
+
+def _upload_form(client, *, owner_id=None):
+    selection = (
+        {"owner_kind": "active", "owner_id": owner_id}
+        if owner_id is not None
+        else {"owner_kind": "new"}
+    )
+    response = client.get(UPLOAD_URL, query_string=selection)
+    assert response.status_code == 200
+    assert b"data-cert-add-row" in response.data
+    assert b"data-cert-upload-template" in response.data
+    values = _FormInputs(response).values
+    return {
+        **selection,
+        "csrf_token": values["csrf_token"],
+        "upload_token": values["upload_token"],
+        "common_category": DEFAULT_CATEGORY,
+    }
+
+
+def _post_upload(client, fields, uploads, *, first_row=0):
+    data = MultiDict(fields)
+    for row, (content, filename) in enumerate(uploads, start=first_row):
+        data.add("row", str(row))
+        data.add(f"file_{row}", (io.BytesIO(content), filename))
+    return client.post(UPLOAD_URL, data=data)
+
+
+def test_upload_partial_retry_preserves_good_files_and_converts_images(
+    empty_db, admin_client, monkeypatch
+):
+    owner_id, owner_hash = _insert_owner(empty_db)
+    blocked_content = b"%PDF-1.4 test avvisad av skannern"
+    scanned = []
+
+    def scan(content, _logger=None):
+        scanned.append(content)
+        if content == blocked_content:
+            return ScanVerdict("REJECT", ["testfynd"])
+        return ScanVerdict("ALLOW", [])
+
+    monkeypatch.setattr("functions.pdf.service.scan_pdf_bytes", scan)
+    expires_on = date.today() + timedelta(days=85)
+    data = {
+        **_upload_form(admin_client, owner_id=owner_id),
+        "common_note": "Gemensam anteckning",
+        "common_expires_on": expires_on.isoformat(),
+        "category_1": ALTERNATIVE_CATEGORY,
+        "note_override_1": "1",
+        "note_1": "Anteckning för bilden",
+        "expiry_override_1": "1",
+        "expires_on_1": "",
+    }
+    valid_pdf = (PDF_CONTENT, "forsta.pdf")
+    png = _png_content()
+    first_uploads = [valid_pdf, (png, "bild.png"), (blocked_content, "sista.pdf")]
+
+    response = _post_upload(admin_client, data, first_uploads)
+
+    assert response.status_code == 200
+    body = response.get_data(as_text=True)
+    assert "forsta.pdf" in body
+    assert "bild." in body
+    assert "sista.pdf" in body
+    assert "blockerades" in body
+    assert _FormInputs(response).values["row"] == "2"
+    before_retry = _pdf_rows(empty_db)
+    by_name = {row.filename: row for row in before_retry}
+    assert set(by_name) == {"forsta.pdf", "bild.pdf"}
+    assert len(before_retry) == 2
+    assert by_name["forsta.pdf"].categories == DEFAULT_CATEGORY
+    assert by_name["forsta.pdf"].note == "Gemensam anteckning"
+    assert by_name["forsta.pdf"].expires_on == expires_on
+    assert by_name["bild.pdf"].categories == ALTERNATIVE_CATEGORY
+    assert by_name["bild.pdf"].note == "Anteckning för bilden"
+    assert by_name["bild.pdf"].expires_on is None
+    assert all(row.personnummer == owner_hash for row in before_retry)
+    assert scanned[0] == PDF_CONTENT
+    assert scanned[1].startswith(b"%PDF-")
+    assert scanned[2] == blocked_content
+
+    replacement = b"%PDF-1.4 ersatt intyg"
+    retry_uploads = [valid_pdf, (png, "bild.png"), (replacement, "sista.pdf")]
+    retry = _post_upload(admin_client, data, [retry_uploads[-1]], first_row=2)
+    assert retry.status_code == 200
+    assert _post_upload(admin_client, data, retry_uploads).status_code == 200
+    assert scanned[3:] == [replacement]
+
+    after_retry = _pdf_rows(empty_db)
+    assert [(row.id, row.filename) for row in after_retry[:2]] == [
+        (row.id, row.filename) for row in before_retry
+    ]
+    assert [row.filename for row in after_retry] == ["forsta.pdf", "bild.pdf", "sista.pdf"]
+    assert functions.get_pdf_content(owner_hash, after_retry[-1].id) == ("sista.pdf", replacement)
+    duplicate = _post_upload(
+        admin_client, _upload_form(admin_client, owner_id=owner_id), [valid_pdf]
+    )
+    assert duplicate.status_code == 200
+    assert "redan ett intyg" in duplicate.get_data(as_text=True)
+    assert len(_pdf_rows(empty_db)) == 3
+
+
+def test_concurrent_replays_of_same_row_commit_once(empty_db, admin_client, monkeypatch):
+    owner_id, owner_hash = _insert_owner(empty_db)
+    other_admin_client = _logged_in_admin()
+    form = _upload_form(admin_client, owner_id=owner_id)
+    second_form = {
+        **form,
+        "csrf_token": _upload_form(other_admin_client, owner_id=owner_id)["csrf_token"],
+    }
+    during_scan = Barrier(2, timeout=5)
+
+    def scan(_content, _logger=None):
+        during_scan.wait()
+        return ScanVerdict("ALLOW", [])
+
+    monkeypatch.setattr("functions.pdf.service.scan_pdf_bytes", scan)
+    uploads = [(PDF_CONTENT, "samtidigt.pdf")]
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(_post_upload, admin_client, form, uploads)
+        second = workers.submit(_post_upload, other_admin_client, second_form, uploads)
+        responses = [first.result(timeout=15), second.result(timeout=15)]
+
+    assert [response.status_code for response in responses] == [200, 200]
+    bodies = [response.get_data(as_text=True) for response in responses]
+    assert sum("Filen sparades." in body for body in bodies) == 1
+    assert sum("Filen är redan sparad." in body for body in bodies) == 1
+    (row,) = _pdf_rows(empty_db)
+    assert functions.get_pdf_content(owner_hash, row.id) == ("samtidigt.pdf", PDF_CONTENT)
+
+
+def test_upload_invalid_file_does_not_create_pending_account(empty_db, admin_client, monkeypatch):
+    sent = []
+
+    def send(to_email, link, **_kwargs):
+        sent.append((to_email, link))
+
+    monkeypatch.setattr("functions.emails.service.send_creation_email", send)
+    pnr = "19900101-1239"
+    data = {
+        **_upload_form(admin_client),
+        "username": "Väntande testkonto",
+        "email": "vantande-intyg@example.com",
+        "personnummer": pnr,
+    }
+    accounts = functions.pending_users_table
+    invalid = _post_upload(admin_client, data, [(b"Inte en PDF", "intyg.pdf")])
+
+    assert invalid.status_code == 200
+    assert "giltig PDF" in invalid.get_data(as_text=True)
+    with empty_db.connect() as conn:
+        assert conn.execute(select(accounts)).all() == []
+    assert _pdf_rows(empty_db) == []
+    assert sent == []
+
+    valid = _post_upload(admin_client, data, [(PDF_CONTENT, "intyg.pdf")])
+
+    assert valid.status_code == 200
+    replay = _post_upload(admin_client, data, [(PDF_CONTENT, "intyg.pdf")])
+    assert replay.status_code == 200
+    owner_hash = functions.hash_value(functions.normalize_personnummer(pnr))
+    with empty_db.connect() as conn:
+        pending = conn.execute(select(accounts)).one()
+    assert pending.personnummer == owner_hash
+    rows = _pdf_rows(empty_db)
+    assert len(rows) == 1
+    assert rows[0].personnummer == owner_hash
+    assert len(sent) == 1
+    assert sent[0][0] == data["email"]
+
+
+def test_upload_rejects_token_for_different_recipient(empty_db, admin_client):
+    owner_id, _owner_hash = _insert_owner(empty_db)
+    other_owner_id, _other_hash = _insert_owner(
+        empty_db, personnummer="9001021234", email="annan-intyg@example.com"
+    )
+    form = _upload_form(admin_client, owner_id=owner_id)
+    response = _post_upload(
+        admin_client,
+        {**form, "owner_id": other_owner_id},
+        [(PDF_CONTENT, "fel-mottagare.pdf")],
+    )
+
+    assert 400 <= response.status_code < 500
+    assert _pdf_rows(empty_db) == []
+
+
+def test_upload_obeys_request_size_limit(empty_db, admin_client, monkeypatch):
+    owner_id, _owner_hash = _insert_owner(empty_db)
+    form = _upload_form(admin_client, owner_id=owner_id)
+    monkeypatch.setitem(app.app.config, "MAX_CONTENT_LENGTH", 1)
+
+    response = _post_upload(admin_client, form, [(PDF_CONTENT, "for-stor.pdf")])
+
+    assert response.status_code == 413
+    assert _pdf_rows(empty_db) == []
+
+
+def test_pdf_preview_and_download_require_admin(empty_db, admin_client):
+    _owner_id, _owner_hash, pdf_id = _seed_pdf(empty_db)
+    details_url = f"{CERTIFICATES_URL}/{pdf_id}"
+    file_url = f"{details_url}/fil"
+    ordinary_client = app.app.test_client()
+    with ordinary_client.session_transaction() as state:
+        state["user_logged_in"] = True
+        state["personnummer_raw"] = PERSONNUMMER
+
+    for url in (CERTIFICATES_URL, details_url, file_url, f"{file_url}?download=1"):
+        response = ordinary_client.get(url)
+        assert response.status_code in {302, 303, 401, 403}
+        assert PDF_CONTENT not in response.data
+
+    assert admin_client.get(details_url).status_code == 200
+    preview = admin_client.get(file_url)
+    assert preview.status_code == 200
+    assert preview.mimetype == "application/pdf"
+    assert preview.data == PDF_CONTENT
+    assert preview.headers["Content-Disposition"].startswith("inline;")
+    assert "no-store" in preview.headers["Cache-Control"]
+    download = admin_client.get(file_url, query_string={"download": 1})
+    assert download.data == PDF_CONTENT
+    assert download.headers["Content-Disposition"].startswith("attachment;")
+    assert admin_client.get(f"{CERTIFICATES_URL}/9999999/fil").status_code == 404
+
+
+def test_metadata_edit_rejects_stale_revision_and_updates_reminder_window(
+    empty_db, admin_client, monkeypatch
+):
+    today = date.today()
+    old_expiry = today + timedelta(days=370)
+    new_expiry = today + timedelta(days=35)
+    _owner_id, owner_hash, pdf_id = _seed_pdf(empty_db, expires_on=old_expiry)
+    url = f"{CERTIFICATES_URL}/{pdf_id}"
+    form = _FormInputs(admin_client.get(url)).values
+    update = {
+        "csrf_token": form["csrf_token"],
+        "revision": form["revision"],
+        "filename": "Rättat intyg",
+        "note": "Kundens anteckning",
+        "category": ALTERNATIVE_CATEGORY,
+        "expires_on": new_expiry.isoformat(),
+    }
+    monkeypatch.setenv("CERTIFICATE_EXPIRY_REMINDERS_ENABLED", "true")
+    sent = []
+
+    def send(to_email, _name, certificates, *, months):
+        sent.append((to_email, certificates, months))
+
+    monkeypatch.setattr(
+        send_expiry_reminders.email_service, "send_certificate_expiry_summary_email", send
+    )
+    assert (
+        send_expiry_reminders.run_expiry_reminder_job(
+            today=today, reminder_months=6
+        ).candidate_certificates
+        == 0
+    )
+
+    assert functions.update_user_pdf_metadata(
+        PERSONNUMMER, pdf_id, "testintyg.pdf", "Ändrat av kunden", old_expiry
+    )
+    assert admin_client.post(url, data=update).status_code == 409
+    assert _pdf_rows(empty_db)[0].note == "Ändrat av kunden"
+    update["revision"] = _FormInputs(admin_client.get(url)).values["revision"]
+    assert admin_client.post(url, data=update).status_code < 400
+
+    saved = _pdf_rows(empty_db)[0]
+    assert saved.filename == "Rattat_intyg.pdf"
+    assert saved.note == "Kundens anteckning"
+    assert saved.categories == ALTERNATIVE_CATEGORY
+    assert saved.expires_on == new_expiry
+    assert functions.get_pdf_content(owner_hash, pdf_id)[1] == PDF_CONTENT
+    result = send_expiry_reminders.run_expiry_reminder_job(today=today, reminder_months=6)
+    assert result.candidate_certificates == 1
+    assert sent == [
+        (
+            OWNER_EMAIL,
+            [
+                {
+                    "display_name": COURSE_CATEGORIES[1][1],
+                    "expires_on": new_expiry.isoformat(),
+                }
+            ],
+            6,
+        )
+    ]
+
+
+def test_delete_requires_confirmation_csrf_and_matching_certificate(empty_db, admin_client):
+    _owner_id, owner_hash, first_id = _seed_pdf(empty_db)
+    second_id = functions.store_pdf_blob(owner_hash, "annat.pdf", PDF_CONTENT, [DEFAULT_CATEGORY])
+    first_url = f"{CERTIFICATES_URL}/{first_id}/ta-bort"
+    second_url = f"{CERTIFICATES_URL}/{second_id}/ta-bort"
+    form = _FormInputs(admin_client.get(first_url)).values
+    data = {"csrf_token": form["csrf_token"], "revision": form["revision"]}
+
+    assert admin_client.post(first_url, data=data).status_code >= 400
+    assert (
+        admin_client.post(
+            first_url,
+            data={"revision": form["revision"], "confirm": "1"},
+        ).status_code
+        >= 400
+    )
+    assert admin_client.post(second_url, data={**data, "confirm": "1"}).status_code in {400, 409}
+    assert [row.id for row in _pdf_rows(empty_db)] == [first_id, second_id]
+
+    assert admin_client.post(first_url, data={**data, "confirm": "1"}).status_code < 400
+    assert [row.id for row in _pdf_rows(empty_db)] == [second_id]
+
+
+def test_server_pagination_search_and_date_filters(empty_db, admin_client):
+    owner_id, owner_hash = _insert_owner(empty_db)
+    active_expiry = date.today() + timedelta(days=12)
+    rows = [
+        {
+            "filename": f"Ovning-Intyg-{index:02}.pdf",
+            "personnummer": owner_hash,
+            "content": PDF_CONTENT,
+            "categories": DEFAULT_CATEGORY,
+            "expires_on": active_expiry,
+        }
+        for index in range(26)
+    ]
+    rows.append({**rows[0], "filename": "Annat-intyg.pdf", "expires_on": None})
+    with empty_db.begin() as conn:
+        conn.execute(insert(functions.user_pdfs_table), rows)
+
+    filters = {
+        "q": "Ovning-Intyg",
+        "person_id": owner_id,
+        "person_kind": "active",
+        "category": DEFAULT_CATEGORY,
+        "expiry": "upcoming",
+        "expires_from": active_expiry.isoformat(),
+        "expires_to": active_expiry.isoformat(),
+        "sort": "name",
+    }
+    page_one = admin_client.get(CERTIFICATES_URL, query_string=filters)
+    page_two = admin_client.get(CERTIFICATES_URL, query_string={**filters, "page": 2})
+    assert page_one.status_code == page_two.status_code == 200
+    first_html = page_one.get_data(as_text=True)
+    second_html = page_two.get_data(as_text=True)
+    assert "Ovning-Intyg-00" in first_html
+    assert "Ovning-Intyg-25" not in first_html
+    assert "Ovning-Intyg-00" not in second_html
+    assert "Ovning-Intyg-25" in second_html
+    assert "Kommande datum" in second_html
+    assert "Annat-intyg" not in first_html + second_html
+    last_pdf_id = next(
+        row.id for row in _pdf_rows(empty_db) if row.filename == "Ovning-Intyg-25.pdf"
+    )
+    details_link = next(
+        link
+        for link in _FormInputs(page_two).links
+        if urlsplit(link).path == f"{CERTIFICATES_URL}/{last_pdf_id}"
+    )
+    details = admin_client.get(details_link)
+    assert details.status_code == 200
+    back_queries = [
+        parse_qs(urlsplit(link).query)
+        for link in _FormInputs(details).links
+        if urlsplit(link).path == CERTIFICATES_URL
+    ]
+    assert any(
+        query.get("page") == ["2"]
+        and query.get("person_id") == [str(owner_id)]
+        and query.get("sort") == ["name"]
+        for query in back_queries
+    )
+
+
+def test_company_filter_uses_active_links_and_stockholm_upload_date(empty_db, admin_client):
+    _owner_id, owner_hash = _insert_owner(empty_db)
+    _other_id, other_hash = _insert_owner(
+        empty_db, personnummer="9001021234", email="annan-test@example.com"
+    )
+    company_email = "testbolaget@example.com"
+    # 22:30 UTC är 00:30 nästa dag i Stockholm under sommartid.
+    uploaded_at = datetime(2026, 8, 1, 22, 30, tzinfo=timezone.utc)
+    with empty_db.begin() as conn:
+        company_id = conn.execute(
+            insert(functions.companies_table).values(name="Testbolaget", orgnr="5569668337")
+        ).inserted_primary_key[0]
+        conn.execute(
+            insert(functions.company_users_table).values(
+                company_id=company_id,
+                role="foretagskonto",
+                name="Testbolaget",
+                email=company_email,
+            )
+        )
+        conn.execute(
+            insert(functions.supervisors_table).values(
+                name="Testbolaget",
+                email=company_email,
+                password=functions.hash_password("Foretagskonto123"),
+            )
+        )
+        conn.execute(
+            insert(functions.supervisor_connections_table).values(
+                supervisor_email=functions.hash_value(company_email),
+                user_personnummer=owner_hash,
+            )
+        )
+        conn.execute(
+            insert(functions.supervisor_link_requests_table).values(
+                supervisor_email=company_email, user_personnummer=other_hash
+            )
+        )
+        conn.execute(
+            insert(functions.user_pdfs_table),
+            [
+                {
+                    "filename": filename,
+                    "personnummer": personnummer,
+                    "content": PDF_CONTENT,
+                    "categories": DEFAULT_CATEGORY,
+                    "uploaded_at": uploaded_at,
+                }
+                for filename, personnummer in (
+                    ("aktivt-kopplat-intyg.pdf", owner_hash),
+                    ("vantande-koppling-intyg.pdf", other_hash),
+                )
+            ],
+        )
+    filters = {
+        "company_id": company_id,
+        "uploaded_from": "2026-08-02",
+        "uploaded_to": "2026-08-02",
+    }
+
+    response = admin_client.get(CERTIFICATES_URL, query_string=filters)
+
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    assert "aktivt-kopplat-intyg" in html
+    assert "vantande-koppling-intyg" not in html
+    assert "Inget registrerat utgångsdatum" in html
+
+
+def test_batch_requires_signed_preview_and_exports_selected_safe_values(empty_db, admin_client):
+    _owner_id, owner_hash, first_id = _seed_pdf(empty_db, filename="=3+5.pdf")
+    second_id = functions.store_pdf_blob(
+        owner_hash, "andratest.pdf", PDF_CONTENT, [DEFAULT_CATEGORY]
+    )
+    form = _FormInputs(admin_client.get(CERTIFICATES_URL)).values
+    data = {
+        "csrf_token": form["csrf_token"],
+        "selection_token": form["selection_token"],
+        "operation": "category",
+        "ids": [str(first_id)],
+        "category": ALTERNATIVE_CATEGORY,
+    }
+    forged = admin_client.post(BATCH_URL, data={**data, "ids": ["9999999"]})
+    assert 400 <= forged.status_code < 500
+    preview = admin_client.post(BATCH_URL, data=data)
+    assert preview.status_code == 200
+    assert _pdf_rows(empty_db)[0].categories == DEFAULT_CATEGORY
+    preview_form = _FormInputs(preview).values
+    confirm = {
+        "csrf_token": preview_form["csrf_token"],
+        "batch_token": preview_form["batch_token"],
+        "ids": [str(second_id)],
+        "category": DEFAULT_CATEGORY,
+    }
+    assert admin_client.post(BATCH_URL, data=confirm).status_code == 200
+    first, second = _pdf_rows(empty_db)
+    assert first.categories == ALTERNATIVE_CATEGORY
+    assert second.categories == DEFAULT_CATEGORY
+
+    preview = admin_client.post(BATCH_URL, data={**data, "operation": "export"})
+    assert preview.status_code == 200
+    fields = _FormInputs(preview).values
+    export = admin_client.post(
+        BATCH_URL,
+        data={"csrf_token": fields["csrf_token"], "batch_token": fields["batch_token"]},
+    )
+    assert export.status_code == 200
+    assert export.mimetype == "text/csv"
+    csv_text = export.data.decode("utf-8-sig")
+    rows = list(csv.reader(io.StringIO(csv_text), delimiter=";"))
+    assert len(rows) == 2
+    assert any(value.startswith("'=3+5") for value in rows[1])
+    assert "andratest" not in csv_text
+    assert OWNER_EMAIL not in csv_text
+    assert owner_hash not in csv_text
+
+
+# Copyright (c) Liam Suorsa and Mika Suorsa

@@ -1,0 +1,128 @@
+{% extends 'admin_work_cert_base.html' %}
+{% block title %}{{ certificate.editable_name or certificate.filename }} · Intyg{% endblock %}
+{% block certificate_content %}
+    <header class="work-cert-head">
+        <div>
+            <a href="{{ back_url }}">Tillbaka till intygslistan</a>
+            <h1 class="work-cert-title">{{ certificate.editable_name or certificate.filename }}</h1>
+        </div>
+        <div class="work-cert-actions">
+            <a class="btn" href="{{ url_for('admin_work.certificate_file', pdf_id=certificate.id) }}" target="_blank" rel="noopener" aria-label="Förhandsvisa PDF i en ny flik">Förhandsvisa PDF</a>
+            <a class="btn btn-secondary" href="{{ url_for('admin_work.certificate_file', pdf_id=certificate.id, download=1) }}">Ladda ner PDF</a>
+        </div>
+    </header>
+
+    <div class="work-cert-detail">
+        <section class="work-cert-panel" aria-labelledby="cert-edit-title">
+            <h2 id="cert-edit-title">Redigera uppgifter</h2>
+            <form method="post" class="work-cert-form" data-cert-watch data-cert-pending="Sparar ändringarna …">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="revision" value="{{ revision }}">
+                <input type="hidden" name="return_state" value="{{ return_state }}">
+                {% if errors.get('__all__') or errors.get('revision') %}
+                    <p class="work-cert-error" role="alert">{{ errors.get('__all__') or errors.get('revision') }}</p>
+                {% endif %}
+                {% if errors.get('revision') %}
+                    <a href="{{ url_for('admin_work.certificate_detail', pdf_id=certificate.id, return_state=return_state or none) }}">Läs in de senaste uppgifterna</a>
+                {% endif %}
+                <label class="work-cert-field" for="cert-filename">
+                    Intygsnamn
+                    <input id="cert-filename" name="filename" type="text" value="{{ values.filename or '' }}" maxlength="{{ max_filename_chars|default(120) }}" required
+                           {% if errors.get('filename') %}aria-invalid="true" aria-describedby="cert-filename-error"{% endif %}>
+                    {% if errors.get('filename') %}<span id="cert-filename-error" class="work-cert-error">{{ errors.filename }}</span>{% endif %}
+                </label>
+                <div class="work-cert-fields">
+                    <label class="work-cert-field" for="cert-detail-category">
+                        Kategori
+                        <select id="cert-detail-category" name="category" required
+                                {% if errors.get('category') %}aria-invalid="true" aria-describedby="cert-category-error"{% endif %}>
+                            <option value="">Välj kategori</option>
+                            {% for slug, label in categories.items() %}
+                                <option value="{{ slug }}" {% if values.category == slug %}selected{% endif %}>{{ label }}</option>
+                            {% endfor %}
+                        </select>
+                        {% if errors.get('category') %}<span id="cert-category-error" class="work-cert-error">{{ errors.category }}</span>{% endif %}
+                    </label>
+                    <label class="work-cert-field" for="cert-detail-expiry">
+                        Utgångsdatum
+                        <input id="cert-detail-expiry" name="expires_on" type="date" value="{{ values.expires_on or '' }}" aria-describedby="cert-expiry-hint{% if errors.get('expires_on') %} cert-expiry-error{% endif %}"
+                               {% if errors.get('expires_on') %}aria-invalid="true"{% endif %}>
+                        <small id="cert-expiry-hint">Lämna tomt för att ta bort utgångsdatumet. Framtida påminnelser följer det sparade datumet.</small>
+                        {% if errors.get('expires_on') %}<span id="cert-expiry-error" class="work-cert-error">{{ errors.expires_on }}</span>{% endif %}
+                    </label>
+                </div>
+                <label class="work-cert-field" for="cert-detail-note">
+                    Anteckning som visas för användaren
+                    <textarea id="cert-detail-note" name="note" rows="4" maxlength="{{ max_note_chars|default(300) }}"
+                              {% if errors.get('note') %}aria-invalid="true" aria-describedby="cert-note-error"{% endif %}>{{ values.note or '' }}</textarea>
+                    {% if errors.get('note') %}<span id="cert-note-error" class="work-cert-error">{{ errors.note }}</span>{% endif %}
+                </label>
+                <div class="work-cert-actions">
+                    <button class="btn" type="submit">Spara ändringar</button>
+                    <span class="work-cert-status" data-cert-pending-status role="status"></span>
+                </div>
+            </form>
+        </section>
+
+        <aside class="work-cert-panel" aria-labelledby="cert-facts-title">
+            <h2 id="cert-facts-title">Dokumentuppgifter</h2>
+            <dl>
+                <div>
+                    <dt>Ägare</dt>
+                    <dd>{% if certificate.owner_url %}<a href="{{ certificate.owner_url }}">{{ certificate.owner_name }}</a>
+                    {% else %}{{ certificate.owner_name or 'Ägare saknas' }}{% endif %}</dd>
+                </div>
+                <div>
+                    <dt>Uppladdat</dt>
+                    <dd>{{ certificate.uploaded_label or certificate.uploaded_at or 'Datum saknas' }}</dd>
+                </div>
+                <div>
+                    <dt>Utgångsdatum</dt>
+                    <dd>
+                        {% if certificate.expires_on %}<time datetime="{{ certificate.expires_on }}">{{ certificate.expires_on }}</time>{% endif %}
+                        <span class="work-cert-state">{{ certificate.expiry_label }}</span>
+                    </dd>
+                </div>
+                {% if certificate.original_filename %}
+                    <div>
+                        <dt>Ursprungligt filnamn</dt>
+                        <dd>{{ certificate.original_filename }}</dd>
+                    </div>
+                {% endif %}
+            </dl>
+            {% if related_companies %}
+                <h3>Kopplade företag</h3>
+                <ul>
+                    {% for company in related_companies %}
+                        <li>{% if company.url %}<a href="{{ company.url }}">{{ company.name }}</a>{% else %}{{ company.name }}{% endif %}</li>
+                    {% endfor %}
+                </ul>
+            {% endif %}
+            <a class="btn btn-danger" href="{{ url_for('admin_work.certificate_delete', pdf_id=certificate.id, return_state=return_state or none) }}">Gå till radering</a>
+        </aside>
+    </div>
+
+    <section class="work-cert-panel" aria-labelledby="cert-history-title">
+        <h2 id="cert-history-title">Administrativ historik</h2>
+        {% if history %}
+            <div class="work-cert-table-container" tabindex="0" role="region" aria-label="Intygets historik">
+                <table class="work-cert-table">
+                    <thead><tr><th scope="col">Tid</th><th scope="col">Administratör</th><th scope="col">Händelse</th><th scope="col">Resultat</th></tr></thead>
+                    <tbody>
+                        {% for event in history %}
+                            <tr>
+                                <td>{{ event.created_at }}</td>
+                                <td>{{ event.admin }}</td>
+                                <td>{{ event.action }}{% if event.details %}<br><small>{{ event.details }}</small>{% endif %}</td>
+                                <td>{{ event.result }}</td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        {% else %}
+            <p class="work-cert-help">Det finns inga registrerade administrativa händelser för intyget.</p>
+        {% endif %}
+    </section>
+{% endblock %}
+<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->

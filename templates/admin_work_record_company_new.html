@@ -1,0 +1,28 @@
+{% extends 'admin_work_base.html' %}
+{% from 'admin_work_record_components.html' import banner, field, csrf %}
+{% block title %}Skapa företag{% endblock %}
+{% block content %}
+<header class="admin-heading">
+    <div><a href="{{ url_for('admin_work.companies_list') }}">Tillbaka till företag</a><h1>Skapa företag</h1></div>
+</header>
+{{ banner(error|default(none), error_field|default(none)) }}
+<form class="form-stack" method="post" data-track-changes>
+    {{ csrf(record_csrf) }}
+    {% set data = form|default({}) %}
+    <section class="panel" aria-labelledby="create-company-heading">
+        <h2 id="create-company-heading">Organisation och fakturering</h2>
+        {{ field('name', 'Företagsnamn', data.get('name'), required=true, maximum=200, invalid=error_field == 'name') }}
+        {{ field('orgnr', 'Organisationsnummer', data.get('orgnr'), required=true, maximum=20, invalid=error_field == 'orgnr') }}
+        {{ field('invoice_contact', 'Fakturakontakt', data.get('invoice_contact'), required=true, maximum=500, invalid=error_field == 'invoice_contact') }}
+        {{ field('invoice_address', 'Fakturaadress', data.get('invoice_address'), type='textarea', required=true, maximum=500, invalid=error_field == 'invoice_address') }}
+        {{ field('invoice_reference', 'Fakturareferens', data.get('invoice_reference'), required=true, maximum=500, invalid=error_field == 'invoice_reference') }}
+    </section>
+    <section class="panel" aria-labelledby="create-login-heading">
+        <h2 id="create-login-heading">Företagets första inloggning</h2>
+        {{ field('login_name', 'Kontaktperson', data.get('login_name'), required=true, maximum=200, invalid=error_field == 'login_name') }}
+        {{ field('email', 'E-postadress för inloggning', data.get('email'), type='email', required=true, maximum=254, invalid=error_field == 'email') }}
+    </section>
+    <button class="button" type="submit">Spara företag och inloggning</button>
+</form>
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

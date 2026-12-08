@@ -1,0 +1,1287 @@
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
+from datetime import datetime, timezone
+from typing import Any
+
+from functions.admin_csv import csv_line
+
+from sqlalchemy import (
+    Column,
+    DateTime,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    delete,
+    distinct,
+    func,
+    insert,
+    literal,
+    or_,
+    select,
+    union_all,
+    update,
+)
+from sqlalchemy.engine import Connection, Row
+from sqlalchemy.exc import IntegrityError
+
+from functions.admin import log_admin_action
+from functions.database import (
+    companies_table,
+    company_users_table,
+    get_engine,
+    organization_link_requests_table,
+    pending_supervisors_table,
+    pending_users_table,
+    supervisor_connections_table,
+    supervisor_link_requests_table,
+    supervisor_password_resets_table,
+    supervisors_table,
+    users_table,
+)
+from functions.emails.service import normalize_valid_email
+from functions.hashing import validate_orgnr
+from functions.private_account_lock import lock_private_account_writes
+from functions.supervisors import _email_reference_values, _new_activation_token
+
+
+link_history = Table(
+    "admin_company_link_history",
+    MetaData(),
+    Column("id", Integer, primary_key=True),
+    Column("company_id", Integer, nullable=False, index=True),
+    Column("other_company_id", Integer, index=True),
+    Column("actor_id", Integer, nullable=False),
+    Column("action", String, nullable=False),
+    Column("reason", String, nullable=False),
+    Column("source", String),
+    Column("request_id", Integer),
+    Column("login_id", Integer),
+    Column("target_login_id", Integer),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    sqlite_autoincrement=True,
+)
+
+_INVOICE_FIELDS = {
+    "invoice_address": "Fakturaadress",
+    "invoice_contact": "Fakturakontakt",
+    "invoice_reference": "Fakturareferens",
+}
+_BATCH = 50
+_LINK_APPROVED = "Godkände kopplingsförfrågan"
+_LINK_REJECTED = "Avslog kopplingsförfrågan"
+
+
+class CompanyError(ValueError):
+    def __init__(self, message: str, status: int = 400, field: str | None = None):
+        super().__init__(message)
+        self.status = status
+        self.field = field
+
+
+def migrate(conn: Connection) -> None:
+    link_history.create(conn, checkfirst=True)
+
+
+@contextmanager
+def _write() -> Iterator[Connection]:
+    try:
+        with get_engine().begin() as conn:
+            if conn.dialect.name == "sqlite":
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+            yield conn
+    except IntegrityError:
+        raise CompanyError(
+            "Uppgiften finns redan eller har ändrats. Ladda om sidan.", 409
+        ) from None
+
+
+def _available_references(value: str) -> tuple[str, ...]:
+    try:
+        return _email_reference_values(value)
+    except ValueError:
+        return ()
+
+
+def _stored_address(value: str) -> str | None:
+    try:
+        address = normalize_valid_email(value)
+    except ValueError:
+        return None
+    if len(address) > 254 or address.count("@") != 1:
+        return None
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in address):
+        return None
+    return address
+
+
+def _email(value: str) -> str:
+    address = _stored_address(value)
+    if address is None:
+        raise CompanyError("Ange en giltig e-postadress.", field="email")
+    return address
+
+
+def _field(
+    data: Mapping[str, str], key: str, label: str, *, length: int, required: bool = True
+) -> str:
+    value = data.get(key, "").strip()
+    if required and not value:
+        raise CompanyError(f"Ange {label.lower()}.", field=key)
+    if len(value) > length or "\0" in value:
+        raise CompanyError(f"{label} får innehålla högst {length} tecken.", field=key)
+    return value
+
+
+def _company_values(data: Mapping[str, str], *, require_invoice: bool) -> dict[str, str]:
+    return {
+        "name": _field(data, "name", "Företagsnamn", length=200),
+        **{
+            key: _field(data, key, label, length=500, required=require_invoice)
+            for key, label in _INVOICE_FIELDS.items()
+        },
+    }
+
+
+def _version(row: Row[Any], *columns: str) -> str:
+    values = (row.id, *(row._mapping[column] for column in columns))
+    return hashlib.sha256(repr(values).encode()).hexdigest()
+
+
+def _check_version(row: Row[Any], version: str, *columns: str) -> None:
+    if version != _version(row, *columns):
+        raise CompanyError(
+            "Uppgiften har ändrats. Ladda om sidan och kontrollera uppgifterna.", 409
+        )
+
+
+def _window(page: int, per_page: int) -> tuple[int, int]:
+    limit = min(_BATCH, max(1, per_page))
+    return (max(1, page) - 1) * limit, limit
+
+
+def _find_company_rows(
+    conn: Connection, company_ids: tuple[int, ...], *, lock: bool = False
+) -> dict[int, Row[Any]]:
+    query = select(companies_table).where(companies_table.c.id.in_(company_ids))
+    if lock:
+        query = query.order_by(companies_table.c.id).with_for_update()
+    return {row.id: row for row in conn.execute(query)}
+
+
+def _lock_companies(conn: Connection, *company_ids: int) -> dict[int, Row[Any]]:
+    rows = _find_company_rows(conn, company_ids, lock=True)
+    if len(rows) != len(set(company_ids)):
+        raise CompanyError("Företaget finns inte längre.", 404)
+    return rows
+
+
+def _login_query(company_ids: tuple[int, ...]):
+    return (
+        select(company_users_table)
+        .where(
+            company_users_table.c.company_id.in_(company_ids),
+            company_users_table.c.role == "foretagskonto",
+        )
+        .order_by(company_users_table.c.id)
+    )
+
+
+def _logins(conn: Connection, company_ids: tuple[int, ...]) -> dict[int, list[Row[Any]]]:
+    result: dict[int, list[Row[Any]]] = {company_id: [] for company_id in company_ids}
+    for row in conn.execute(_login_query(company_ids)):
+        result[row.company_id].append(row)
+    return result
+
+
+def _accounts(
+    conn: Connection, references: tuple[str, ...], *, lock: bool = False
+) -> tuple[dict[str, Row[Any]], dict[str, Row[Any]]]:
+    groups: list[dict[str, Row[Any]]] = []
+    for account in (supervisors_table, pending_supervisors_table):
+        query = select(account.c.id, account.c.email, account.c.created_at).where(
+            account.c.email.in_(references)
+        )
+        if lock:
+            query = query.order_by(account.c.id).with_for_update()
+        groups.append({row.email: row for row in conn.execute(query)})
+    return groups[0], groups[1]
+
+
+def _login_details(conn: Connection, all_logins: list[Row[Any]]) -> list[dict[str, Any]]:
+    references = {row.id: _available_references(row.email) for row in all_logins}
+    active, pending = _accounts(
+        conn, tuple({ref for values in references.values() for ref in values})
+    )
+    result = []
+    for row in all_logins:
+        accounts = [active[ref] for ref in references[row.id] if ref in active]
+        waiting = [pending[ref] for ref in references[row.id] if ref in pending]
+        if len(accounts) + len(waiting) > 1:
+            state = "review"
+        else:
+            state = "active" if accounts else "pending" if waiting else "missing"
+        address = _stored_address(row.email)
+        result.append(
+            {
+                "id": row.id,
+                "name": row.name,
+                "email": address,
+                "legacy_email": address is None,
+                "created_at": row.created_at,
+                "activated_at": accounts[0].created_at if state == "active" else None,
+                "updated_at": row.updated_at,
+                "version": _version(row, "updated_at"),
+                "status": state,
+                "application_id": row.created_via_application_id,
+                "supervisor_id": accounts[0].id if state == "active" else None,
+                "pending_supervisor_id": waiting[0].id if state == "pending" else None,
+            }
+        )
+    return result
+
+
+def _company_details(row: Row[Any], logins: list[dict[str, Any]]) -> dict[str, Any]:
+    states = {login["status"] for login in logins}
+    status = next(
+        (state for state in ("review", "active", "pending") if state in states), "missing"
+    )
+    return {
+        **{column.name: row._mapping[column.name] for column in companies_table.c},
+        "version": _version(row, "updated_at"),
+        "status": status,
+        "login_count": len(logins),
+        "billing_missing": [
+            label for key, label in _INVOICE_FIELDS.items() if not (row._mapping[key] or "").strip()
+        ],
+    }
+
+
+def _contains(column, value: str):
+    return func.lower(column).contains(value, autoescape=True)
+
+
+def _company_sort(sort: str):
+    field, descending = {
+        "orgnr": (companies_table.c.orgnr, False),
+        "newest": (companies_table.c.created_at, True),
+        "oldest": (companies_table.c.created_at, False),
+        "name_desc": (func.lower(companies_table.c.name), True),
+    }.get(sort, (func.lower(companies_table.c.name), False))
+    return field, descending
+
+
+def _company_query(q: str, sort: str):
+    query = select(companies_table)
+    if term := q.strip().lower()[:200]:
+        normalized_orgnr = term.replace("-", "").replace(" ", "")
+        login_match = _login_query_for_company().where(
+            or_(
+                _contains(company_users_table.c.name, term),
+                _contains(company_users_table.c.email, term),
+            )
+        )
+        query = query.where(
+            or_(
+                _contains(companies_table.c.name, term),
+                _contains(companies_table.c.orgnr, normalized_orgnr or term),
+                login_match.exists(),
+            )
+        )
+    field, descending = _company_sort(sort)
+    sort_column = field.desc() if descending else field.asc()
+    return query.order_by(sort_column, companies_table.c.id)
+
+
+def _after_position(query, sort: str, boundary):
+    if boundary is None:
+        return query
+    field, descending = _company_sort(sort)
+    position, row_id = boundary
+    after = field < position if descending else field > position
+    return query.where(or_(after, (field == position) & (companies_table.c.id > row_id)))
+
+
+def _login_query_for_company():
+    return select(company_users_table.c.id).where(
+        company_users_table.c.company_id == companies_table.c.id,
+        company_users_table.c.role == "foretagskonto",
+    )
+
+
+def _filtered_company_rows(conn: Connection, rows) -> Iterator[dict[str, Any]]:
+    logins = _logins(conn, tuple(row.id for row in rows))
+    details = _login_details(conn, [login for group in logins.values() for login in group])
+    by_id = {login["id"]: login for login in details}
+    for row in rows:
+        yield _company_details(row, [by_id[login.id] for login in logins[row.id]])
+
+
+def _count(conn: Connection, query) -> int:
+    return int(
+        conn.execute(select(func.count()).select_from(query.order_by(None).subquery())).scalar_one()
+    )
+
+
+def list_companies(
+    *, q: str = "", status: str = "", sort: str = "name", page: int = 1, per_page: int = 25
+) -> tuple[list[dict[str, Any]], int]:
+    offset, limit = _window(page, per_page)
+    query = _company_query(q, sort)
+    with get_engine().connect() as conn:
+        if status not in {"active", "pending", "missing", "review"}:
+            rows = conn.execute(query.offset(offset).limit(limit)).all()
+            return list(_filtered_company_rows(conn, rows)), _count(conn, query)
+        # Older login rows can contain a PBKDF2 reference or an address. Classify them
+        # with the same matcher in bounded batches to avoid losing older accounts.
+        matches = []
+        total = 0
+        sort_field, _ = _company_sort(sort)
+        query = query.add_columns(sort_field.label("page_position"))
+        boundary = None
+        while True:
+            batch = conn.execute(_after_position(query, sort, boundary).limit(_BATCH)).all()
+            for company in _filtered_company_rows(conn, batch):
+                if company["status"] == status:
+                    if offset <= total < offset + limit:
+                        matches.append(company)
+                    total += 1
+            if len(batch) < _BATCH:
+                break
+            boundary = batch[-1].page_position, batch[-1].id
+        return matches, total
+
+
+def _audit(conn: Connection, actor: int, company_id: int, action: str, detail: str) -> None:
+    log_admin_action(
+        str(actor),
+        action,
+        detail,
+        conn=conn,
+        object_type="company",
+        object_id=company_id,
+        actor_account_id=actor,
+    )
+
+
+def _assert_unassigned(
+    conn: Connection, references: tuple[str, ...], *, excluding: int = 0
+) -> None:
+    duplicate = conn.execute(
+        select(company_users_table.c.id)
+        .where(
+            company_users_table.c.role == "foretagskonto",
+            company_users_table.c.email.in_(references),
+            company_users_table.c.id != excluding,
+        )
+        .limit(1)
+    ).first()
+    if duplicate:
+        raise CompanyError(
+            "E-postadressen hör redan till en annan företagsinloggning.", 409, "email"
+        )
+
+
+def _check_unused_identity(conn: Connection, references: tuple[str, ...]) -> None:
+    _assert_unassigned(conn, references)
+    active, pending = _accounts(conn, references, lock=True)
+    if active or pending:
+        raise CompanyError("Det finns redan ett företagskonto för e-postadressen.", 409, "email")
+    for table, field in (
+        (supervisor_connections_table, "supervisor_email"),
+        (supervisor_link_requests_table, "supervisor_email"),
+        (supervisor_password_resets_table, "email"),
+    ):
+        if conn.execute(select(table.c.id).where(table.c[field].in_(references)).limit(1)).first():
+            raise CompanyError(
+                "E-postadressen har kvarvarande företagsreferenser som behöver utredas.",
+                409,
+                "email",
+            )
+
+
+def _create_login(conn: Connection, company_id: int, name: str, address: str) -> int:
+    existing_login = (
+        _login_query((company_id,)).with_only_columns(company_users_table.c.id).limit(1)
+    )
+    if conn.scalar(existing_login) is not None:
+        raise CompanyError(
+            "Företaget har redan en inloggning. Ändra den befintliga inloggningen.", 409
+        )
+    _check_unused_identity(conn, _email_reference_values(address))
+    login_id = conn.execute(
+        insert(company_users_table).values(
+            company_id=company_id, role="foretagskonto", name=name, email=address
+        )
+    ).inserted_primary_key[0]
+    conn.execute(
+        insert(pending_supervisors_table).values(
+            name=name, email=address, activation_token=_new_activation_token()
+        )
+    )
+    return int(login_id)
+
+
+def _touch(conn: Connection, *company_ids: int) -> None:
+    conn.execute(
+        update(companies_table)
+        .where(companies_table.c.id.in_(company_ids))
+        .values(updated_at=datetime.now(timezone.utc))
+    )
+
+
+def create_company(data: Mapping[str, str], *, actor: int) -> int:
+    values = _company_values(data, require_invoice=True)
+    address = _email(data.get("email", ""))
+    login_name = _field(data, "login_name", "Kontaktperson", length=200)
+    try:
+        orgnr = validate_orgnr(data.get("orgnr", ""))
+    except ValueError as exc:
+        raise CompanyError(str(exc), field="orgnr") from None
+    with _write() as conn:
+        if conn.execute(
+            select(companies_table.c.id).where(companies_table.c.orgnr == orgnr)
+        ).first():
+            raise CompanyError(
+                "Organisationen finns redan. Öppna företaget för att hantera inloggningen.",
+                409,
+                "orgnr",
+            )
+        company_id = int(
+            conn.execute(
+                insert(companies_table).values(**values, orgnr=orgnr)
+            ).inserted_primary_key[0]
+        )
+        login_id = _create_login(conn, company_id, login_name, address)
+        _audit(
+            conn,
+            actor,
+            company_id,
+            "Skapade företag",
+            f"Skapade även företagsinloggning {login_id}.",
+        )
+    return company_id
+
+
+def add_login(company_id: int, data: Mapping[str, str], *, actor: int) -> int:
+    name = _field(data, "name", "Kontaktperson", length=200)
+    address = _email(data.get("email", ""))
+    with _write() as conn:
+        _lock_companies(conn, company_id)
+        login_id = _create_login(conn, company_id, name, address)
+        _touch(conn, company_id)
+        _audit(
+            conn,
+            actor,
+            company_id,
+            "Skapade företagsinloggning",
+            f"Företagsinloggning {login_id} väntar på aktivering.",
+        )
+    return login_id
+
+
+def update_company(company_id: int, data: Mapping[str, str], *, actor: int, version: str) -> None:
+    values = _company_values(data, require_invoice=False)
+    with _write() as conn:
+        row = _lock_companies(conn, company_id)[company_id]
+        _check_version(row, version, "updated_at")
+        changes = {
+            key: value for key, value in values.items() if value != (row._mapping[key] or "")
+        }
+        if changes:
+            conn.execute(
+                update(companies_table)
+                .where(companies_table.c.id == company_id)
+                .values(**changes, updated_at=datetime.now(timezone.utc))
+            )
+            labels = {"name": "Företagsnamn", **_INVOICE_FIELDS}
+            _audit(
+                conn,
+                actor,
+                company_id,
+                "Ändrade företagsuppgifter",
+                ", ".join(labels[key] for key in changes),
+            )
+
+
+def _login_row(conn: Connection, company_id: int, login_id: int) -> Row[Any]:
+    row = conn.execute(
+        _login_query((company_id,)).where(company_users_table.c.id == login_id)
+    ).first()
+    if row is None:
+        raise CompanyError("Företagsinloggningen finns inte.", 404)
+    return row
+
+
+def _confirmed_login_email(conn: Connection, row: Row[Any], *, lock: bool = False):
+    refs = _available_references(row.email)
+    if not refs:
+        raise CompanyError("Företagsinloggningens e-postreferens behöver utredas.", 409, "email")
+    active, pending = _one_account(conn, row.id, refs, lock=lock)
+    return refs, active, pending
+
+
+def _one_account(conn: Connection, login_id: int, refs: tuple[str, ...], *, lock: bool):
+    _assert_unassigned(conn, refs, excluding=login_id)
+    active, pending = _accounts(conn, refs, lock=lock)
+    if len(active) + len(pending) != 1:
+        raise CompanyError("Företagsinloggningens identitet behöver utredas.", 409, "email")
+    return active, pending
+
+
+def company_mail_target(
+    company_id: int,
+    login_id: int,
+    kind: str,
+    *,
+    conn: Connection | None = None,
+    version: str | None = None,
+) -> int:
+    with nullcontext(conn) if conn is not None else get_engine().connect() as connection:
+        if conn is not None:
+            _lock_companies(connection, company_id)
+        row = _login_row(connection, company_id, login_id)
+        if version is not None:
+            _check_version(row, version, "updated_at")
+        _, active, pending = _confirmed_login_email(connection, row, lock=conn is not None)
+        if kind in {"activation", "company_activation"}:
+            accounts = pending
+        elif kind in {"reset", "company_reset"}:
+            accounts = active
+        else:
+            raise CompanyError("Välj ett giltigt utskick.")
+        if not accounts:
+            raise CompanyError("Utskicket passar inte inloggningens aktuella status.", 409)
+        if _stored_address(next(iter(accounts))) is None:
+            raise CompanyError(
+                "Komplettera den äldre e-postreferensen innan ett utskick görs.", 409, "email"
+            )
+        return int(next(iter(accounts.values())).id)
+
+
+def update_login(
+    company_id: int, login_id: int, data: Mapping[str, str], *, actor: int, version: str
+) -> None:
+    name = _field(data, "name", "Kontaktperson", length=200)
+    address = _email(data.get("email", ""))
+    with _write() as conn:
+        _lock_companies(conn, company_id)
+        login = _login_row(conn, company_id, login_id)
+        _check_version(login, version, "updated_at")
+        if name == login.name and address == login.email:
+            return
+        new_refs = _email_reference_values(address)
+        if _stored_address(login.email) is None:
+            if login.email not in new_refs:
+                raise CompanyError(
+                    "E-postadressen måste motsvara den äldre referensen.", 409, "email"
+                )
+            # The supplied address establishes both representations of the same identity.
+            refs = new_refs
+            active, pending = _one_account(conn, login.id, refs, lock=True)
+        else:
+            refs, active, pending = _confirmed_login_email(conn, login, lock=True)
+        if address != login.email:
+            extra_refs = tuple(ref for ref in new_refs if ref not in refs)
+            if extra_refs:
+                _check_unused_identity(conn, extra_refs)
+            _assert_unassigned(conn, new_refs, excluding=login.id)
+
+            for table, field in (
+                (supervisor_connections_table, "supervisor_email"),
+                (supervisor_link_requests_table, "supervisor_email"),
+                (organization_link_requests_table, "handled_by_supervisor_email"),
+            ):
+                conn.execute(update(table).where(table.c[field].in_(refs)).values({field: address}))
+            conn.execute(
+                delete(supervisor_password_resets_table).where(
+                    supervisor_password_resets_table.c.email.in_(refs)
+                )
+            )
+
+        if active:
+            conn.execute(
+                update(supervisors_table)
+                .where(supervisors_table.c.email.in_(refs))
+                .values(name=name, email=address)
+            )
+        if pending:
+            values = {"name": name, "email": address}
+            if address != login.email:
+                values["activation_token"] = _new_activation_token()
+            conn.execute(
+                update(pending_supervisors_table)
+                .where(pending_supervisors_table.c.email.in_(refs))
+                .values(**values)
+            )
+        conn.execute(
+            update(company_users_table)
+            .where(company_users_table.c.id == login_id)
+            .values(name=name, email=address, updated_at=datetime.now(timezone.utc))
+        )
+        _touch(conn, company_id)
+        changed = "Kontaktperson och e-postadress" if address != login.email else "Kontaktperson"
+        _audit(
+            conn,
+            actor,
+            company_id,
+            "Ändrade företagsinloggning",
+            f"{changed} för inloggning {login_id}.",
+        )
+
+
+def _references_for_logins(logins: list[Row[Any]]) -> dict[str, Row[Any]]:
+    return {
+        ref: row for row in logins for ref in (_available_references(row.email) or (row.email,))
+    }
+
+
+def _related_people(query, subject, name=None):
+    fallback = name if name is not None else literal(None)
+    return (
+        query.add_columns(
+            users_table.c.id.label("user_id"),
+            pending_users_table.c.id.label("pending_id"),
+            func.coalesce(users_table.c.username, pending_users_table.c.username, fallback).label(
+                "user_name"
+            ),
+        )
+        .outerjoin(users_table, users_table.c.personnummer == subject)
+        .outerjoin(pending_users_table, pending_users_table.c.personnummer == subject)
+    )
+
+
+def _profile_connection(row: Row[Any], by_reference: dict[str, Row[Any]]) -> dict[str, Any]:
+    login = by_reference[row.supervisor_email]
+    return {
+        "id": row.id,
+        "version": _version(row, "created_at", "user_personnummer", "supervisor_email"),
+        "user_id": row.user_id,
+        "pending_id": row.pending_id,
+        "user_name": row.user_name,
+        "login_id": login.id,
+        "login_name": login.name,
+        "created_at": row.created_at,
+    }
+
+
+def _connection_details(
+    conn: Connection, references: dict[str, Row[Any]], page: int, per_page: int
+) -> tuple[list[dict[str, Any]], int]:
+    offset, limit = _window(page, per_page)
+    table = supervisor_connections_table
+    conditions = table.c.supervisor_email.in_(tuple(references))
+    query = (
+        _related_people(
+            select(
+                table.c.id, table.c.supervisor_email, table.c.user_personnummer, table.c.created_at
+            ).select_from(table),
+            table.c.user_personnummer,
+        )
+        .where(conditions)
+        .order_by(table.c.created_at.desc(), table.c.id.desc())
+    )
+    rows = conn.execute(query.offset(offset).limit(limit))
+    return [_profile_connection(row, references) for row in rows], _count(
+        conn, select(table.c.id).where(conditions)
+    )
+
+
+def _request_details(
+    conn: Connection,
+    company_id: int,
+    orgnr: str,
+    references: dict[str, Row[Any]],
+    page: int,
+    per_page: int,
+) -> tuple[list[dict[str, Any]], int]:
+    offset, limit = _window(page, per_page)
+    person = organization_link_requests_table
+    company = supervisor_link_requests_table
+    requested_by_person = _related_people(
+        select(
+            literal("person").label("source"),
+            person.c.id,
+            person.c.status,
+            person.c.created_at,
+            person.c.handled_at,
+            person.c.handled_by_supervisor_email.label("reference"),
+        ).select_from(person),
+        person.c.user_personnummer,
+        person.c.user_name,
+    ).where(person.c.orgnr_normalized == orgnr)
+    requested_by_company = _related_people(
+        select(
+            literal("company").label("source"),
+            company.c.id,
+            literal("pending").label("status"),
+            company.c.created_at,
+            literal(None).label("handled_at"),
+            company.c.supervisor_email.label("reference"),
+        ).select_from(company),
+        company.c.user_personnummer,
+    ).where(company.c.supervisor_email.in_(tuple(references)))
+    combined = union_all(requested_by_person, requested_by_company).subquery()
+    query = select(combined).order_by(
+        (combined.c.status == "pending").desc(),
+        combined.c.created_at.desc(),
+        combined.c.source,
+        combined.c.id.desc(),
+    )
+    rows = conn.execute(query.offset(offset).limit(limit)).all()
+    decided_ids = {
+        row.id for row in rows if row.source == "person" and row.handled_at and not row.reference
+    }
+    admin_events = {}
+    if decided_ids:
+        events = conn.execute(
+            select(
+                link_history.c.request_id,
+                link_history.c.created_at,
+                link_history.c.login_id,
+                link_history.c.actor_id,
+            ).where(
+                link_history.c.company_id == company_id,
+                link_history.c.source == "person",
+                link_history.c.request_id.in_(decided_ids),
+            )
+        )
+        admin_events = {(event.request_id, event.created_at): event for event in events}
+    logins_by_id = {login.id: login for login in references.values()}
+    result = []
+    for row in rows:
+        login = references.get(row.reference)
+        handled_by = login.name if login and row.handled_at else None
+        admin_event = admin_events.get((row.id, row.handled_at)) if row.source == "person" else None
+        if admin_event is not None:
+            login = logins_by_id.get(admin_event.login_id)
+            handled_by = f"Administratör {admin_event.actor_id}"
+        details = {key: value for key, value in row._mapping.items() if key != "reference"}
+        details.update(
+            login_id=login.id if login else None,
+            login_name=login.name if login else None,
+            handled_by=handled_by,
+        )
+        result.append(details)
+    return result, _count(conn, query)
+
+
+def get_company(
+    company_id: int, *, people_page: int = 1, requests_page: int = 1, per_page: int = 25
+) -> dict[str, Any] | None:
+    with get_engine().connect() as conn:
+        row = _find_company_rows(conn, (company_id,)).get(company_id)
+        if row is None:
+            return None
+        login_rows = _logins(conn, (company_id,))[company_id]
+        logins = _login_details(conn, login_rows)
+        references = _references_for_logins(login_rows)
+        connections, connection_total = _connection_details(conn, references, people_page, per_page)
+        requests, request_total = _request_details(
+            conn, company_id, row.orgnr, references, requests_page, per_page
+        )
+        history = (
+            conn.execute(
+                select(link_history, link_history.c.actor_id.label("actor"))
+                .where(
+                    or_(
+                        link_history.c.company_id == company_id,
+                        link_history.c.other_company_id == company_id,
+                    )
+                )
+                .order_by(link_history.c.created_at.desc(), link_history.c.id.desc())
+                .limit(_BATCH)
+            )
+            .mappings()
+            .all()
+        )
+        return {
+            **_company_details(row, logins),
+            "logins": logins,
+            "connections": connections,
+            "connection_total": connection_total,
+            "requests": requests,
+            "request_total": request_total,
+            "link_history": history,
+        }
+
+
+def _event(
+    conn: Connection,
+    actor: int,
+    company_id: int,
+    action: str,
+    reason: str,
+    *,
+    other_company_id: int | None = None,
+    login_id: int | None = None,
+    target_login_id: int | None = None,
+    source: str | None = None,
+    request_id: int | None = None,
+    created_at: datetime | None = None,
+) -> None:
+    event_id = conn.execute(
+        insert(link_history).values(
+            company_id=company_id,
+            other_company_id=other_company_id,
+            login_id=login_id,
+            target_login_id=target_login_id,
+            actor_id=actor,
+            action=action,
+            reason=reason,
+            source=source,
+            request_id=request_id,
+            created_at=created_at or datetime.now(timezone.utc),
+        )
+    ).inserted_primary_key[0]
+    _audit(conn, actor, company_id, action, f"Kopplingshändelse {event_id}.")
+    if other_company_id is not None and other_company_id != company_id:
+        _audit(conn, actor, other_company_id, action, f"Kopplingshändelse {event_id}.")
+
+
+def _reason(text: str) -> str:
+    return _field({"reason": text}, "reason", "Motivering", length=500)
+
+
+def _active_login(
+    conn: Connection, company_id: int, login_id: int | None
+) -> tuple[Row[Any], str, tuple[str, ...]]:
+    if login_id is None:
+        logins = _logins(conn, (company_id,))[company_id]
+        active = [
+            login["id"] for login in _login_details(conn, logins) if login["status"] == "active"
+        ]
+        if len(active) != 1:
+            raise CompanyError("Välj vilken aktiv företagsinloggning som ska få åtkomst.", 409)
+        login_id = active[0]
+    login = _login_row(conn, company_id, login_id)
+    refs, active_rows, _ = _confirmed_login_email(conn, login, lock=True)
+    if not active_rows:
+        raise CompanyError("Företagsinloggningen måste vara aktiv för att få åtkomst.", 409)
+    return login, next(iter(active_rows)), refs
+
+
+def _person_by_hash(conn: Connection, personnummer: str) -> bool:
+    lock_private_account_writes(conn, personnummer)
+    for users in (users_table, pending_users_table):
+        query = select(users.c.id).where(users.c.personnummer == personnummer).with_for_update()
+        if conn.execute(query).first() is not None:
+            return True
+    return False
+
+
+def _create_connection(
+    conn: Connection,
+    reference: str,
+    references: tuple[str, ...],
+    personnummer: str,
+    *,
+    allow_existing: bool = False,
+) -> None:
+    table = supervisor_connections_table
+    exists = conn.execute(
+        select(table.c.id)
+        .where(table.c.supervisor_email.in_(references), table.c.user_personnummer == personnummer)
+        .limit(1)
+    ).first()
+    if exists:
+        if not allow_existing:
+            raise CompanyError(
+                "Det finns redan en koppling till den valda företagsinloggningen.", 409
+            )
+        return
+    conn.execute(
+        insert(table).values(
+            supervisor_email=reference,
+            user_personnummer=personnummer,
+            created_at=datetime.now(timezone.utc),
+        )
+    )
+
+
+def change_connection(
+    company_id: int,
+    *,
+    actor: int,
+    reason: str,
+    operation: str,
+    person_id: int | None = None,
+    connection_id: int | None = None,
+    target_company_id: int | None = None,
+    target_login_id: int | None = None,
+    connection_version: str | None = None,
+) -> None:
+    reason = _reason(reason)
+    if operation not in {"add", "move", "remove"}:
+        raise CompanyError("Välj en giltig kopplingsåtgärd.")
+    if operation == "move" and target_company_id is None:
+        raise CompanyError("Välj ett mottagande företag.")
+    target = (
+        target_company_id if operation == "move" and target_company_id is not None else company_id
+    )
+    with _write() as conn:
+        _lock_companies(conn, company_id, target)
+        connection = None
+        origin_login = None
+        table = supervisor_connections_table
+        if operation == "add":
+            person_query = select(users_table.c.personnummer).where(users_table.c.id == person_id)
+            person = conn.execute(person_query).first()
+            if person is None:
+                raise CompanyError("Välj ett aktivt privatkonto.", 404, "person_id")
+            personnummer = person.personnummer
+            lock_private_account_writes(conn, personnummer)
+            if conn.execute(person_query.with_for_update()).scalar() != personnummer:
+                raise CompanyError("Privatkontot har ändrats. Ladda om sidan.", 409)
+        else:
+            logins = _references_for_logins(_logins(conn, (company_id,))[company_id])
+            connection_query = select(table).where(
+                table.c.id == connection_id, table.c.supervisor_email.in_(tuple(logins))
+            )
+            stored = conn.execute(connection_query).first()
+            if stored is None:
+                raise CompanyError("Kopplingen har ändrats eller tagits bort. Ladda om sidan.", 409)
+            lock_private_account_writes(conn, stored.user_personnummer)
+            connection = conn.execute(connection_query.with_for_update()).first()
+            if connection is None:
+                raise CompanyError("Kopplingen har ändrats eller tagits bort. Ladda om sidan.", 409)
+            if connection.user_personnummer != stored.user_personnummer:
+                raise CompanyError("Kopplingen har ändrats. Ladda om sidan.", 409)
+            origin_login = logins[connection.supervisor_email]
+            _assert_unassigned(
+                conn, _available_references(origin_login.email), excluding=origin_login.id
+            )
+            if connection_version is not None:
+                _check_version(
+                    connection,
+                    connection_version,
+                    "created_at",
+                    "user_personnummer",
+                    "supervisor_email",
+                )
+            personnummer = connection.user_personnummer
+
+        login = None
+        if operation != "remove":
+            if not _person_by_hash(conn, personnummer):
+                raise CompanyError("Privatkontot finns inte längre.", 409)
+            login, login_reference, refs = _active_login(conn, target, target_login_id)
+            if origin_login is not None and login.id == origin_login.id:
+                raise CompanyError("Välj en annan företagsinloggning.")
+            conn.execute(
+                delete(supervisor_link_requests_table).where(
+                    supervisor_link_requests_table.c.supervisor_email.in_(refs),
+                    supervisor_link_requests_table.c.user_personnummer == personnummer,
+                )
+            )
+            _create_connection(conn, login_reference, refs, personnummer)
+        if connection is not None:
+            deleted = conn.execute(delete(table).where(table.c.id == connection.id))
+            if deleted.rowcount != 1:
+                raise CompanyError("Kopplingen har redan ändrats. Ladda om sidan.", 409)
+        action = {
+            "add": "Gav företaget åtkomst",
+            "move": "Flyttade företagsåtkomst",
+            "remove": "Tog bort företagsåtkomst",
+        }[operation]
+        _event(
+            conn,
+            actor,
+            company_id,
+            action,
+            reason,
+            other_company_id=target if operation == "move" else None,
+            login_id=origin_login.id if origin_login else None,
+            target_login_id=login.id if login else None,
+        )
+        _touch(conn, company_id, target)
+
+
+def resolve_request(
+    company_id: int,
+    source: str,
+    request_id: int,
+    *,
+    actor: int,
+    decision: str,
+    reason: str,
+    login_id: int | None = None,
+    queue_mail: Callable[..., int | None] | None = None,
+) -> int | None:
+    reason = _reason(reason)
+    if source not in {"company", "person"} or decision not in {"approve", "reject"}:
+        raise CompanyError("Välj ett giltigt beslut för kopplingsförfrågan.")
+    with _write() as conn:
+        company = _lock_companies(conn, company_id)[company_id]
+        logins = _references_for_logins(_logins(conn, (company_id,))[company_id])
+        table = (
+            organization_link_requests_table
+            if source == "person"
+            else supervisor_link_requests_table
+        )
+        request_conditions = (
+            table.c.orgnr_normalized == company.orgnr
+            if source == "person"
+            else table.c.supervisor_email.in_(tuple(logins))
+        )
+        query = select(table).where(table.c.id == request_id, request_conditions)
+        row = conn.execute(query).first()
+        if row is None:
+            handled = conn.execute(
+                select(link_history.c.id)
+                .where(
+                    link_history.c.company_id == company_id,
+                    link_history.c.source == source,
+                    link_history.c.request_id == request_id,
+                )
+                .limit(1)
+            ).first()
+            if handled:
+                raise CompanyError("Förfrågan har redan handlagts. Ladda om sidan.", 409)
+            raise CompanyError("Förfrågan finns inte längre för företaget.", 404)
+        if source == "person" and row.status != "pending":
+            raise CompanyError("Förfrågan har redan handlagts. Ladda om sidan.", 409)
+        if source == "company":
+            login_id = logins[row.supervisor_email].id
+        if decision == "approve":
+            if not _person_by_hash(conn, row.user_personnummer):
+                raise CompanyError("Privatkontot finns inte längre.", 409)
+            login, login_reference, refs = _active_login(conn, company_id, login_id)
+            login_id = login.id
+        handled_at = datetime.now(timezone.utc)
+        if source == "person":
+            result = conn.execute(
+                update(table)
+                .where(table.c.id == request_id, request_conditions, table.c.status == "pending")
+                .values(
+                    status="approved" if decision == "approve" else "rejected",
+                    handled_at=handled_at,
+                    handled_by_supervisor_email=None,
+                )
+            )
+        else:
+            result = conn.execute(delete(table).where(table.c.id == request_id, request_conditions))
+        if result.rowcount != 1:
+            raise CompanyError("Förfrågan har redan handlagts. Ladda om sidan.", 409)
+        if decision == "approve":
+            _create_connection(
+                conn, login_reference, refs, row.user_personnummer, allow_existing=True
+            )
+        action = _LINK_APPROVED if decision == "approve" else _LINK_REJECTED
+        _event(
+            conn,
+            actor,
+            company_id,
+            action,
+            reason,
+            login_id=login_id,
+            source=source,
+            request_id=request_id,
+            created_at=handled_at,
+        )
+        _touch(conn, company_id)
+        if source == "person" and queue_mail is not None:
+            return queue_mail(conn, request_id, approved=decision == "approve")
+    return None
+
+
+def _delete_login_data(conn: Connection, logins: list[Row[Any]]) -> None:
+    references = tuple(_references_for_logins(logins))
+    for login in logins:
+        refs = _available_references(login.email) or (login.email,)
+        _assert_unassigned(conn, refs, excluding=login.id)
+    _accounts(conn, references, lock=True)
+    for table, field in (
+        (supervisor_connections_table, "supervisor_email"),
+        (supervisor_link_requests_table, "supervisor_email"),
+        (supervisor_password_resets_table, "email"),
+        (pending_supervisors_table, "email"),
+        (supervisors_table, "email"),
+    ):
+        conn.execute(delete(table).where(table.c[field].in_(references)))
+    login_ids = [login.id for login in logins]
+    conn.execute(delete(company_users_table).where(company_users_table.c.id.in_(login_ids)))
+
+
+def delete_login(company_id: int, login_id: int, *, actor: int, version: str) -> None:
+    with _write() as conn:
+        company = _lock_companies(conn, company_id)[company_id]
+        login = _login_row(conn, company_id, login_id)
+        _check_version(login, version, "updated_at")
+        _delete_login_data(conn, [login])
+        requests = organization_link_requests_table
+        references = tuple(_references_for_logins([login]))
+        conn.execute(
+            update(requests)
+            .where(
+                requests.c.orgnr_normalized == company.orgnr,
+                requests.c.handled_by_supervisor_email.in_(references),
+            )
+            .values(handled_by_supervisor_email=None)
+        )
+        _touch(conn, company_id)
+        _audit(
+            conn,
+            actor,
+            company_id,
+            "Raderade företagsinloggning",
+            f"Tog bort inloggning {login_id} och dess åtkomst.",
+        )
+
+
+def delete_company(company_id: int, *, actor: int, version: str) -> None:
+    from services.admin_work_people import delete_company_notes
+
+    with _write() as conn:
+        row = _lock_companies(conn, company_id)[company_id]
+        _check_version(row, version, "updated_at")
+        _delete_login_data(conn, _logins(conn, (company_id,))[company_id])
+        requests = organization_link_requests_table
+        conn.execute(delete(requests).where(requests.c.orgnr_normalized == row.orgnr))
+        delete_company_notes(conn, company_id)
+        conn.execute(
+            delete(link_history).where(
+                or_(
+                    link_history.c.company_id == company_id,
+                    link_history.c.other_company_id == company_id,
+                )
+            )
+        )
+        conn.execute(delete(companies_table).where(companies_table.c.id == company_id))
+        _audit(
+            conn,
+            actor,
+            company_id,
+            "Raderade företag",
+            "Tog bort företagsinloggningar, kopplingar och kopplingsförfrågningar.",
+        )
+
+
+def _billing_query(q: str, missing_only: bool, sort: str):
+    query = _company_query(q, sort).where(_login_query_for_company().exists())
+    if missing_only:
+        query = query.where(
+            or_(
+                *(
+                    func.trim(func.coalesce(companies_table.c[field], "")) == ""
+                    for field in _INVOICE_FIELDS
+                )
+            )
+        )
+    return query
+
+
+def _billing_rows(conn: Connection, rows) -> list[dict[str, Any]]:
+    if not rows:
+        return []
+    logins = _logins(conn, tuple(row.id for row in rows))
+    relations = supervisor_connections_table
+    counts = union_all(
+        *(
+            select(
+                literal(row.id).label("company_id"),
+                func.count(distinct(relations.c.user_personnummer)).label("people"),
+            ).where(relations.c.supervisor_email.in_(tuple(_references_for_logins(logins[row.id]))))
+            for row in rows
+        )
+    )
+    counts_by_company = {row.company_id: row.people for row in conn.execute(counts)}
+    result = []
+    for row in rows:
+        company = _company_details(row, [])
+        company.update(
+            foretagskonto_count=len(logins[row.id]), user_count=counts_by_company[row.id]
+        )
+        result.append(company)
+    return result
+
+
+def list_billing(
+    *,
+    q: str = "",
+    missing_only: bool = False,
+    sort: str = "name",
+    page: int = 1,
+    per_page: int = 25,
+) -> tuple[list[dict[str, Any]], int]:
+    query = _billing_query(q, missing_only, sort)
+    offset, limit = _window(page, per_page)
+    with get_engine().connect() as conn:
+        rows = conn.execute(query.offset(offset).limit(limit)).all()
+        return _billing_rows(conn, rows), _count(conn, query)
+
+
+def get_billing_people(
+    company_id: int, *, page: int = 1, per_page: int = 25
+) -> tuple[list[dict[str, Any]], int]:
+    offset, limit = _window(page, per_page)
+    relations = supervisor_connections_table
+    with get_engine().connect() as conn:
+        if not _find_company_rows(conn, (company_id,)):
+            raise CompanyError("Företaget finns inte.", 404)
+        references = tuple(_references_for_logins(_logins(conn, (company_id,))[company_id]))
+        participants = (
+            select(
+                relations.c.user_personnummer,
+                func.count(relations.c.id).label("connection_count"),
+                func.min(relations.c.created_at).label("created_at"),
+                func.min(relations.c.id).label("order_id"),
+            )
+            .where(relations.c.supervisor_email.in_(references))
+            .group_by(relations.c.user_personnummer)
+            .subquery()
+        )
+        query = _related_people(
+            select(participants.c.connection_count, participants.c.created_at).select_from(
+                participants
+            ),
+            participants.c.user_personnummer,
+        ).order_by(participants.c.order_id)
+        rows = conn.execute(query.offset(offset).limit(limit)).mappings()
+        return [dict(row) for row in rows], _count(conn, select(participants.c.order_id))
+
+
+def billing_csv(*, q: str = "", missing_only: bool = False, sort: str = "name") -> Iterator[str]:
+    date = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    yield "\ufeff" + csv_line(
+        (
+            "Företagsnamn",
+            "Organisationsnummer",
+            "Fakturakontakt",
+            "Fakturaadress",
+            "Fakturareferens",
+            "Anslutna personer",
+            "Saknade uppgifter",
+            "Export påbörjad (UTC)",
+        )
+    )
+    sort_field, _ = _company_sort(sort)
+    query = _billing_query(q, missing_only, sort).add_columns(sort_field.label("csv_position"))
+    boundary = None
+    while True:
+        batch = _after_position(query, sort, boundary)
+        with get_engine().connect() as conn:
+            rows = conn.execute(batch.limit(_BATCH)).all()
+            result = _billing_rows(conn, rows)
+        for company in result:
+            yield csv_line(
+                (
+                    company["name"],
+                    company["orgnr"],
+                    company["invoice_contact"],
+                    company["invoice_address"],
+                    company["invoice_reference"],
+                    company["user_count"],
+                    ", ".join(company["billing_missing"]),
+                    date,
+                )
+            )
+        if len(rows) < _BATCH:
+            break
+        boundary = rows[-1].csv_position, rows[-1].id
+
+
+# Copyright (c) Liam Suorsa and Mika Suorsa

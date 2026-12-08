@@ -1,0 +1,275 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+import pytest
+from sqlalchemy import Column, Integer, MetaData, String, Table, func, insert, select, update
+
+from functions.applications import ApplicationAlreadyDecided, create_application_request
+from functions.database import (
+    application_requests_table,
+    companies_table,
+    company_users_table,
+    pending_supervisors_table,
+)
+from services import admin_work_applications as applications
+
+
+_REVIEWER = {"actor_id": 41, "actor_name": "Testhandläggare"}
+
+
+def _create_application(email="foretag@example.com", orgnr="556677-8899"):
+    return create_application_request(
+        account_type="foretagskonto",
+        name="Kontaktperson",
+        email=email,
+        orgnr=orgnr,
+        company_name="Testbolag %",
+        comment=None,
+        invoice_address="Testgatan 1",
+        invoice_contact="Ekonomiansvarig",
+        invoice_reference="Referens",
+    )
+
+
+@pytest.fixture
+def audit_calls(monkeypatch):
+    calls = []
+
+    def _record(admin, action, details, **context):
+        assert context["conn"].in_transaction()
+        calls.append((admin, action, details, context))
+
+    monkeypatch.setattr(applications, "log_admin_action", _record)
+    return calls
+
+
+def test_approval_is_separate_from_delivery_and_has_current_contact(empty_db, audit_calls):
+    application_id = _create_application()
+    queued = []
+
+    def _queue(conn, kind, object_id):
+        assert conn.in_transaction()
+        queued.append((kind, object_id))
+        return "mail-job-id"
+
+    result = applications.decide_application(
+        application_id, "approved", "Granskad", queue_mail=_queue, **_REVIEWER
+    )
+    assert result == {"status": "approved", "mail_id": "mail-job-id"}
+    assert queued == [("company_activation", application_id)]
+
+    with pytest.raises(ApplicationAlreadyDecided):
+        applications.decide_application(
+            application_id, "rejected", "Ett annat beslut", queue_mail=_queue, **_REVIEWER
+        )
+    assert len(queued) == len(audit_calls) == 1
+    assert audit_calls[0][0] == _REVIEWER["actor_name"]
+    assert audit_calls[0][3]["actor_account_id"] == _REVIEWER["actor_id"]
+    assert audit_calls[0][3]["object_id"] == application_id
+    assert "Granskad" not in audit_calls[0][2]
+
+    record = applications.get_application(application_id)
+    assert record["status"] == "approved"
+    assert record["activation_status"] == "pending"
+    assert record["decision_reason"] == "Granskad"
+    assert record["reviewed_by"] == _REVIEWER["actor_name"]
+    assert record["reviewed_at"] is not None
+    assert record["company_id"] is not None
+    assert "personnummer_hash" not in record
+
+    with empty_db.begin() as conn:
+        conn.execute(
+            update(company_users_table)
+            .where(company_users_table.c.id == record["company_user_id"])
+            .values(email="ny@example.com")
+        )
+        conn.execute(
+            update(pending_supervisors_table)
+            .where(pending_supervisors_table.c.email == "foretag@example.com")
+            .values(email="ny@example.com")
+        )
+    updated = applications.get_application(application_id)
+    assert updated["account_email"] == "ny@example.com"
+    assert updated["email"] == "foretag@example.com"
+    assert updated["company_user_id"] == record["company_user_id"]
+
+
+def test_failure_to_queue_rolls_back_approval_and_company(empty_db, audit_calls):
+    application_id = _create_application()
+
+    def _queue(conn, kind, object_id):
+        assert conn.scalar(select(application_requests_table.c.status)) == "approved"
+        raise RuntimeError("Testkö otillgänglig")
+
+    with pytest.raises(RuntimeError, match="Testkö otillgänglig"):
+        applications.decide_application(
+            application_id, "approved", "", queue_mail=_queue, **_REVIEWER
+        )
+
+    assert not audit_calls
+    assert applications.get_application(application_id)["status"] == "pending"
+    with empty_db.connect() as conn:
+        for table in (companies_table, company_users_table, pending_supervisors_table):
+            assert conn.scalar(select(func.count()).select_from(table)) == 0
+
+
+def test_approval_preserves_existing_organization_details(empty_db, audit_calls):
+    with empty_db.begin() as conn:
+        company_id = conn.execute(
+            insert(companies_table).values(
+                orgnr="5566778899",
+                name="Registrerat företagsnamn",
+                invoice_reference="Befintlig referens",
+            )
+        ).inserted_primary_key[0]
+    application_id = _create_application()
+    assert applications.get_application(application_id)["warnings"] == [
+        "Organisationen finns i registret. Granska de sparade organisationsuppgifterna före beslut."
+    ]
+
+    applications.decide_application(application_id, "approved", "", **_REVIEWER)
+
+    record = applications.get_application(application_id)
+    assert record["company_id"] == company_id
+    with empty_db.connect() as conn:
+        company = conn.execute(
+            select(companies_table).where(companies_table.c.id == company_id)
+        ).one()
+    assert company.name == "Registrerat företagsnamn"
+    assert company.invoice_reference == "Befintlig referens"
+
+
+def test_simultaneous_decisions_are_serialized(empty_db, audit_calls):
+    application_id = _create_application()
+    ready = Barrier(2, timeout=5)
+
+    def _decide(decision):
+        ready.wait()
+        try:
+            return applications.decide_application(
+                application_id, decision, "Kontrollerad", **_REVIEWER
+            )["status"]
+        except ApplicationAlreadyDecided:
+            return "already_decided"
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        approved = executor.submit(_decide, "approved")
+        rejected = executor.submit(_decide, "rejected")
+    outcomes = {approved.result(), rejected.result()}
+    status = applications.get_application(application_id)["status"]
+    assert outcomes == {status, "already_decided"}
+    assert status in {"approved", "rejected"}
+    assert len(audit_calls) == 1
+    with empty_db.connect() as conn:
+        company_count = conn.scalar(select(func.count()).select_from(companies_table))
+        user_count = conn.scalar(select(func.count()).select_from(company_users_table))
+    assert company_count == user_count == int(status == "approved")
+
+
+def test_incomplete_legacy_application_can_only_be_rejected(empty_db, audit_calls):
+    with empty_db.begin() as conn:
+        application_id = conn.execute(
+            insert(application_requests_table).values(
+                account_type="standard",
+                name="Äldre sökande",
+                email="aldre@example.com",
+                company_name="",
+                orgnr_normalized="",
+            )
+        ).inserted_primary_key[0]
+
+    record = applications.get_application(application_id)
+    assert record["blockers"] == ["Personnummer saknas i den äldre ansökan."]
+    with pytest.raises(ValueError, match="saknar personnummer"):
+        applications.decide_application(application_id, "approved", "", **_REVIEWER)
+    with pytest.raises(ValueError, match="motivering"):
+        applications.decide_application(application_id, "rejected", " ", **_REVIEWER)
+
+    result = applications.decide_application(
+        application_id, "rejected", "Underlag saknas", **_REVIEWER
+    )
+    assert result["status"] == "rejected"
+    saved = applications.get_application(application_id)
+    assert saved["decision_reason"] == "Underlag saknas"
+    assert saved["activation_status"] is None
+
+
+def test_search_escapes_wildcards_and_paginates(empty_db):
+    application_id = _create_application()
+    with empty_db.begin() as conn:
+        conn.execute(
+            insert(application_requests_table).values(
+                account_type="standard",
+                name="Äldre sökande",
+                email="aldre@example.com",
+                company_name="",
+                orgnr_normalized="",
+            )
+        )
+
+    matches, count = applications.list_applications(query="%")
+    assert count == 1
+    assert [item["id"] for item in matches] == [application_id]
+    matches, count = applications.list_applications(
+        query="556677-8899", status="pending", account_type="foretagskonto"
+    )
+    assert count == 1
+    assert matches[0]["id"] == application_id
+    matches, count = applications.list_applications(per_page=1, page=2)
+    assert count == 2
+    assert [item["id"] for item in matches] == [application_id]
+
+
+def test_list_and_detail_show_decision_mail_state(empty_db, audit_calls):
+    application_id = _create_application()
+    applications.decide_application(application_id, "approved", "", **_REVIEWER)
+    deliveries = Table(
+        "mail_deliveries",
+        MetaData(),
+        Column("id", Integer, primary_key=True),
+        Column("kind", String, nullable=False),
+        Column("object_id", Integer, nullable=False, index=True),
+        Column("state", String, nullable=False),
+    )
+    with empty_db.begin() as conn:
+        deliveries.create(conn)
+        conn.execute(
+            insert(deliveries),
+            [
+                {
+                    "id": 1,
+                    "kind": "application_company_activation",
+                    "object_id": application_id,
+                    "state": "failed",
+                },
+                {
+                    "id": 2,
+                    "kind": "application_company_activation",
+                    "object_id": application_id,
+                    "state": "accepted",
+                },
+                {
+                    "id": 3,
+                    "kind": "application_received",
+                    "object_id": application_id,
+                    "state": "failed",
+                },
+                {
+                    "id": 4,
+                    "kind": "application_rejected",
+                    "object_id": application_id,
+                    "state": "failed",
+                },
+            ],
+        )
+
+    record = applications.get_application(application_id, mail_deliveries=deliveries)
+    assert record["mail_status"] == "accepted"
+    assert record["mail_id"] == 2
+    records, count = applications.list_applications(mail_deliveries=deliveries)
+    assert count == len(records) == 1
+    assert records[0]["mail_status"] == "accepted"
+    assert records[0]["mail_id"] == 2
+
+
+# Copyright (c) Liam Suorsa and Mika Suorsa

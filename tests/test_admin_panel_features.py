@@ -1,21 +1,64 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
 import json
+import re
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 import app
 import functions
 import functions.users as users_module
 import pytest
 from course_categories import COURSE_CATEGORIES
+from functions import outbound_mail
+from services import admin_work_companies, admin_work_people
+
+
+from admin_test_helpers import sign_in_admin
 
 
 def _admin_client():
     client = app.app.test_client()
-    with client.session_transaction() as sess:
-        sess["admin_logged_in"] = True
-        sess["admin_username"] = "testadmin"
-        sess["csrf_token"] = "test-token"
+    sign_in_admin(client, "testadmin", csrf_token="test-token")
     return client
+
+
+def _person_record(personnummer):
+    record = admin_work_people.lookup_person(personnummer)
+    assert record is not None
+    return admin_work_people.person_detail(record["status"], record["id"])
+
+
+def _person_form(client, personnummer, **fields):
+    record = _person_record(personnummer)
+    version_key = "deletion_version" if fields.get("action") == "delete" else "version"
+    values = {"version": record[version_key], "csrf_token": "test-token", **fields}
+    return client.post(f"/admin/konton/{record['status']}/{record['id']}", data=values)
+
+
+def _company_connection_form(client, company_id, action, **fields):
+    connection = admin_work_companies.get_company(company_id)["connections"][0]
+    return client.post(
+        f"/admin/foretag/{company_id}",
+        data={
+            "csrf_token": "test-token",
+            "action": action,
+            "confirm": "yes",
+            "connection_id": connection["id"],
+            "connection_version": connection["version"],
+            "reason": "Rättar registrerad koppling.",
+            **fields,
+        },
+    )
+
+
+def _certificate_revision(response):
+    assert response.status_code == 200
+    revision = re.search(
+        r'<input type="hidden" name="revision" value="([a-f0-9]{64})">',
+        response.get_data(as_text=True),
+    )
+    assert revision is not None
+    return revision.group(1)
 
 
 def test_admin_delete_pdf_removes_record(empty_db):
@@ -26,11 +69,21 @@ def test_admin_delete_pdf_removes_record(empty_db):
     first_slug = COURSE_CATEGORIES[0][0]
     pdf_id = functions.store_pdf_blob(pnr_hash, "test.pdf", b"%PDF", [first_slug])
     with _admin_client() as client:
-        response = client.post(
+        legacy_response = client.post(
             "/admin/api/radera-pdf",
             json={"personnummer": personnummer, "pdf_id": pdf_id},
+            headers={"X-CSRF-Token": "test-token"},
         )
-    assert response.status_code == 200
+        assert legacy_response.status_code == 410
+        assert functions.get_pdf_content(pnr_hash, pdf_id) == ("test.pdf", b"%PDF")
+
+        delete_url = f"/admin/intyg/{pdf_id}/ta-bort"
+        revision = _certificate_revision(client.get(delete_url))
+        response = client.post(
+            delete_url,
+            data={"confirm": "1", "revision": revision, "csrf_token": "test-token"},
+        )
+    assert response.status_code == 303
 
     with engine.connect() as conn:
         result = conn.execute(
@@ -44,25 +97,43 @@ def test_admin_delete_pdf_removes_record(empty_db):
         ).first()
         assert log_entry is not None
         assert log_entry.admin == "testadmin"
+        assert (log_entry.object_type, log_entry.object_id) == ("intyg", pdf_id)
 
 
 def test_admin_update_pdf_categories(empty_db):
     engine = empty_db
     personnummer = "19900101-1234"
     pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    slugs = [slug for slug, _ in COURSE_CATEGORIES[:2]]
-    pdf_id = functions.store_pdf_blob(pnr_hash, "test.pdf", b"%PDF", [slugs[0]])
+    first_slug, second_slug = [slug for slug, _ in COURSE_CATEGORIES[:2]]
+    pdf_id = functions.store_pdf_blob(pnr_hash, "test.pdf", b"%PDF", [first_slug])
 
     with _admin_client() as client:
-        response = client.post(
+        legacy_response = client.post(
             "/admin/api/uppdatera-pdf",
             json={
                 "personnummer": personnummer,
                 "pdf_id": pdf_id,
-                "categories": slugs,
+                "categories": [first_slug, second_slug],
+            },
+            headers={"X-CSRF-Token": "test-token"},
+        )
+        assert legacy_response.status_code == 410
+        metadata = functions.get_pdf_metadata(pnr_hash, pdf_id)
+        assert metadata is not None
+        assert metadata["categories"] == [first_slug]
+
+        detail_url = f"/admin/intyg/{pdf_id}"
+        revision = _certificate_revision(client.get(detail_url))
+        response = client.post(
+            detail_url,
+            data={
+                "filename": "test",
+                "category": second_slug,
+                "revision": revision,
+                "csrf_token": "test-token",
             },
         )
-    assert response.status_code == 200
+    assert response.status_code == 303
 
     with engine.connect() as conn:
         result = conn.execute(
@@ -71,7 +142,7 @@ def test_admin_update_pdf_categories(empty_db):
             )
         ).first()
         assert result is not None
-        assert set(result.categories.split(",")) == set(slugs)
+        assert result.categories == second_slug
 
 
 def test_admin_delete_account_removes_records(empty_db, monkeypatch):
@@ -121,7 +192,7 @@ def test_admin_delete_account_removes_records(empty_db, monkeypatch):
         conn.commit()
 
     def _fake_send_account_deletion_email(to_email, _username=None):
-        assert to_email == email
+        pytest.fail("Kontoraderingen får inte skicka personuppgifter till en fri adress.")
 
     monkeypatch.setattr(
         app.email_service,
@@ -130,7 +201,7 @@ def test_admin_delete_account_removes_records(empty_db, monkeypatch):
     )
 
     with _admin_client() as client:
-        response = client.post(
+        legacy = client.post(
             "/admin/api/radera-konto",
             json={
                 "personnummer": personnummer,
@@ -139,9 +210,10 @@ def test_admin_delete_account_removes_records(empty_db, monkeypatch):
             },
             headers={"X-CSRF-Token": "test-token"},
         )
-    assert response.status_code == 200
-    data = response.get_json()
-    assert data["status"] == "success"
+        assert legacy.status_code == 410
+        assert _person_record(personnummer) is not None
+        response = _person_form(client, personnummer, action="delete", confirm="yes")
+    assert response.status_code == 303
 
     with engine.connect() as conn:
         assert conn.execute(
@@ -205,17 +277,8 @@ def test_admin_delete_account_without_email(empty_db, monkeypatch):
     )
 
     with _admin_client() as client:
-        response = client.post(
-            "/admin/api/radera-konto",
-            json={
-                "personnummer": personnummer,
-                "csrf_token": "test-token",
-            },
-            headers={"X-CSRF-Token": "test-token"},
-        )
-    assert response.status_code == 200
-    data = response.get_json()
-    assert data["status"] == "success"
+        response = _person_form(client, personnummer, action="delete", confirm="yes")
+    assert response.status_code == 303
     assert called["sent"] is False
 
     with empty_db.connect() as conn:
@@ -226,12 +289,35 @@ def test_admin_delete_account_without_email(empty_db, monkeypatch):
         ).first() is None
 
 
-def test_admin_guide_renders_markdown():
+def test_admin_guide_renders_markdown(empty_db):
     with _admin_client() as client:
         response = client.get("/admin/guide")
     assert response.status_code == 200
     body = response.get_data(as_text=True)
-    assert "<h1>Hur man administrerar systemet</h1>" in body
+    assert "<h1>Guide för adminpanelen</h1>" in body
+    assert "<h2>Utskick och påminnelser</h2>" in body
+
+
+def _person_mail_form(personnummer, status, action):
+    match = admin_work_people.lookup_person(personnummer)
+    assert match is not None and match["status"] == status
+    account_id = match["id"]
+    detail = admin_work_people.person_detail(status, account_id)
+    assert detail is not None
+    return f"/admin/konton/{status}/{account_id}", {
+        "action": action,
+        "confirm": "yes",
+        "csrf_token": "test-token",
+        "mail_operation": "mail-operation-test",
+        "version": detail["version"],
+    }
+
+
+def _assert_accepted_mail(engine, kind):
+    deliveries = outbound_mail.mail_deliveries_table
+    with engine.connect() as conn:
+        jobs = conn.execute(deliveries.select()).all()
+    assert [(job.kind, job.state, job.attempts) for job in jobs] == [(kind, "accepted", 1)]
 
 
 def test_password_reset_flow(empty_db, monkeypatch):
@@ -247,23 +333,23 @@ def test_password_reset_flow(empty_db, monkeypatch):
         captured["email"] = to_email
         captured["link"] = link
 
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
     monkeypatch.setattr(app.email_service, "send_password_reset_email", _fake_send)
 
     with _admin_client() as client:
-        response = client.post(
-            "/admin/api/skicka-aterstallning",
-            json={"personnummer": personnummer, "email": email},
-        )
+        path, form = _person_mail_form(personnummer, "active", "reset")
+        response = client.post(path, data=form, follow_redirects=True)
     assert response.status_code == 200
-    data = response.get_json()
-    assert "link" in data
-    assert captured["link"] == data["link"]
-
-    token = data["link"].rstrip("/").split("/")[-1]
+    assert [redirect.status_code for redirect in response.history] == [303]
+    assert captured["email"] == email
+    reset_path = urlsplit(captured["link"]).path
+    assert reset_path.startswith("/aterstall-losenord/")
+    assert reset_path not in response.get_data(as_text=True)
+    _assert_accepted_mail(empty_db, "private_reset")
 
     client = app.app.test_client()
     reset_response = client.post(
-        f"/aterstall-losenord/{token}",
+        reset_path,
         data={"password": "NyLosenord123", "confirm": "NyLosenord123"},
         follow_redirects=False,
     )
@@ -271,55 +357,120 @@ def test_password_reset_flow(empty_db, monkeypatch):
     assert functions.check_personnummer_password(personnummer, "NyLosenord123")
 
 
-def test_password_reset_for_pending_user(_empty_db):
+def test_password_reset_for_pending_user(empty_db):
     personnummer = "19900101-4321"
     email = "pending@example.com"
     assert functions.admin_create_user(email, "Väntande", personnummer)
 
     with _admin_client() as client:
-        response = client.post(
-            "/admin/api/skicka-aterstallning",
-            json={"personnummer": personnummer, "email": email},
-        )
+        path, form = _person_mail_form(personnummer, "pending", "reset")
+        response = client.post(path, data=form)
     assert response.status_code == 409
-    data = response.get_json()
-    assert data["message"] == "Kontot är inte aktiverat ännu."
+    assert "Utskicket stämmer inte med kontots status." in response.get_data(as_text=True)
+    with empty_db.connect() as conn:
+        assert conn.execute(functions.password_resets_table.select()).first() is None
+        assert conn.execute(outbound_mail.mail_deliveries_table.select()).first() is None
 
 
 def test_supervisor_password_reset_flow(empty_db, monkeypatch):
     email = "foretagskonto@example.com"
-    assert functions.admin_create_supervisor(email, "Företagskonto")
-    email_hash = functions.get_supervisor_email_hash(email)
-    assert functions.supervisor_activate_account(email_hash, "StartLosen1!")
-
     captured = {}
 
     def _fake_send(to_email, link):
         captured["email"] = to_email
         captured["link"] = link
 
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
     monkeypatch.setattr(app.email_service, "send_password_reset_email", _fake_send)
 
-    with _admin_client() as client:
+    with app.app.test_client() as client:
+        actor_id = sign_in_admin(client)
+        company_id = admin_work_companies.create_company(
+            {
+                "name": "Testföretaget",
+                "orgnr": "5569668337",
+                "login_name": "Företagskonto",
+                "email": email,
+                "invoice_address": "Testgatan 1",
+                "invoice_contact": "Testkontakt",
+                "invoice_reference": "Testreferens",
+            },
+            actor=actor_id,
+        )
+        email_hash = functions.get_supervisor_email_hash(email)
+        assert functions.supervisor_activate_account(email_hash, "StartLosen1!")
+        company = admin_work_companies.get_company(company_id)
+        assert company is not None
+        (login,) = company["logins"]
         response = client.post(
-            "/admin/api/skicka-aterstallning",
-            json={"email": email, "account_type": "foretagskonto"},
+            f"/admin/foretag/{company_id}",
+            data={
+                "action": "reset",
+                "confirm": "yes",
+                "csrf_token": "test-token",
+                "login_id": login["id"],
+                "mail_operation": "mail-operation-test",
+                "version": login["version"],
+            },
+            follow_redirects=True,
         )
     assert response.status_code == 200
-    data = response.get_json()
-    assert "link" in data
-    assert "/foretagskonto/aterstall-losenord/" in data["link"]
-    assert captured["link"] == data["link"]
+    assert [redirect.status_code for redirect in response.history] == [303]
+    assert captured["email"] == email
+    reset_path = urlsplit(captured["link"]).path
+    assert reset_path.startswith("/foretagskonto/aterstall-losenord/")
+    assert reset_path not in response.get_data(as_text=True)
+    _assert_accepted_mail(empty_db, "company_reset")
 
-    token = data["link"].rstrip("/").split("/")[-1]
     client = app.app.test_client()
     reset_response = client.post(
-        f"/foretagskonto/aterstall-losenord/{token}",
+        reset_path,
         data={"password": "NyttLosenord123", "confirm": "NyttLosenord123"},
         follow_redirects=False,
     )
     assert reset_response.status_code == 302
     assert functions.verify_supervisor_credentials(email, "NyttLosenord123")
+
+
+@pytest.mark.parametrize(
+    ("path", "activate"),
+    [
+        ("/admin/api/konton/skapa-losenordslank", False),
+        ("/admin/api/skicka-aterstallning", True),
+    ],
+)
+def test_legacy_admin_mail_routes_are_gone(empty_db, monkeypatch, path, activate):
+    personnummer = "19900101-1234"
+    email = "testkonto@example.com"
+    assert functions.admin_create_user(email, "Testkonto", personnummer)
+    if activate:
+        pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
+        assert functions.user_create_user("StartLosen1!", pnr_hash)
+
+    sent = []
+
+    def record_send(*args):
+        sent.append(args)
+
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    monkeypatch.setattr(app.email_service, "send_creation_email", record_send)
+    monkeypatch.setattr(app.email_service, "send_password_reset_email", record_send)
+
+    with _admin_client() as client:
+        response = client.post(
+            path,
+            json={"personnummer": personnummer, "email": email},
+            headers={"X-CSRF-Token": "test-token"},
+        )
+
+    assert response.status_code == 410
+    assert "link" not in (response.get_json(silent=True) or {})
+    assert "/create_user/" not in response.get_data(as_text=True)
+    assert "/aterstall-losenord/" not in response.get_data(as_text=True)
+    assert sent == []
+    with empty_db.connect() as conn:
+        assert conn.execute(functions.password_resets_table.select()).first() is None
+        assert conn.execute(outbound_mail.mail_deliveries_table.select()).first() is None
 
 
 def test_admin_list_accounts_returns_active_and_pending(empty_db):
@@ -348,12 +499,7 @@ def test_admin_list_accounts_returns_active_and_pending(empty_db):
     assert hashes[pnr_pending_hash] == "pending"
 
 
-def test_admin_update_account_returns_error_when_summary_missing(monkeypatch):
-    def _fake_admin_update_user_account(_personnummer, _email, _username):
-        return True, None, None
-
-    monkeypatch.setattr(app.functions, "admin_update_user_account", _fake_admin_update_user_account)
-
+def test_admin_update_account_legacy_route_is_retired(empty_db):
     with _admin_client() as client:
         response = client.post(
             "/admin/api/konton/uppdatera",
@@ -366,8 +512,8 @@ def test_admin_update_account_returns_error_when_summary_missing(monkeypatch):
             headers={"X-CSRF-Token": "test-token"},
         )
 
-    assert response.status_code == 400
-    assert response.get_json()["message"] == "Kunde inte uppdatera kontot."
+    assert response.status_code == 410
+    assert response.get_json()["destination"] == "/admin/konton"
 
 
 def test_admin_update_account_updates_record(empty_db):
@@ -380,17 +526,10 @@ def test_admin_update_account_updates_record(empty_db):
     new_email = "ny@example.com"
     new_name = "Nytt Namn"
     with _admin_client() as client:
-        response = client.post(
-            "/admin/api/konton/uppdatera",
-            json={
-                "personnummer": personnummer,
-                "email": new_email,
-                "username": new_name,
-                "csrf_token": "test-token",
-            },
-            headers={"X-CSRF-Token": "test-token"},
+        response = _person_form(
+            client, personnummer, action="contact", name=new_name, email=new_email,
         )
-    assert response.status_code == 200
+    assert response.status_code == 303
 
     with empty_db.connect() as conn:
         row = conn.execute(
@@ -748,7 +887,7 @@ def test_admin_remove_supervisor_connection(empty_db):
     assert response.status_code == 403
 
     with _admin_client() as client:
-        response = client.post(
+        legacy = client.post(
             "/admin/api/foretagskonto/ta-bort",
             json={
                 "orgnr": orgnr,
@@ -757,7 +896,9 @@ def test_admin_remove_supervisor_connection(empty_db):
             },
             headers={"X-CSRF-Token": "test-token"},
         )
-    assert response.status_code == 200
+        assert legacy.status_code == 410
+        response = _company_connection_form(client, company_id, "remove")
+    assert response.status_code == 303
 
     with empty_db.connect() as conn:
         assert conn.execute(
@@ -847,7 +988,7 @@ def test_admin_change_supervisor_connection(empty_db):
     assert response.status_code == 403
 
     with _admin_client() as client:
-        response = client.post(
+        legacy = client.post(
             "/admin/api/foretagskonto/uppdatera-koppling",
             json={
                 "from_orgnr": orgnr_old,
@@ -857,7 +998,11 @@ def test_admin_change_supervisor_connection(empty_db):
             },
             headers={"X-CSRF-Token": "test-token"},
         )
-    assert response.status_code == 200
+        assert legacy.status_code == 410
+        response = _company_connection_form(
+            client, old_company_id, "move", target_company_id=new_company_id,
+        )
+    assert response.status_code == 303
 
     with empty_db.connect() as conn:
         old_link = conn.execute(
@@ -916,16 +1061,8 @@ def test_admin_remove_supervisor_connection_by_hash(empty_db):
         )
 
     with _admin_client() as client:
-        response = client.post(
-            "/admin/api/foretagskonto/ta-bort",
-            json={
-                "orgnr": orgnr,
-                "personnummer_hash": pnr_hash,
-                "csrf_token": "test-token",
-            },
-            headers={"X-CSRF-Token": "test-token"},
-        )
-    assert response.status_code == 200
+        response = _company_connection_form(client, company_id, "remove")
+    assert response.status_code == 303
 
     with empty_db.connect() as conn:
         assert conn.execute(
@@ -984,12 +1121,21 @@ def test_admin_delete_supervisor_account(empty_db):
         )
 
     with _admin_client() as client:
-        response = client.post(
+        legacy = client.post(
             "/admin/api/foretagskonto/radera",
             json={"orgnr": orgnr, "csrf_token": "test-token"},
             headers={"X-CSRF-Token": "test-token"},
         )
-    assert response.status_code == 200
+        assert legacy.status_code == 410
+        company = admin_work_companies.get_company(company_id)
+        response = client.post(
+            f"/admin/foretag/{company_id}",
+            data={
+                "csrf_token": "test-token", "action": "delete", "confirm": "yes",
+                "version": company["version"],
+            },
+        )
+    assert response.status_code == 303
 
     with empty_db.connect() as conn:
         assert conn.execute(
@@ -1179,45 +1325,24 @@ def test_password_reset_token_requires_matching_user(empty_db):
         functions.create_password_reset_token(personnummer, "other@example.com")
 
 
-def test_admin_advanced_crud(empty_db):
-    engine = empty_db
+def test_advanced_api_cannot_edit_or_display_account_tables(empty_db):
+    with empty_db.begin() as conn:
+        company = conn.execute(functions.companies_table.insert().values(
+            name="Befintligt testföretag", orgnr="5560000012",
+        ).returning(functions.companies_table.c.id)).scalar_one()
     with _admin_client() as client:
-        schema_resp = client.get("/admin/advanced/api/schema/pending_users")
-        assert schema_resp.status_code == 200
-
-        create_payload = {
-            "username": "Avancerad",
-            "email": functions.hash_value("advanced@example.com"),
-            "personnummer": functions.hash_value("199001019999"),
-        }
-        create_resp = client.post(
-            "/admin/advanced/api/rows/pending_users",
-            data=json.dumps(create_payload),
-            content_type="application/json",
-        )
-        assert create_resp.status_code == 201
-        new_id = create_resp.get_json()["row"]["id"]
-
-        update_resp = client.put(
-            f"/admin/advanced/api/rows/pending_users/{new_id}",
-            data=json.dumps({"username": "Uppdaterad"}),
-            content_type="application/json",
-        )
-        assert update_resp.status_code == 200
-
-        rows_resp = client.get("/admin/advanced/api/rows/pending_users")
-        assert rows_resp.status_code == 200
-        rows = rows_resp.get_json()["rows"]
-        assert any(row["id"] == new_id for row in rows)
-
-        delete_resp = client.delete(
-            f"/admin/advanced/api/rows/pending_users/{new_id}"
-        )
-        assert delete_resp.status_code == 200
-
-    with engine.connect() as conn:
-        log_rows = list(conn.execute(functions.admin_audit_log_table.select()))
-        assert len(log_rows) >= 3
+        assert client.get("/admin/advanced/api/schema/pending_users").status_code == 404
+        assert client.get("/admin/advanced/api/rows/admin_audit_log").status_code == 404
+        assert client.get("/admin/advanced/api/rows/companies").status_code == 200
+        headers = {"X-CSRF-Token": "test-token"}
+        path = "/admin/advanced/api/rows/companies"
+        assert client.post(path, json={"name": "Ny post"}, headers=headers).status_code == 405
+        assert client.put(f"{path}/{company}", json={"name": "Ändrat"}, headers=headers).status_code == 405
+        assert client.delete(f"{path}/{company}", headers=headers).status_code == 405
+    with empty_db.connect() as conn:
+        assert conn.scalar(functions.companies_table.select().with_only_columns(
+            functions.companies_table.c.name,
+        )) == "Befintligt testföretag"
 
 
 _ADMIN_PROTECTED_ENDPOINTS = [
@@ -1317,7 +1442,13 @@ def test_admin_password_status_pending_account(empty_db):
     assert data["data"]["status"] == "pending"
 
 
-def test_admin_send_create_password_link(empty_db, monkeypatch):
+@pytest.mark.parametrize(
+    "submitted_email",
+    [None, "annan.mottagare@example.com", "inte-en-epostadress"],
+)
+def test_admin_pending_person_activation_uses_saved_recipient(
+    empty_db, monkeypatch, submitted_email,
+):
     personnummer = "19900202-2222"
     email = "NyttKonto@Example.COM"
     assert functions.admin_create_user(email, "Nytt Konto", personnummer)
@@ -1328,27 +1459,23 @@ def test_admin_send_create_password_link(empty_db, monkeypatch):
         sent["to_email"] = to_email
         sent["link"] = link
 
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
     monkeypatch.setattr(app.email_service, "send_creation_email", _fake_send_creation_email)
 
     with _admin_client() as client:
-        response = client.post(
-            "/admin/api/konton/skapa-losenordslank",
-            json={
-                "personnummer": personnummer,
-                "email": email,
-                "csrf_token": "test-token",
-            },
-            headers={"X-CSRF-Token": "test-token"},
-        )
+        path, form = _person_mail_form(personnummer, "pending", "activation")
+        if submitted_email is not None:
+            form["email"] = submitted_email
+        response = client.post(path, data=form, follow_redirects=True)
 
     assert response.status_code == 200
-    data = response.get_json()
-    assert data["status"] == "success"
-    assert "create_user" in data["link"]
+    assert [redirect.status_code for redirect in response.history] == [303]
     assert sent["to_email"] == functions.normalize_email(email)
-    assert sent["link"] == data["link"]
-
-
+    activation_path = urlsplit(sent["link"]).path
+    assert activation_path.startswith("/create_user/")
+    assert activation_path not in response.get_data(as_text=True)
+    _assert_accepted_mail(empty_db, "private_activation")
+    assert app.app.test_client().get(activation_path).status_code == 200
 
 
 def test_admin_password_status_without_email(empty_db):
@@ -1373,95 +1500,31 @@ def test_admin_password_status_without_email(empty_db):
     assert data["data"]["status"] == "pending"
 
 
-def test_admin_send_create_password_link_with_override_email(empty_db, monkeypatch):
-    personnummer = "19900808-8888"
-    account_email = "konto@example.com"
-    override_email = "annan.mottagare@example.com"
-    assert functions.admin_create_user(account_email, "Override Mottagare", personnummer)
-
-    sent = {}
-
-    def _fake_send_creation_email(to_email, link):
-        sent["to_email"] = to_email
-        sent["link"] = link
-
-    monkeypatch.setattr(app.email_service, "send_creation_email", _fake_send_creation_email)
-
-    with _admin_client() as client:
-        response = client.post(
-            "/admin/api/konton/skapa-losenordslank",
-            json={
-                "personnummer": personnummer,
-                "email": override_email,
-                "csrf_token": "test-token",
-            },
-            headers={"X-CSRF-Token": "test-token"},
-        )
-
-    assert response.status_code == 200
-    data = response.get_json()
-    assert data["status"] == "success"
-    assert sent["to_email"] == functions.normalize_email(override_email)
-    assert sent["link"] == data["link"]
-
-
-def test_admin_send_create_password_link_rejects_invalid_email(empty_db, monkeypatch):
+def test_admin_pending_person_activation_requires_valid_saved_email(empty_db, monkeypatch):
     personnummer = "19901010-1010"
     email = "konto-for-ogiltig-epost@example.com"
     assert functions.admin_create_user(email, "Ogiltig Epost", personnummer)
+    with empty_db.begin() as conn:
+        conn.execute(functions.pending_users_table.update().values(email="ogiltig-adress"))
 
     called = {"sent": False}
 
     def _fake_send_creation_email(_to_email, _link):
         called["sent"] = True
 
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
     monkeypatch.setattr(app.email_service, "send_creation_email", _fake_send_creation_email)
 
     with _admin_client() as client:
-        response = client.post(
-            "/admin/api/konton/skapa-losenordslank",
-            json={
-                "personnummer": personnummer,
-                "email": "inte-en-epostadress",
-                "csrf_token": "test-token",
-            },
-            headers={"X-CSRF-Token": "test-token"},
-        )
+        path, form = _person_mail_form(personnummer, "pending", "activation")
+        response = client.post(path, data={**form, "email": email})
 
-    assert response.status_code == 400
-    data = response.get_json()
-    assert data["status"] == "error"
-    assert data["message"] == "Ogiltig e-postadress."
+    assert response.status_code == 409
+    assert "Kontot behöver en giltig e-postadress." in response.get_data(as_text=True)
     assert called["sent"] is False
+    with empty_db.connect() as conn:
+        assert conn.execute(outbound_mail.mail_deliveries_table.select()).first() is None
 
-
-def test_admin_send_create_password_link_without_email(empty_db, monkeypatch):
-    personnummer = "19900909-9999"
-    email = "utskickfritt@example.com"
-    assert functions.admin_create_user(email, "Lank Endast", personnummer)
-
-    called = {"sent": False}
-
-    def _fake_send_creation_email(_to_email, _link):
-        called["sent"] = True
-
-    monkeypatch.setattr(app.email_service, "send_creation_email", _fake_send_creation_email)
-
-    with _admin_client() as client:
-        response = client.post(
-            "/admin/api/konton/skapa-losenordslank",
-            json={
-                "personnummer": personnummer,
-                "csrf_token": "test-token",
-            },
-            headers={"X-CSRF-Token": "test-token"},
-        )
-
-    assert response.status_code == 200
-    data = response.get_json()
-    assert data["status"] == "success"
-    assert "Ingen e-post angavs" in data["message"]
-    assert called["sent"] is False
 
 def test_admin_password_status_active_account(empty_db):
     personnummer = "19900606-6666"
@@ -1488,7 +1551,7 @@ def test_admin_password_status_active_account(empty_db):
     assert data["data"]["status"] == "active"
 
 
-def test_admin_send_create_password_link_rejects_active_account(empty_db, monkeypatch):
+def test_admin_person_activation_rejects_active_account(empty_db, monkeypatch):
     personnummer = "19900303-3333"
     email = "redanaktiv@example.com"
     assert functions.admin_create_user(email, "Redan Aktiv", personnummer)
@@ -1500,21 +1563,18 @@ def test_admin_send_create_password_link_rejects_active_account(empty_db, monkey
     def _fake_send_creation_email(_to_email, _link):
         called["sent"] = True
 
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
     monkeypatch.setattr(app.email_service, "send_creation_email", _fake_send_creation_email)
 
     with _admin_client() as client:
-        response = client.post(
-            "/admin/api/konton/skapa-losenordslank",
-            json={
-                "personnummer": personnummer,
-                "email": email,
-                "csrf_token": "test-token",
-            },
-            headers={"X-CSRF-Token": "test-token"},
-        )
+        path, form = _person_mail_form(personnummer, "active", "activation")
+        response = client.post(path, data=form)
 
-    assert response.status_code == 404
+    assert response.status_code == 409
+    assert "Utskicket stämmer inte med kontots status." in response.get_data(as_text=True)
     assert called["sent"] is False
+    with empty_db.connect() as conn:
+        assert conn.execute(outbound_mail.mail_deliveries_table.select()).first() is None
 
 
 def test_admin_password_status_requires_csrf(empty_db):

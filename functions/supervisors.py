@@ -7,6 +7,7 @@ import secrets
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import delete, func, insert, or_, select, update
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 
 from functions.database import (
@@ -100,27 +101,31 @@ def admin_create_supervisor(email: str, name: str) -> bool:
 
 def ensure_pending_supervisor_activation_token(email: str) -> str:
     normalized_email = normalize_email(email)
-    email_values = email_lookup_values(normalized_email)
-
     with get_engine().begin() as conn:
-        row = conn.execute(
-            select(
-                pending_supervisors_table.c.id,
-                pending_supervisors_table.c.activation_token,
-            ).where(pending_supervisors_table.c.email.in_(email_values))
-        ).first()
-        if not row:
-            raise ValueError("Företagskontot väntar inte på aktivering.")
-        if row.activation_token:
-            return row.activation_token
+        return pending_supervisor_activation_token(conn, normalized_email)
 
-        activation_token = _new_activation_token()
-        conn.execute(
-            update(pending_supervisors_table)
-            .where(pending_supervisors_table.c.id == row.id)
-            .values(activation_token=activation_token)
-        )
 
+def pending_supervisor_activation_token(
+    conn: Connection, email: str, *, account_id: int | None = None
+) -> str:
+    accounts = pending_supervisors_table.c
+    query = select(accounts.id, accounts.activation_token).where(
+        accounts.email.in_(email_lookup_values(email))
+    )
+    if account_id is not None:
+        query = query.where(accounts.id == account_id)
+    row = conn.execute(query.with_for_update()).first()
+    if not row:
+        raise ValueError("Företagskontot väntar inte på aktivering.")
+    if row.activation_token:
+        return row.activation_token
+
+    activation_token = _new_activation_token()
+    conn.execute(
+        update(pending_supervisors_table)
+        .where(accounts.id == row.id)
+        .values(activation_token=activation_token)
+    )
     return activation_token
 
 
@@ -185,11 +190,13 @@ def supervisor_activate_account(email_hash: str, password: str) -> bool:
                 )
                 return False
 
-            conn.execute(
+            consumed = conn.execute(
                 delete(pending_supervisors_table).where(
                     pending_supervisors_table.c.email == row.email
                 )
             )
+            if consumed.rowcount != 1:
+                return False
             conn.execute(
                 insert(supervisors_table).values(
                     email=row.email,
@@ -658,6 +665,16 @@ def user_accept_link_request(personnummer_hash: str, supervisor_email_hash: str)
         if not request_row:
             return False
 
+        consumed = conn.execute(
+            delete(supervisor_link_requests_table).where(
+                supervisor_link_requests_table.c.id == request_row.id,
+                supervisor_link_requests_table.c.supervisor_email == request_row.supervisor_email,
+                supervisor_link_requests_table.c.user_personnummer == personnummer_hash,
+            )
+        )
+        if consumed.rowcount != 1:
+            return False
+
         existing_connection = conn.execute(
             select(supervisor_connections_table.c.id).where(
                 supervisor_connections_table.c.supervisor_email == request_row.supervisor_email,
@@ -673,11 +690,6 @@ def user_accept_link_request(personnummer_hash: str, supervisor_email_hash: str)
                 )
             )
 
-        conn.execute(
-            delete(supervisor_link_requests_table).where(
-                supervisor_link_requests_table.c.id == request_row.id
-            )
-        )
     return True
 
 
