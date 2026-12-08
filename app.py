@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import hmac
 import io
 import logging
@@ -1252,6 +1252,7 @@ def supervisor_link_request_route():
     success, reason = functions.create_supervisor_link_request(
         email_hash,
         normalized,
+        supervisor_orgnr=session.get("supervisor_orgnr") or "",
         supervisor_id=g.supervisor_credential.id,
         supervisor_password_hash=g.supervisor_credential.password_hash,
     )
@@ -2084,6 +2085,40 @@ def login():
     return render_template("user_login.html", csrf_token=csrf_token)
 
 
+def _company_link_selection_proof(
+    personnummer_hash: str,
+    kind: str,
+    row_id: int,
+    reference: str,
+    created_at: datetime,
+) -> str:
+    key = current_app.secret_key
+    if not key:
+        raise RuntimeError("Sessionsnyckeln saknas.")
+    secret = key.encode() if isinstance(key, str) else key
+    material = "\0".join((
+        "customer-company-link", personnummer_hash, kind, str(row_id),
+        reference, created_at.isoformat(),
+    )).encode()
+    return hmac.digest(secret, material, "sha256").hex()
+
+
+def _company_link_selection_verifier(
+    personnummer_hash: str, kind: str, row_id: int,
+) -> Callable[[str, datetime], bool] | None:
+    proof = request.form.get(f"{kind}_proof", "")
+    if not re.fullmatch(r"[a-f0-9]{64}", proof):
+        return None
+
+    def verify(reference: str, created_at: datetime) -> bool:
+        expected = _company_link_selection_proof(
+            personnummer_hash, kind, row_id, reference, created_at,
+        )
+        return secrets.compare_digest(proof, expected)
+
+    return verify
+
+
 @app.route("/dashboard", methods=["GET"])
 def dashboard():
     # Visa alla PDF:er för den inloggade användaren.
@@ -2146,6 +2181,14 @@ def dashboard():
         )
     pending_link_requests = functions.list_user_link_requests(pnr_hash)
     supervisor_connections = functions.list_user_supervisor_connections(pnr_hash)
+    for kind, rows in (
+        ("request", pending_link_requests), ("connection", supervisor_connections),
+    ):
+        for row in rows:
+            row["action_proof"] = _company_link_selection_proof(
+                pnr_hash, kind, row[f"{kind}_id"],
+                row["supervisor_email"], row["created_at"],
+            )
     logger.debug("Dashboard för %s visar %d pdfer", pnr_hash, len(pdfs))
     user_name = _format_display_name(user_name)
     csrf_token = sec.ensure_csrf_token()
@@ -2281,37 +2324,51 @@ def user_upload_pdf_route() -> ResponseReturnValue:
 
 @app.post("/dashboard/kopplingsforfragan/<supervisor_hash>/godkann")
 def user_accept_link_request_route(supervisor_hash: str):
-    if not session.get("user_logged_in"):
-        return redirect("/login")
-    if not validate_csrf_token(allow_if_absent=True):
-        flash("Formuläret är inte längre giltigt. Ladda om sidan och försök igen.", "error")
-        return redirect("/dashboard")
-    personnummer_hash = session.get("personnummer")
-    if not personnummer_hash:
-        flash("Inte inloggad.", "error")
-        return redirect("/login")
-    if functions.user_accept_link_request(personnummer_hash, supervisor_hash):
-        flash("Kopplingen är nu aktiv.", "success")
-    else:
-        flash("Kopplingsförfrågan kunde inte godkännas.", "error")
-    return redirect("/dashboard")
+    return _handle_user_link_request_action(supervisor_hash, approve=True)
 
 
 @app.post("/dashboard/kopplingsforfragan/<supervisor_hash>/avsla")
 def user_reject_link_request_route(supervisor_hash: str):
+    return _handle_user_link_request_action(supervisor_hash, approve=False)
+
+
+@app.post("/dashboard/kopplingsforfragan/id/<int:request_id>/godkann")
+def user_accept_link_request_by_id_route(request_id: int):
+    return _handle_user_link_request_action(request_id, approve=True)
+
+
+@app.post("/dashboard/kopplingsforfragan/id/<int:request_id>/avsla")
+def user_reject_link_request_by_id_route(request_id: int):
+    return _handle_user_link_request_action(request_id, approve=False)
+
+
+def _handle_user_link_request_action(selection: int | str, *, approve: bool):
     if not session.get("user_logged_in"):
         return redirect("/login")
-    if not validate_csrf_token(allow_if_absent=True):
+    by_id = isinstance(selection, int)
+    if not validate_csrf_token(allow_if_absent=not by_id):
         flash("Formuläret är inte längre giltigt. Ladda om sidan och försök igen.", "error")
         return redirect("/dashboard")
     personnummer_hash = session.get("personnummer")
     if not personnummer_hash:
         flash("Inte inloggad.", "error")
         return redirect("/login")
-    if functions.user_reject_link_request(personnummer_hash, supervisor_hash):
-        flash("Kopplingsförfrågan har avböjts.", "success")
+    action = functions.user_accept_link_request if approve else functions.user_reject_link_request
+    if isinstance(selection, int):
+        verify = _company_link_selection_verifier(personnummer_hash, "request", selection)
+        success = verify is not None and action(
+            personnummer_hash, selection, verify_selection=verify,
+        )
     else:
-        flash("Kopplingsförfrågan kunde inte avböjas.", "error")
+        success = action(personnummer_hash, selection)
+    if success:
+        flash("Kopplingen är nu aktiv." if approve else "Kopplingsförfrågan har avböjts.", "success")
+    else:
+        flash(
+            "Kopplingsförfrågan kunde inte godkännas." if approve
+            else "Kopplingsförfrågan kunde inte avböjas.",
+            "error",
+        )
     return redirect("/dashboard")
 
 
@@ -2337,14 +2394,17 @@ def user_remove_supervisor_connection_route(supervisor_hash: str):
 def user_remove_supervisor_connection_by_id_route(connection_id: int):
     if not session.get("user_logged_in"):
         return redirect("/login")
-    if not validate_csrf_token(allow_if_absent=True):
+    if not validate_csrf_token():
         flash("Formuläret är inte längre giltigt. Ladda om sidan och försök igen.", "error")
         return redirect("/dashboard")
     personnummer_hash = session.get("personnummer")
     if not personnummer_hash:
         flash("Inte inloggad.", "error")
         return redirect("/login")
-    if functions.user_remove_supervisor_connection_by_id(personnummer_hash, connection_id):
+    verify = _company_link_selection_verifier(personnummer_hash, "connection", connection_id)
+    if verify is not None and functions.user_remove_supervisor_connection_by_id(
+        personnummer_hash, connection_id, verify_selection=verify,
+    ):
         flash("Kopplingen har tagits bort.", "success")
     else:
         flash("Kopplingen kunde inte tas bort.", "error")

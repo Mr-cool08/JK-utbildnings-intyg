@@ -22,6 +22,7 @@ from functions.supervisors import (
     supervisor_remove_connection,
     user_remove_supervisor_connection_by_id,
 )
+from test_e2e_flows import _dashboard_form
 from test_organization_link_decision_locking import (
     ORGNR,
     _company_with_active_login,
@@ -87,6 +88,7 @@ def _insert_private_identity(conn, state):
 
 @pytest.mark.parametrize("legacy_id", (False, True), ids=("plaintext", "legacy-hash"))
 def test_private_portal_revokes_all_aliases_for_its_owned_relation(empty_db, legacy_id):
+    _company_with_active_login()
     plain, hashed = email_lookup_values(ADDRESS)
     with empty_db.begin() as conn:
         plain_id = _insert_link(conn, PERSON, plain)
@@ -97,7 +99,8 @@ def test_private_portal_revokes_all_aliases_for_its_owned_relation(empty_db, leg
 
     client = _user_client(PERSON, "Testperson")
     selected_id = hashed_id if legacy_id else plain_id
-    response = client.post(f"/dashboard/kopplingar/id/{selected_id}/ta-bort")
+    path = f"/dashboard/kopplingar/id/{selected_id}/ta-bort"
+    response = client.post(path, data=_dashboard_form(client, path))
 
     assert response.status_code == 302
     assert response.headers["Location"].endswith("/dashboard")
@@ -119,6 +122,7 @@ def test_private_portal_revoke_keeps_all_links_for_unowned_or_unknown_id(empty_d
 
 
 def test_legacy_private_route_revokes_all_aliases_for_its_owned_relation(empty_db):
+    _company_with_active_login()
     plain, hashed = email_lookup_values(ADDRESS)
     with empty_db.begin() as conn:
         _insert_link(conn, PERSON, plain)
@@ -330,6 +334,7 @@ def test_supervisor_revocation_refuses_changed_credentials(empty_db):
 
 
 def test_postgres_private_revocation_uses_same_lock_as_other_writes_for_person(admin_postgres):
+    _company_with_active_login()
     plain, hashed = email_lookup_values(ADDRESS)
     with admin_postgres.begin() as conn:
         plain_id = _insert_link(conn, PERSON, plain)

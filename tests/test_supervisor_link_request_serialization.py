@@ -19,6 +19,7 @@ from functions.supervisors import (
 from services import admin_work_companies as companies
 from test_organization_link_decision_locking import (
     ADDRESS,
+    ORGNR,
     PERSONNUMMER,
     _company_with_active_login,
     _decision_during_deletion,
@@ -43,6 +44,7 @@ def _submit_request(credential):
         PERSONNUMMER,
         supervisor_id=credential.id,
         supervisor_password_hash=credential.password_hash,
+        supervisor_orgnr=ORGNR,
     )
 
 

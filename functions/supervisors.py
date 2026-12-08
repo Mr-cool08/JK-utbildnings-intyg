@@ -4,10 +4,11 @@ from __future__ import annotations
 import logging
 import os
 import secrets
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from datetime import datetime, timezone
 from typing import Any, Dict, List, NamedTuple, Optional
 
-from sqlalchemy import delete, func, insert, or_, select, update
+from sqlalchemy import Table, delete, func, insert, or_, select, union, update
 from sqlalchemy.engine import Connection, Row
 from sqlalchemy.exc import IntegrityError
 
@@ -502,6 +503,7 @@ def get_supervisor_name_by_hash(email_hash: str) -> Optional[str]:
 
 
 def _get_company_names_by_supervisor_hashes(
+    conn: Connection,
     supervisor_email_hashes: List[str],
 ) -> Dict[str, str]:
     # Match supervisor e-mail hashes to company names when available.
@@ -521,46 +523,24 @@ def _get_company_names_by_supervisor_hashes(
         for index in range(0, len(reference_list), chunk_size)
     ]
 
-    with get_engine().connect() as conn:
-        rows = conn.execute(
-            select(
-                company_users_table.c.email,
-                companies_table.c.name,
-                company_users_table.c.updated_at,
-                company_users_table.c.id,
-            )
-            .select_from(
-                company_users_table.join(
-                    companies_table,
-                    company_users_table.c.company_id == companies_table.c.id,
-                )
-            )
-            .where(
-                company_users_table.c.role == "foretagskonto",
-                or_(*email_filters),
-            )
-            .order_by(
-                company_users_table.c.updated_at.desc(),
-                company_users_table.c.id.desc(),
-            )
-        ).fetchall()
-
-    company_names_by_hash: Dict[str, str] = {}
+    rows = conn.execute(
+        select(companies_table.c.id, companies_table.c.name)
+        .join(company_users_table, company_users_table.c.company_id == companies_table.c.id)
+        .where(
+            company_users_table.c.role == "foretagskonto",
+            or_(*email_filters),
+        )
+        .distinct()
+    ).all()
+    portals = get_company_portal_logins(conn, [row.id for row in rows])
+    names_by_reference: dict[str, list[str]] = {}
     for row in rows:
-        try:
-            lookup_values = _email_reference_values(row.email)
-        except ValueError:
-            continue
-
-        for email_reference in lookup_values:
-            if (
-                email_reference not in unique_references
-                or email_reference in company_names_by_hash
-            ):
-                continue
-            company_names_by_hash[email_reference] = row.name
-
-    return company_names_by_hash
+        portal = portals.get(row.id)
+        if portal is not None:
+            names_by_reference.setdefault(portal.email_reference, []).append(row.name)
+    return {
+        reference: names[0] for reference, names in names_by_reference.items() if len(names) == 1
+    }
 
 
 def get_supervisor_email_hash(email: str) -> str:
@@ -736,39 +716,9 @@ def supervisor_remove_connection(
 
 
 def list_user_supervisor_connections(personnummer_hash: str) -> List[Dict[str, Any]]:
-    # Return connected supervisors for a given user hash.
-    if not _is_valid_hash(personnummer_hash):
-        logger.warning("Avvisade ogiltig hash för personnummer")
-        return []
-    with get_engine().connect() as conn:
-        rows = conn.execute(
-            select(
-                supervisor_connections_table.c.id,
-                supervisor_connections_table.c.supervisor_email,
-                supervisors_table.c.name,
-            )
-            .select_from(
-                supervisor_connections_table.join(
-                    supervisors_table,
-                    supervisor_connections_table.c.supervisor_email == supervisors_table.c.email,
-                )
-            )
-            .where(supervisor_connections_table.c.user_personnummer == personnummer_hash)
-        ).fetchall()
-
-    company_names_by_hash = _get_company_names_by_supervisor_hashes(
-        [row.supervisor_email for row in rows]
+    return _list_person_company_links(
+        supervisor_connections_table, personnummer_hash, "connection_id"
     )
-    connections = [
-        {
-            "connection_id": int(row.id),
-            "supervisor_email": row.supervisor_email,
-            "supervisor_name": company_names_by_hash.get(row.supervisor_email) or row.name,
-        }
-        for row in rows
-    ]
-    connections.sort(key=lambda connection: connection["supervisor_name"].casefold())
-    return connections
 
 
 def connection_aliases_for_person(
@@ -793,33 +743,200 @@ def connection_aliases_for_person(
     return tuple(references)
 
 
+def _person_link_references(conn: Connection, personnummer_hash: str) -> tuple[str, ...]:
+    connections = supervisor_connections_table.c
+    requests = supervisor_link_requests_table.c
+    return tuple(
+        conn.scalars(
+            union(
+                select(connections.supervisor_email).where(
+                    connections.user_personnummer == personnummer_hash
+                ),
+                select(requests.supervisor_email).where(
+                    requests.user_personnummer == personnummer_hash
+                ),
+            )
+        )
+    )
+
+
+def _portal_owner_for_link_reference(
+    conn: Connection,
+    reference: str,
+    related_aliases: tuple[str, ...],
+    *,
+    company_id: int | None = None,
+    lock: bool = False,
+    legacy_addresses: dict[str, str] | None = None,
+) -> tuple[str, tuple[str, ...]] | None:
+    # A stored reference can represent a legacy alias only if the active portal owns it.
+    try:
+        candidates = set(_email_reference_values(reference))
+    except ValueError:
+        return None
+
+    account = supervisors_table.c
+    owner = conn.scalar(select(account.email).where(account.email == reference))
+    if owner is None:
+        if _is_valid_hash(reference):
+            for alias in related_aliases:
+                try:
+                    aliases = _email_reference_values(alias)
+                except ValueError:
+                    continue
+                if reference in aliases:
+                    candidates.update(aliases)
+            if candidates == {reference}:
+                addresses = (
+                    find_company_login_addresses(conn, {reference})
+                    if legacy_addresses is None
+                    else legacy_addresses
+                )
+                address = addresses.get(reference)
+                if address:
+                    candidates.add(address)
+        active = conn.scalars(select(account.email).where(account.email.in_(candidates))).all()
+        if len(active) != 1:
+            return None
+        owner = active[0]
+
+    references = portal_access_references(
+        conn,
+        owner,
+        company_id=company_id,
+        related_aliases=tuple(dict.fromkeys((*related_aliases, reference))),
+        lock=lock,
+    )
+    if reference not in references:
+        return None
+    if lock and conn.scalar(select(account.id).where(account.email == owner)) is None:
+        return None
+    return owner, references
+
+
+def _list_person_company_links(
+    table: Table, personnummer_hash: str, id_key: str
+) -> List[Dict[str, Any]]:
+    if not _is_valid_hash(personnummer_hash):
+        logger.warning("Avvisade ogiltig hash för personnummer")
+        return []
+    with get_engine().connect() as conn:
+        links = table.c
+        account = supervisors_table.c
+        rows = conn.execute(
+            select(links.id, links.supervisor_email, links.created_at, account.name)
+            .select_from(
+                table.outerjoin(supervisors_table, links.supervisor_email == account.email)
+            )
+            .where(links.user_personnummer == personnummer_hash)
+        ).all()
+        references = tuple(row.supervisor_email for row in rows)
+        legacy_addresses = find_company_login_addresses(
+            conn,
+            {
+                row.supervisor_email for row in rows
+                if row.name is None and _is_valid_hash(row.supervisor_email)
+            },
+        )
+        items = []
+        for row in rows:
+            owner, name = row.supervisor_email, row.name
+            if name is None:
+                scope = _portal_owner_for_link_reference(
+                    conn, owner, references, legacy_addresses=legacy_addresses
+                )
+                if scope is None:
+                    continue
+                owner, _ = scope
+                name = conn.scalar(select(account.name).where(account.email == owner))
+                if name is None:
+                    continue
+            items.append((row, owner, name))
+        company_names_by_hash = _get_company_names_by_supervisor_hashes(
+            conn, [owner for _, owner, _ in items]
+        )
+    result = [
+        {
+            id_key: int(row.id),
+            "supervisor_email": row.supervisor_email,
+            "created_at": row.created_at,
+            "supervisor_name": company_names_by_hash.get(owner) or name,
+        }
+        for row, owner, name in items
+    ]
+    result.sort(key=lambda link: link["supervisor_name"].casefold())
+    return result
+
+
+def _person_link_selection(
+    conn: Connection,
+    table: Table,
+    personnummer_hash: str,
+    identifier: int | str,
+    verify_selection: Callable[[str, datetime], bool] | None = None,
+) -> Row[tuple[int, str, datetime]] | None:
+    links = table.c
+    query = select(links.id, links.supervisor_email, links.created_at).where(
+        links.user_personnummer == personnummer_hash
+    )
+    if isinstance(identifier, int):
+        if not 0 < identifier <= 2_147_483_647:
+            return None
+        row = conn.execute(query.where(links.id == identifier)).one_or_none()
+        if row is not None and verify_selection is not None:
+            if not verify_selection(row.supervisor_email, row.created_at):
+                return None
+        return row
+
+    try:
+        reference = normalize_email_reference(identifier)
+    except ValueError:
+        return None
+    row = conn.execute(query.where(links.supervisor_email == reference)).one_or_none()
+    if row is not None:
+        return row
+    scope = _portal_owner_for_link_reference(
+        conn, reference, _person_link_references(conn, personnummer_hash), lock=True
+    )
+    if scope is None:
+        return None
+    _, references = scope
+    rows = conn.execute(query.where(links.supervisor_email.in_(references)).limit(2)).all()
+    return rows[0] if len(rows) == 1 else None
+
+
 def user_remove_supervisor_connection_by_id(
     personnummer_hash: str,
     connection_id: int,
+    *,
+    verify_selection: Callable[[str, datetime], bool] | None = None,
 ) -> bool:
-    # Remove a user-owned connection without exposing the supervisor e-mail reference.
+    return _remove_person_connection(personnummer_hash, connection_id, verify_selection)
+
+
+def _remove_person_connection(
+    personnummer_hash: str,
+    identifier: int | str,
+    verify_selection: Callable[[str, datetime], bool] | None = None,
+) -> bool:
     if not _is_valid_hash(personnummer_hash):
         logger.warning("Avvisade ogiltig hash för personnummer")
-        return False
-    if connection_id <= 0:
-        logger.warning("Avvisade ogiltigt kopplings-id")
         return False
     with get_engine().begin() as conn:
         if conn.dialect.name == "sqlite":
             conn.exec_driver_sql("BEGIN IMMEDIATE")
         lock_private_account_writes(conn, personnummer_hash)
-        links = supervisor_connections_table.c
-        reference = conn.scalar(
-            select(links.supervisor_email).where(
-                links.id == connection_id, links.user_personnummer == personnummer_hash
-            )
+        row = _person_link_selection(
+            conn, supervisor_connections_table, personnummer_hash, identifier, verify_selection
         )
-        if reference is None:
+        if row is None:
             return False
-        try:
-            aliases = connection_aliases_for_person(conn, personnummer_hash, reference)
-        except ValueError:
-            aliases = (reference,)
+        reference = row.supervisor_email
+        scope = _portal_owner_for_link_reference(
+            conn, reference, _person_link_references(conn, personnummer_hash), lock=True
+        )
+        aliases = scope[1] if scope is not None else (reference,)
+        links = supervisor_connections_table.c
         result = conn.execute(
             delete(supervisor_connections_table).where(
                 links.supervisor_email.in_(aliases),
@@ -829,38 +946,10 @@ def user_remove_supervisor_connection_by_id(
     return result.rowcount > 0
 
 
-def list_user_link_requests(personnummer_hash: str) -> List[Dict[str, str]]:
-    # Return pending supervisor link requests for a user.
-    if not _is_valid_hash(personnummer_hash):
-        logger.warning("Avvisade ogiltig hash för personnummer")
-        return []
-    with get_engine().connect() as conn:
-        rows = conn.execute(
-            select(
-                supervisor_link_requests_table.c.supervisor_email,
-                supervisors_table.c.name,
-            )
-            .select_from(
-                supervisor_link_requests_table.join(
-                    supervisors_table,
-                    supervisor_link_requests_table.c.supervisor_email == supervisors_table.c.email,
-                )
-            )
-            .where(supervisor_link_requests_table.c.user_personnummer == personnummer_hash)
-        ).fetchall()
-
-    company_names_by_hash = _get_company_names_by_supervisor_hashes(
-        [row.supervisor_email for row in rows]
+def list_user_link_requests(personnummer_hash: str) -> List[Dict[str, Any]]:
+    return _list_person_company_links(
+        supervisor_link_requests_table, personnummer_hash, "request_id"
     )
-    requests = [
-        {
-            "supervisor_email": row.supervisor_email,
-            "supervisor_name": company_names_by_hash.get(row.supervisor_email) or row.name,
-        }
-        for row in rows
-    ]
-    requests.sort(key=lambda request: request["supervisor_name"].casefold())
-    return requests
 
 
 def create_supervisor_link_request(
@@ -869,10 +958,11 @@ def create_supervisor_link_request(
     *,
     supervisor_id: int | None = None,
     supervisor_password_hash: str | None = None,
+    supervisor_orgnr: str | None = None,
 ) -> tuple[bool, str]:
     # Create a link request from a supervisor to a user.
     try:
-        email_values = _email_reference_values(supervisor_email_hash)
+        reference = normalize_email_reference(supervisor_email_hash)
     except ValueError:
         logger.warning("Avvisade ogiltig e-postreferens")
         return False, "invalid_supervisor"
@@ -881,19 +971,35 @@ def create_supervisor_link_request(
     with get_engine().begin() as conn:
         if conn.dialect.name == "sqlite":
             conn.exec_driver_sql("BEGIN IMMEDIATE")
+        try:
+            company_id = _portal_company_id(conn, supervisor_orgnr, lock=True)
+        except ValueError:
+            return False, "invalid_supervisor"
+        if supervisor_orgnr and company_id is None:
+            return False, "missing_supervisor"
         # Matcha godkännandets och raderingens lås innan kontona kontrolleras.
         lock_private_account_writes(conn, pnr_hash)
-        supervisor = select(supervisors_table.c.email).where(
-            supervisors_table.c.email.in_(email_values)
+        scope = _portal_owner_for_link_reference(
+            conn,
+            reference,
+            _person_link_references(conn, pnr_hash),
+            company_id=company_id,
+            lock=True,
         )
+        if scope is None:
+            logger.warning(
+                "Supervisor %s not found for link request",
+                mask_email_reference(supervisor_email_hash),
+            )
+            return False, "missing_supervisor"
+        supervisor_email_reference, email_values = scope
+        account = supervisors_table.c
+        supervisor = select(account.id).where(account.email == supervisor_email_reference)
         if supervisor_id is not None:
-            supervisor = supervisor.where(supervisors_table.c.id == supervisor_id)
+            supervisor = supervisor.where(account.id == supervisor_id)
         if supervisor_password_hash is not None:
-            supervisor = supervisor.where(supervisors_table.c.password == supervisor_password_hash)
-        supervisor_email_reference = conn.scalar(
-            supervisor.order_by(supervisors_table.c.id).limit(1).with_for_update()
-        )
-        if supervisor_email_reference is None:
+            supervisor = supervisor.where(account.password == supervisor_password_hash)
+        if conn.scalar(supervisor) is None:
             logger.warning(
                 "Supervisor %s not found for link request",
                 mask_email_reference(supervisor_email_hash),
@@ -938,6 +1044,7 @@ def create_supervisor_link_request(
             insert(supervisor_link_requests_table).values(
                 supervisor_email=supervisor_email_reference,
                 user_personnummer=pnr_hash,
+                created_at=datetime.now(timezone.utc),
             )
         )
 
@@ -949,17 +1056,16 @@ def create_supervisor_link_request(
     return True, "created"
 
 
-def user_accept_link_request(personnummer_hash: str, supervisor_email_hash: str) -> bool:
+def user_accept_link_request(
+    personnummer_hash: str,
+    supervisor_email_hash: int | str,
+    *,
+    verify_selection: Callable[[str, datetime], bool] | None = None,
+) -> bool:
     # Accept a supervisor link request and create the connection.
     if not _is_valid_hash(personnummer_hash):
         logger.warning("Avvisade ogiltig hash för personnummer")
         return False
-    try:
-        email_values = _email_reference_values(supervisor_email_hash)
-    except ValueError:
-        logger.warning("Avvisade ogiltig e-postreferens")
-        return False
-
     with get_engine().begin() as conn:
         if conn.dialect.name == "sqlite":
             conn.exec_driver_sql("BEGIN IMMEDIATE")
@@ -971,31 +1077,31 @@ def user_accept_link_request(personnummer_hash: str, supervisor_email_hash: str)
         )
         if conn.scalar(account) is None or conn.scalar(pending_account) is not None:
             return False
-        active_supervisors = (
-            select(supervisors_table.c.id)
-            .where(supervisors_table.c.email.in_(email_values))
-            .order_by(supervisors_table.c.id)
-            .with_for_update()
+        request_row = _person_link_selection(
+            conn,
+            supervisor_link_requests_table,
+            personnummer_hash,
+            supervisor_email_hash,
+            verify_selection,
         )
-        if not conn.scalars(active_supervisors).all():
+        if request_row is None:
             return False
-        request_row = conn.execute(
-            select(
-                supervisor_link_requests_table.c.id,
-                supervisor_link_requests_table.c.supervisor_email,
-            ).where(
-                supervisor_link_requests_table.c.supervisor_email.in_(email_values),
-                supervisor_link_requests_table.c.user_personnummer == personnummer_hash,
-            )
-        ).first()
-        if not request_row:
+        scope = _portal_owner_for_link_reference(
+            conn,
+            request_row.supervisor_email,
+            _person_link_references(conn, personnummer_hash),
+            lock=True,
+        )
+        if scope is None:
             return False
+        owner, references = scope
 
+        requests = supervisor_link_requests_table.c
         consumed = conn.execute(
             delete(supervisor_link_requests_table).where(
-                supervisor_link_requests_table.c.id == request_row.id,
-                supervisor_link_requests_table.c.supervisor_email == request_row.supervisor_email,
-                supervisor_link_requests_table.c.user_personnummer == personnummer_hash,
+                requests.id == request_row.id,
+                requests.supervisor_email == request_row.supervisor_email,
+                requests.user_personnummer == personnummer_hash,
             )
         )
         if consumed.rowcount != 1:
@@ -1003,44 +1109,29 @@ def user_accept_link_request(personnummer_hash: str, supervisor_email_hash: str)
 
         existing_connection = conn.execute(
             select(supervisor_connections_table.c.id).where(
-                supervisor_connections_table.c.supervisor_email == request_row.supervisor_email,
+                supervisor_connections_table.c.supervisor_email.in_(references),
                 supervisor_connections_table.c.user_personnummer == personnummer_hash,
             )
         ).first()
         if not existing_connection:
             conn.execute(
                 insert(supervisor_connections_table).values(
-                    supervisor_email=request_row.supervisor_email,
+                    supervisor_email=owner,
                     user_personnummer=personnummer_hash,
-                    created_at=func.now(),
+                    created_at=datetime.now(timezone.utc),
                 )
             )
 
     return True
 
 
-def user_reject_link_request(personnummer_hash: str, supervisor_email_hash: str) -> bool:
+def user_reject_link_request(
+    personnummer_hash: str,
+    supervisor_email_hash: int | str,
+    *,
+    verify_selection: Callable[[str, datetime], bool] | None = None,
+) -> bool:
     # Reject a supervisor link request.
-    if not _is_valid_hash(personnummer_hash):
-        logger.warning("Avvisade ogiltig hash för personnummer")
-        return False
-    try:
-        email_values = _email_reference_values(supervisor_email_hash)
-    except ValueError:
-        logger.warning("Avvisade ogiltig e-postreferens")
-        return False
-    with get_engine().begin() as conn:
-        result = conn.execute(
-            delete(supervisor_link_requests_table).where(
-                supervisor_link_requests_table.c.supervisor_email.in_(email_values),
-                supervisor_link_requests_table.c.user_personnummer == personnummer_hash,
-            )
-        )
-    return result.rowcount > 0
-
-
-def user_remove_supervisor_connection(personnummer_hash: str, supervisor_email_hash: str) -> bool:
-    # Remove a supervisor connection from the user side.
     if not _is_valid_hash(personnummer_hash):
         logger.warning("Avvisade ogiltig hash för personnummer")
         return False
@@ -1048,18 +1139,29 @@ def user_remove_supervisor_connection(personnummer_hash: str, supervisor_email_h
         if conn.dialect.name == "sqlite":
             conn.exec_driver_sql("BEGIN IMMEDIATE")
         lock_private_account_writes(conn, personnummer_hash)
-        try:
-            aliases = connection_aliases_for_person(conn, personnummer_hash, supervisor_email_hash)
-        except ValueError:
-            logger.warning("Avvisade ogiltig e-postreferens")
+        row = _person_link_selection(
+            conn,
+            supervisor_link_requests_table,
+            personnummer_hash,
+            supervisor_email_hash,
+            verify_selection,
+        )
+        if row is None:
             return False
+        requests = supervisor_link_requests_table.c
         result = conn.execute(
-            delete(supervisor_connections_table).where(
-                supervisor_connections_table.c.supervisor_email.in_(aliases),
-                supervisor_connections_table.c.user_personnummer == personnummer_hash,
+            delete(supervisor_link_requests_table).where(
+                requests.id == row.id,
+                requests.supervisor_email == row.supervisor_email,
+                requests.user_personnummer == personnummer_hash,
             )
         )
     return result.rowcount > 0
+
+
+def user_remove_supervisor_connection(personnummer_hash: str, supervisor_email_hash: str) -> bool:
+    # Remove a supervisor connection from the user side.
+    return _remove_person_connection(personnummer_hash, supervisor_email_hash)
 
 
 def admin_link_supervisor_to_user(

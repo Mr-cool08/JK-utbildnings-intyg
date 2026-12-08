@@ -25,12 +25,14 @@
                     <span class="connection-meta">Vill koppla ditt konto</span>
                 </div>
                 <div class="connection-actions">
-                    <form method="post" action="{{ url_for('user_accept_link_request_route', supervisor_hash=request.supervisor_email) }}">
+                    <form method="post" action="{{ url_for('user_accept_link_request_by_id_route', request_id=request.request_id) }}">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <input type="hidden" name="request_proof" value="{{ request.action_proof }}">
                         <button type="submit" class="btn">Godkänn</button>
                     </form>
-                    <form method="post" action="{{ url_for('user_reject_link_request_route', supervisor_hash=request.supervisor_email) }}">
+                    <form method="post" action="{{ url_for('user_reject_link_request_by_id_route', request_id=request.request_id) }}">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <input type="hidden" name="request_proof" value="{{ request.action_proof }}">
                         <button type="submit" class="btn btn-secondary">Avböj</button>
                     </form>
                 </div>
@@ -163,6 +165,7 @@
                 </div>
                 <form method="post" action="{{ url_for('user_remove_supervisor_connection_by_id_route', connection_id=connection.connection_id) }}" data-remove-connection>
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="connection_proof" value="{{ connection.action_proof }}">
                     <button type="submit" class="btn btn-danger">Ta bort koppling</button>
                 </form>
             </li>

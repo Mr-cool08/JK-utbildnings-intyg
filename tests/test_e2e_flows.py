@@ -1,11 +1,20 @@
 import io
+import re
 from urllib.parse import urlsplit
 
 import app
 import functions
+from secrets import token_urlsafe
 import pytest
 from admin_test_helpers import activate_private_test_account
 from course_categories import COURSE_CATEGORIES
+from services.admin_work_companies import create_company
+from sqlalchemy import select
+
+
+_LINK_PERSONNUMMER = "9001011234"
+_LINK_PDF_NAME = "Syntetiskt utbildningsintyg.pdf"
+_LINK_PDF = b"%PDF-1.4\n%%EOF"
 
 
 def _csrf_token(client) -> str:
@@ -52,6 +61,82 @@ def _supervisor_login(client, orgnr: str, password: str) -> None:
     )
     assert response.status_code == 302
     assert response.headers.get("Location", "").endswith("/foretagskonto")
+
+
+def _dashboard_form(client, path: str, *, owner: str | None = None) -> dict[str, str]:
+    response = client.get("/dashboard")
+    assert response.status_code == 200
+    dashboard = response.get_data(as_text=True)
+    form = re.search(
+        rf'<form\b[^>]*\baction="{re.escape(path)}"[^>]*>(.*?)</form>',
+        dashboard,
+        re.DOTALL,
+    )
+    assert form is not None, f"Hittade inget formulär för {path}"
+    if owner is not None:
+        row_start = dashboard.rfind("<li>", 0, form.start())
+        assert row_start >= 0
+        assert f"<strong>{owner}</strong>" in dashboard[row_start:form.start()]
+    fields = re.findall(
+        r'\bname="(csrf_token|request_proof|connection_proof)"\s+value="([^"]+)"',
+        form[1],
+    )
+    return dict(fields)
+
+
+def _active_company(orgnr: str, name: str, address: str, password: str) -> int:
+    company_id = create_company(
+        {
+            "orgnr": orgnr,
+            "name": name,
+            "email": address,
+            "login_name": name,
+            "invoice_address": "Exempelgatan 1",
+            "invoice_contact": "Testkontakt",
+            "invoice_reference": "Prov",
+        },
+        actor=1,
+    )
+    assert functions.supervisor_activate_account(address, password)
+    return company_id
+
+
+def _private_account_with_certificate(engine):
+    password = token_urlsafe(24)
+    registered = functions.register_standard_account(
+        "Syntetisk privatkund", "privatkund@example.test", _LINK_PERSONNUMMER,
+    )
+    identity = registered["personnummer_hash"]
+    assert activate_private_test_account(password, identity)
+    with engine.begin() as conn:
+        pdf_id = conn.execute(
+            functions.user_pdfs_table.insert().values(
+                personnummer=identity, filename=_LINK_PDF_NAME, content=_LINK_PDF,
+            )
+        ).inserted_primary_key[0]
+    client = app.app.test_client()
+    _user_login(client, _LINK_PERSONNUMMER, password)
+    return client, identity, f"/foretagskonto/standardkonto/{identity}/pdf/{pdf_id}"
+
+
+def _company_request(client) -> str:
+    response = client.post(
+        "/foretagskonto/kopplingsforfragan",
+        data={"personnummer": _LINK_PERSONNUMMER, "csrf_token": _csrf_token(client)},
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    return response.get_data(as_text=True)
+
+
+def _assert_company_certificate(client, path: str, *, visible: bool) -> None:
+    portal = client.get("/foretagskonto")
+    assert portal.status_code == 200
+    assert (_LINK_PDF_NAME in portal.get_data(as_text=True)) == visible
+    document = client.get(path)
+    assert document.status_code == (200 if visible else 404)
+    if visible:
+        assert document.data == _LINK_PDF
 
 
 @pytest.mark.allow_public_rate_limited
@@ -280,11 +365,14 @@ def test_e2e_foretagskonto_flow_application_to_link_request_and_acceptance(
     assert dashboard.status_code == 200
     assert "Väntande kopplingsförfrågningar" in dashboard.get_data(as_text=True)
 
-    user_csrf = _csrf_token(user_client)
+    requests = functions.supervisor_link_requests_table.c
+    with empty_db.connect() as conn:
+        request_id = conn.execute(
+            select(requests.id).where(requests.user_personnummer == personnummer_hash)
+        ).scalar_one()
+    approve_path = f"/dashboard/kopplingsforfragan/id/{request_id}/godkann"
     accept_response = user_client.post(
-        f"/dashboard/kopplingsforfragan/{supervisor_hash}/godkann",
-        data={"csrf_token": user_csrf},
-        follow_redirects=True,
+        approve_path, data=_dashboard_form(user_client, approve_path), follow_redirects=True,
     )
     assert accept_response.status_code == 200
     assert "Kopplingen är nu aktiv." in accept_response.get_data(as_text=True)
@@ -298,6 +386,169 @@ def test_e2e_foretagskonto_flow_application_to_link_request_and_acceptance(
         ).first()
 
     assert connection is not None
+
+
+def test_company_requests_and_private_decisions_follow_the_selected_owner(empty_db):
+    alpha_orgnr, beta_orgnr = "5500000012", "5500000020"
+    alpha_address = "alfa@example.test"
+    beta_address = "beta@example.test"
+    alpha_reference = functions.hash_value(beta_address)
+    alpha_password, beta_password = token_urlsafe(24), token_urlsafe(24)
+    alpha_company_id = _active_company(
+        alpha_orgnr, "Syntetiska Alfa AB", alpha_address, alpha_password,
+    )
+    _active_company(beta_orgnr, "Syntetiska Beta AB", beta_address, beta_password)
+    # Äldre data kan innehålla olika företagsinloggningar med hash- och klartextreferenser.
+    with empty_db.begin() as conn:
+        logins = functions.company_users_table
+        conn.execute(
+            logins.update().where(logins.c.company_id == alpha_company_id).values(email=alpha_reference)
+        )
+        credentials = functions.supervisors_table
+        conn.execute(
+            credentials.update().where(credentials.c.email == alpha_address).values(email=alpha_reference)
+        )
+
+    alpha, beta = app.app.test_client(), app.app.test_client()
+    _supervisor_login(alpha, alpha_orgnr, alpha_password)
+    _supervisor_login(beta, beta_orgnr, beta_password)
+    private, identity, document = _private_account_with_certificate(empty_db)
+    _assert_company_certificate(alpha, document, visible=False)
+    _assert_company_certificate(beta, document, visible=False)
+
+    assert "Kopplingsförfrågan har skickats." in _company_request(alpha)
+    assert "Kopplingsförfrågan har skickats." in _company_request(beta)
+    assert "Det finns redan en kopplingsförfrågan" in _company_request(beta)
+
+    requests = functions.supervisor_link_requests_table.c
+    pending = select(requests.supervisor_email, requests.id).where(requests.user_personnummer == identity)
+    with empty_db.connect() as conn:
+        request_ids = dict(conn.execute(pending).tuples().all())
+    assert request_ids.keys() == {alpha_reference, beta_address}
+    alpha_approve = f"/dashboard/kopplingsforfragan/id/{request_ids[alpha_reference]}/godkann"
+    beta_reject = f"/dashboard/kopplingsforfragan/id/{request_ids[beta_address]}/avsla"
+
+    old_alpha_form = _dashboard_form(private, alpha_approve, owner="Syntetiska Alfa AB")
+    assert old_alpha_form["request_proof"]
+    beta_form = _dashboard_form(private, beta_reject, owner="Syntetiska Beta AB")
+    rejected = private.post(beta_reject, data=beta_form, follow_redirects=True)
+    assert "Kopplingsförfrågan har avböjts." in rejected.get_data(as_text=True)
+    with empty_db.connect() as conn:
+        assert conn.execute(pending).one() == (alpha_reference, request_ids[alpha_reference])
+    _assert_company_certificate(alpha, document, visible=False)
+    _assert_company_certificate(beta, document, visible=False)
+    assert "Kopplingsförfrågan har skickats." in _company_request(beta)
+    with empty_db.connect() as conn:
+        assert dict(conn.execute(pending).tuples().all()) == request_ids
+
+    approved = private.post(alpha_approve, data=old_alpha_form, follow_redirects=True)
+    assert "Kopplingen är nu aktiv." in approved.get_data(as_text=True)
+    with empty_db.connect() as conn:
+        assert conn.execute(pending).one() == (beta_address, request_ids[beta_address])
+    _assert_company_certificate(alpha, document, visible=True)
+    _assert_company_certificate(beta, document, visible=False)
+
+    rejected = private.post(
+        beta_reject, data=_dashboard_form(private, beta_reject), follow_redirects=True,
+    )
+    assert "Kopplingsförfrågan har avböjts." in rejected.get_data(as_text=True)
+    with empty_db.connect() as conn:
+        assert conn.execute(pending).first() is None
+    _assert_company_certificate(alpha, document, visible=True)
+    _assert_company_certificate(beta, document, visible=False)
+
+    assert "Standardkontot är redan kopplat till ditt konto." in _company_request(alpha)
+    assert "Kopplingsförfrågan har skickats." in _company_request(beta)
+    with empty_db.connect() as conn:
+        assert conn.execute(pending).one() == (beta_address, request_ids[alpha_reference])
+    # SQLite kan återanvända Alfa-radens nummer. Det öppna gamla formuläret avser ändå Alfa.
+    old_alpha_form["csrf_token"] = _csrf_token(private)
+    stale = private.post(alpha_approve, data=old_alpha_form, follow_redirects=True)
+    assert "Kopplingsförfrågan kunde inte godkännas." in stale.get_data(as_text=True)
+    with empty_db.connect() as conn:
+        assert conn.execute(pending).one() == (beta_address, request_ids[alpha_reference])
+    _assert_company_certificate(beta, document, visible=False)
+
+    approved = private.post(
+        alpha_approve, data=_dashboard_form(private, alpha_approve), follow_redirects=True,
+    )
+    assert "Kopplingen är nu aktiv." in approved.get_data(as_text=True)
+    _assert_company_certificate(alpha, document, visible=True)
+    _assert_company_certificate(beta, document, visible=True)
+
+    connections = functions.supervisor_connections_table.c
+    linked = select(connections.supervisor_email, connections.id).where(
+        connections.user_personnummer == identity,
+    )
+    with empty_db.connect() as conn:
+        connection_ids = dict(conn.execute(linked).tuples().all())
+    assert connection_ids.keys() == {alpha_reference, beta_address}
+    disconnect = f"/dashboard/kopplingar/id/{connection_ids[beta_address]}/ta-bort"
+    old_beta_link_form = _dashboard_form(private, disconnect, owner="Syntetiska Beta AB")
+    removed = private.post(disconnect, data=old_beta_link_form, follow_redirects=True)
+    assert "Kopplingen har tagits bort." in removed.get_data(as_text=True)
+    with empty_db.connect() as conn:
+        assert conn.execute(linked).one() == (alpha_reference, connection_ids[alpha_reference])
+    _assert_company_certificate(alpha, document, visible=True)
+    _assert_company_certificate(beta, document, visible=False)
+
+    assert "Kopplingsförfrågan har skickats." in _company_request(beta)
+    approved = private.post(
+        alpha_approve, data=_dashboard_form(private, alpha_approve), follow_redirects=True,
+    )
+    assert "Kopplingen är nu aktiv." in approved.get_data(as_text=True)
+    with empty_db.connect() as conn:
+        assert dict(conn.execute(linked).tuples().all()) == connection_ids
+    old_beta_link_form["csrf_token"] = _csrf_token(private)
+    stale = private.post(disconnect, data=old_beta_link_form, follow_redirects=True)
+    assert "Kopplingen kunde inte tas bort." in stale.get_data(as_text=True)
+    _assert_company_certificate(alpha, document, visible=True)
+    _assert_company_certificate(beta, document, visible=True)
+
+
+def test_private_portal_preserves_verified_legacy_company_records(empty_db):
+    orgnr, address = "5500000012", "alfa@example.test"
+    password = token_urlsafe(24)
+    _active_company(orgnr, "Syntetiska Alfa AB", address, password)
+    legacy_reference = functions.hash_value(address)
+    company = app.app.test_client()
+    _supervisor_login(company, orgnr, password)
+    private, identity, document = _private_account_with_certificate(empty_db)
+
+    requests = functions.supervisor_link_requests_table
+    connections = functions.supervisor_connections_table
+    with empty_db.begin() as conn:
+        pending_id = conn.execute(
+            requests.insert().values(supervisor_email=legacy_reference, user_personnummer=identity)
+        ).inserted_primary_key[0]
+    assert "Det finns redan en kopplingsförfrågan" in _company_request(company)
+    _assert_company_certificate(company, document, visible=False)
+
+    approve_path = f"/dashboard/kopplingsforfragan/id/{pending_id}/godkann"
+    approved = private.post(
+        approve_path, data=_dashboard_form(private, approve_path), follow_redirects=True,
+    )
+    assert "Kopplingen är nu aktiv." in approved.get_data(as_text=True)
+    _assert_company_certificate(company, document, visible=True)
+    with empty_db.begin() as conn:
+        assert conn.scalar(select(requests.c.id)) is None
+        assert conn.execute(select(connections.c.supervisor_email)).one() == (address,)
+        old_connection_id = conn.execute(
+            connections.insert().values(supervisor_email=legacy_reference, user_personnummer=identity)
+        ).inserted_primary_key[0]
+        conn.execute(connections.delete().where(connections.c.supervisor_email == address))
+
+    _assert_company_certificate(company, document, visible=True)
+    assert "Standardkontot är redan kopplat till ditt konto." in _company_request(company)
+    disconnect = f"/dashboard/kopplingar/id/{old_connection_id}/ta-bort"
+    removed = private.post(
+        disconnect, data=_dashboard_form(private, disconnect), follow_redirects=True,
+    )
+    assert "Kopplingen har tagits bort." in removed.get_data(as_text=True)
+    _assert_company_certificate(company, document, visible=False)
+    with empty_db.connect() as conn:
+        assert conn.scalar(select(connections.c.id)) is None
+        assert conn.scalar(select(requests.c.id)) is None
 
 
 # Copyright (c) Liam Suorsa and Mika Suorsa
