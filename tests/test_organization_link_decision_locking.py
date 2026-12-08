@@ -210,7 +210,7 @@ def test_portal_approval_creates_readable_reference_with_old_plaintext_link(empt
     )
     assert approved.status_code == 302
     assert client.get(document).status_code == 404
-    assert user_create_user("Tillfälligt privatlösenord 1", identity)
+    assert activate_private_test_account("Tillfälligt privatlösenord 1", identity)
     response = client.get(document)
     assert response.status_code == 200 and response.data.startswith(b"%PDF-1.4")
     with empty_db.connect() as conn:
