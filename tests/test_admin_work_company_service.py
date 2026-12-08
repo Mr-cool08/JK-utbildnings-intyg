@@ -6,7 +6,7 @@ from secrets import token_urlsafe
 from threading import Barrier
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from functions.applications import list_companies_for_invoicing
 from functions.database import (
@@ -977,6 +977,308 @@ def test_billing_export_keeps_existing_counts_and_quotes_cells(company_db):
     assert len(records) == 2
     assert records[1][:7] == ["'=Test", FIRST_ORG, "'+Test", "", "'@Kod", "1", "Fakturaadress"]
     assert "example.com" not in str(records)
+
+
+@pytest.fixture(params=["empty_db", "admin_postgres"], ids=["sqlite", "postgres"])
+def legacy_company_references_db(request):
+    return request.getfixturevalue(request.param)
+
+
+@pytest.fixture(
+    params=[
+        pytest.param(("target@example.test", "  ", "  "), id="ascii"),
+        pytest.param(("mål@example.test", "\t\u00a0", "\u2003\t"), id="unicode"),
+    ]
+)
+def legacy_company_reference(request):
+    address, leading, trailing = request.param
+    return (
+        address,
+        f"{leading}{address.upper()}{trailing}",
+        f"{leading}{hash_value(address).upper()}{trailing}",
+    )
+
+
+@pytest.mark.parametrize("operation", ["create", "add", "update"])
+@pytest.mark.parametrize(
+    ("dependency_table", "hashed"),
+    [
+        pytest.param(supervisor_connections_table, False, id="connection"),
+        pytest.param(supervisor_link_requests_table, True, id="pending-request"),
+    ],
+)
+def test_legacy_dependency_blocks_company_address_assignment(
+    legacy_company_references_db, legacy_company_reference, operation, dependency_table, hashed
+):
+    engine = legacy_company_references_db
+    candidate, stored_plaintext, stored_hash = legacy_company_reference
+    original = "original@example.test"
+    _, pnr_hash = _person(engine)
+    stored_reference = stored_hash if hashed else stored_plaintext
+    company_id = None
+    if operation == "add":
+        company_id = _company_without_login(engine)
+    elif operation == "update":
+        company_id = _company(FIRST_ORG, original)
+        login = companies.get_company(company_id)["logins"][0]
+    with engine.begin() as conn:
+        conn.execute(
+            dependency_table.insert().values(
+                supervisor_email=stored_reference, user_personnummer=pnr_hash,
+            )
+        )
+
+    with pytest.raises(companies.CompanyError) as conflict:
+        if operation == "create":
+            _company(FIRST_ORG, candidate, active=False)
+        elif operation == "add":
+            companies.add_login(
+                company_id, {"name": "Ny kontakt", "email": candidate}, actor=ACTOR
+            )
+        else:
+            companies.update_login(
+                company_id, login["id"], {"name": "Ny kontakt", "email": candidate},
+                version=login["version"], actor=ACTOR,
+            )
+
+    assert conflict.value.status == 409
+    with engine.connect() as conn:
+        assert conn.scalars(select(companies_table.c.id)).all() == (
+            [] if company_id is None else [company_id]
+        )
+        expected_logins = [original] if operation == "update" else []
+        assert conn.scalars(select(company_users_table.c.email)).all() == expected_logins
+        assert conn.scalars(select(supervisors_table.c.email)).all() == expected_logins
+        assert conn.scalars(select(pending_supervisors_table.c.email)).all() == []
+        assert conn.scalars(select(dependency_table.c.supervisor_email)).all() == [
+            stored_reference
+        ]
+
+
+@pytest.mark.parametrize("operation", ["delete_login", "delete_company"])
+def test_legacy_dependency_deletion_respects_company_ownership(
+    legacy_company_references_db, legacy_company_reference, operation
+):
+    engine = legacy_company_references_db
+    target, target_plain, target_hash = legacy_company_reference
+    other = "mal@example.test"
+    target_handled_by = target_hash if target.isascii() else target_plain
+    company_id = _company(FIRST_ORG, target)
+    other_company = _company(SECOND_ORG, other)
+    person_id, pnr_hash = _person(engine)
+    with engine.begin() as conn:
+        for dependency_table in (supervisor_connections_table, supervisor_link_requests_table):
+            conn.execute(
+                dependency_table.insert(),
+                [
+                    {"supervisor_email": reference, "user_personnummer": pnr_hash}
+                    for reference in (target_plain, target_hash, other)
+                ],
+            )
+        conn.execute(
+            supervisor_password_resets_table.insert(),
+            [
+                {"email": reference, "token_hash": hash_value(f"test reset {reference}")}
+                for reference in (target_plain, target_hash, other)
+            ],
+        )
+        conn.execute(
+            organization_link_requests_table.insert(),
+            [
+                {
+                    "orgnr_normalized": orgnr,
+                    "user_personnummer": pnr_hash,
+                    "user_name": "Testperson",
+                    "user_email": "person@example.test",
+                    "status": "approved",
+                    "handled_by_supervisor_email": target_handled_by,
+                }
+                for orgnr in (FIRST_ORG, SECOND_ORG)
+            ],
+        )
+
+    detail = companies.get_company(company_id)
+    login, = detail["logins"]
+    if operation == "delete_login":
+        companies.delete_login(company_id, login["id"], actor=ACTOR, version=login["version"])
+    else:
+        companies.delete_company(company_id, actor=ACTOR, version=detail["version"])
+
+    assert companies.get_company(other_company)["logins"][0]["email"] == other
+    with engine.connect() as conn:
+        for dependency_table in (supervisor_connections_table, supervisor_link_requests_table):
+            assert conn.scalars(select(dependency_table.c.supervisor_email)).all() == [other]
+        assert conn.scalars(select(supervisor_password_resets_table.c.email)).all() == [other]
+        assert conn.scalars(select(supervisors_table.c.email)).all() == [other]
+        request = organization_link_requests_table
+        expected_handled_by = {SECOND_ORG: target_handled_by}
+        if operation == "delete_login":
+            expected_handled_by[FIRST_ORG] = None
+        assert dict(
+            conn.execute(select(request.c.orgnr_normalized, request.c.handled_by_supervisor_email))
+            .tuples().all()
+        ) == expected_handled_by
+        assert conn.scalar(select(users_table.c.id)) == person_id
+        assert conn.scalar(select(user_pdfs_table.c.filename)) == "Testintyg.pdf"
+
+
+def test_legacy_dependency_deletion_refuses_conflicting_company_owner(
+    legacy_company_references_db, legacy_company_reference,
+):
+    engine = legacy_company_references_db
+    address, stored_plaintext, stored_hash = legacy_company_reference
+    company_id = _company(FIRST_ORG, address)
+    other_company = _company(SECOND_ORG, "other@example.test")
+    _, pnr_hash = _person(engine)
+    legacy_alternate = stored_hash if address.isascii() else stored_plaintext
+    with engine.begin() as conn:
+        conn.execute(
+            company_users_table.insert().values(
+                company_id=other_company, role="foretagskonto",
+                name="Äldre kontakt", email=legacy_alternate,
+            )
+        )
+        conn.execute(
+            supervisor_connections_table.insert().values(
+                supervisor_email=legacy_alternate, user_personnummer=pnr_hash,
+            )
+        )
+    login, = companies.get_company(company_id)["logins"]
+
+    with pytest.raises(companies.CompanyError) as conflict:
+        companies.delete_login(company_id, login["id"], actor=ACTOR, version=login["version"])
+
+    assert conflict.value.status == 409
+    with engine.connect() as conn:
+        assert set(conn.scalars(select(company_users_table.c.email))) == {
+            address, "other@example.test", legacy_alternate,
+        }
+        assert set(conn.scalars(select(supervisors_table.c.email))) == {
+            address, "other@example.test",
+        }
+        assert conn.scalars(select(supervisor_connections_table.c.supervisor_email)).all() == [
+            legacy_alternate
+        ]
+
+
+@pytest.mark.parametrize("plaintext_source", ["account", "reset"])
+def test_legacy_dependency_deletion_resolves_hashed_membership(
+    legacy_company_references_db, plaintext_source,
+):
+    engine = legacy_company_references_db
+    address = "target@example.test"
+    reference = hash_value(address)
+    legacy_hash = f"  {reference.upper()}  "
+    legacy_address = "  Target@Example.Test  "
+    company_id = _company_without_login(engine)
+    login_id = _seed_legacy_login(engine, company_id, address)
+    _, pnr_hash = _person(engine)
+    with engine.begin() as conn:
+        if plaintext_source == "account":
+            conn.execute(
+                supervisors_table.update()
+                .where(supervisors_table.c.email == reference)
+                .values(email=legacy_address)
+            )
+        reset_address = legacy_address if plaintext_source == "reset" else legacy_hash
+        conn.execute(
+            supervisor_password_resets_table.insert().values(
+                email=reset_address, token_hash=hash_value("syntetisk återställning"),
+            )
+        )
+        conn.execute(
+            supervisor_connections_table.insert().values(
+                supervisor_email=legacy_hash, user_personnummer=pnr_hash,
+            )
+        )
+    login, = companies.get_company(company_id)["logins"]
+    assert login["id"] == login_id
+
+    companies.delete_login(company_id, login_id, actor=ACTOR, version=login["version"])
+
+    with engine.connect() as conn:
+        for table in (
+            company_users_table, supervisors_table,
+            supervisor_connections_table, supervisor_password_resets_table,
+        ):
+            assert conn.scalar(select(table.c.id)) is None
+
+
+def test_legacy_dependency_deletion_refuses_ambiguous_credentials(legacy_company_references_db):
+    engine = legacy_company_references_db
+    address = "target@example.test"
+    alternate = "  Target@Example.Test  "
+    company_id = _company(FIRST_ORG, address)
+    with engine.begin() as conn:
+        conn.execute(
+            supervisors_table.insert().values(
+                name="Äldre kontakt", email=alternate, password=hash_password("test-pass-12345"),
+            )
+        )
+    login, = companies.get_company(company_id)["logins"]
+
+    with pytest.raises(companies.CompanyError) as conflict:
+        companies.delete_login(company_id, login["id"], actor=ACTOR, version=login["version"])
+
+    assert conflict.value.status == 409
+    with engine.connect() as conn:
+        assert conn.scalar(select(company_users_table.c.id)) == login["id"]
+        assert set(conn.scalars(select(supervisors_table.c.email))) == {address, alternate}
+
+
+@pytest.mark.parametrize("operation", ["delete_login", "delete_company"])
+def test_postgres_deletion_includes_concurrently_activated_login(admin_postgres, operation):
+    address = "target@example.test"
+    password = token_urlsafe(24)
+    company_id = _company(FIRST_ORG, address, active=False)
+    if operation == "delete_company":
+        _seed_legacy_login(admin_postgres, company_id, "other-login@example.test")
+    detail = companies.get_company(company_id)
+    login = next(row for row in detail["logins"] if row["email"] == address)
+    pending = pending_supervisors_table.c
+    with admin_postgres.connect() as conn:
+        account = conn.execute(
+            select(pending.id, pending.activation_token).where(pending.email == address)
+        ).one()
+
+    deletion_connection = None
+    activation_connection = None
+
+    def activate_before_pending_lock(conn, _cursor, statement, _params, _context, _executemany):
+        nonlocal deletion_connection, activation_connection
+        dbapi_connection = conn.connection.driver_connection
+        if deletion_connection is not None:
+            if dbapi_connection is not deletion_connection and activation_connection is None:
+                activation_connection = dbapi_connection
+                conn.exec_driver_sql("SET LOCAL lock_timeout = '5s'")
+            return
+        sql = " ".join(statement.upper().split())
+        if sql.startswith("SELECT ") and " FROM PENDING_SUPERVISORS " in sql and " FOR UPDATE" in sql:
+            # Commit the activation on a second connection before the deletion reads pending rows.
+            deletion_connection = dbapi_connection
+            assert supervisor_activate_account(
+                address, password, account_id=account.id, activation_token=account.activation_token,
+            )
+
+    event.listen(admin_postgres, "before_cursor_execute", activate_before_pending_lock)
+    try:
+        if operation == "delete_login":
+            companies.delete_login(company_id, login["id"], actor=ACTOR, version=login["version"])
+        else:
+            companies.delete_company(company_id, actor=ACTOR, version=detail["version"])
+    finally:
+        event.remove(admin_postgres, "before_cursor_execute", activate_before_pending_lock)
+
+    assert deletion_connection is not None
+    assert activation_connection is not None
+    assert activation_connection is not deletion_connection
+    with admin_postgres.connect() as conn:
+        for table in (company_users_table, supervisors_table, pending_supervisors_table):
+            assert conn.scalar(select(table.c.id)) is None
+        assert conn.scalar(select(companies_table.c.id)) == (
+            company_id if operation == "delete_login" else None
+        )
+    assert not verify_supervisor_credentials(address, password)
 
 
 # Copyright (c) Liam Suorsa and Mika Suorsa

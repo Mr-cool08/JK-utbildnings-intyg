@@ -9,9 +9,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, NamedTuple, Optional
 
-from sqlalchemy import Table, delete, func, insert, or_, select, union, update
+from sqlalchemy import (
+    LargeBinary, Table, and_, cast, delete, func, insert, or_, select, union, update,
+)
 from sqlalchemy.engine import Connection, Row
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.sql import ColumnElement
 
 from functions.database import (
     companies_table,
@@ -57,20 +60,58 @@ def _email_reference_values(value: str) -> tuple[str, ...]:
     return email_lookup_values(reference)
 
 
+def company_email_reference_matches(
+    conn: Connection,
+    field: ColumnElement[str],
+    references: Sequence[str],
+    *,
+    include_legacy_spellings: bool = False,
+) -> ColumnElement[bool]:
+    normalized = {reference.strip().lower() for reference in references}
+    ordinary_match = func.lower(func.trim(field)).in_(normalized)
+    if not include_legacy_spellings or not normalized:
+        return ordinary_match
+
+    # SQL hanterar vanliga blanksteg och ASCII. Verifiera övriga stavningar
+    # med samma Python-normalisering som används när e-postreferenser skapas.
+    if conn.dialect.name == "sqlite":
+        byte_length = func.length(cast(field, LargeBinary))
+    else:
+        byte_length = func.octet_length(func.convert_to(field, "UTF8"))
+        field = field.collate("C")
+        ordinary_match = func.lower(func.trim(field)).in_(normalized)
+    exceptional = or_(
+        byte_length != func.length(field),
+        func.trim(field, " \t\n\v\f\r\x1c\x1d\x1e\x1f") != func.trim(field),
+    )
+    candidates = select(field).where(exceptional).distinct().execution_options(yield_per=100)
+    matches = set()
+    with conn.execute(candidates) as rows:
+        for value in rows.scalars():
+            try:
+                if normalize_email_reference(value) in normalized:
+                    matches.add(value)
+            except ValueError:
+                continue
+    return or_(and_(~exceptional, ordinary_match), field.in_(matches))
+
+
 def company_credential_rows(
     conn: Connection,
     references: Sequence[str],
     *,
     lock: bool = False,
     nowait: bool = False,
+    include_legacy_spellings: bool = False,
 ) -> dict[str, Sequence[Row[Any]]]:
-    normalized = {reference.strip().lower() for reference in references}
     matches = {}
     # Ta eventuella lås på aktiva konton före väntande konton.
     for status, table in (("active", supervisors_table), ("pending", pending_supervisors_table)):
         fields = table.c
         query = select(fields.id, fields.name, fields.email, fields.created_at).where(
-            func.lower(func.trim(fields.email)).in_(normalized),
+            company_email_reference_matches(
+                conn, fields.email, references, include_legacy_spellings=include_legacy_spellings
+            ),
         )
         if lock:
             query = query.order_by(fields.id).with_for_update(nowait=nowait)
@@ -94,11 +135,17 @@ def company_login_dependencies(
     references: Sequence[str],
     *,
     active_account: Row[Any] | None = None,
+    include_legacy_spellings: bool = False,
 ) -> CompanyLoginDependencies:
-    normalized = {reference.strip().lower() for reference in references}
     resets = supervisor_password_resets_table.c
     connection_count, request_count, reset_count = (
-        conn.scalar(select(func.count()).where(func.lower(func.trim(field)).in_(normalized))) or 0
+        conn.scalar(
+            select(func.count()).where(
+                company_email_reference_matches(
+                    conn, field, references, include_legacy_spellings=include_legacy_spellings
+                )
+            )
+        ) or 0
         for field in (
             supervisor_connections_table.c.supervisor_email,
             supervisor_link_requests_table.c.supervisor_email,

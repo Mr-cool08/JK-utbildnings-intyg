@@ -394,6 +394,30 @@ def test_old_relationships_cannot_gain_portal_access_by_attachment(legacy_db):
     assert audits == []
 
 
+@pytest.mark.parametrize("db_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgres"])
+def test_unicode_legacy_dependency_blocks_standalone_attachment(request, db_fixture):
+    engine = request.getfixturevalue(db_fixture)
+    company_id = _company(engine)
+    login_id = _account(engine, email="mål@example.test")
+    legacy_address = "\t\u00a0MÅL@EXAMPLE.TEST\u2003\t"
+    with engine.begin() as conn:
+        conn.execute(
+            supervisor_connections_table.insert().values(
+                supervisor_email=legacy_address, user_personnummer=hash_value("9001011234"),
+            )
+        )
+    login = legacy.get_login("active", login_id)
+
+    with pytest.raises(companies.CompanyError, match="före anknytning") as conflict:
+        _attach("active", login_id, company_id, login=login)
+
+    assert conflict.value.status == 409
+    assert legacy.get_login("active", login_id) == login
+    with engine.connect() as conn:
+        assert conn.scalar(select(company_users_table.c.id)) is None
+        assert conn.scalar(select(supervisor_connections_table.c.supervisor_email)) == legacy_address
+
+
 def test_attachment_validates_the_previewed_company_version_and_existing_login(legacy_db):
     engine, _ = legacy_db
     company = _company(engine)

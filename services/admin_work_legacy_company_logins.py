@@ -23,18 +23,19 @@ from functions.supervisors import (
     _email_reference_values,
     _new_activation_token,
     company_credential_rows,
+    company_email_reference_matches,
     company_login_dependencies,
-    find_company_login_addresses,
     get_company_portal_logins,
 )
 from services.admin_work_companies import (
     CompanyError,
+    _administrative_login_references,
     _check_version,
     _email,
     _event,
     _field,
     _lock_companies,
-    _login_connection_references,
+    _lock_company_credentials,
     _login_query,
     _reason,
     _stored_address,
@@ -61,38 +62,6 @@ def _sql_references(field, references: tuple[str, ...]):
     return _normalized(field).in_({reference.strip().lower() for reference in references})
 
 
-def _identity_references(conn: Connection, row: Row[Any]) -> tuple[str, ...]:
-    refs = _login_connection_references(conn, row)
-    if len(refs) != 1:
-        return refs
-    reference = refs[0]
-    known = find_company_login_addresses(conn, {reference}).get(reference)
-    if known is not None:
-        return (known, reference)
-
-    # A detached hash may only have plaintext evidence on a credential,
-    # an older reset or a company membership without an organization.
-    fields = (*[table.c.email for table in _ACCOUNTS.values()], _RELATED_FIELDS["reset_count"])
-    candidates = [select(_normalized(field)).where(field.contains("@")) for field in fields]
-    memberships = company_users_table.c
-    candidates.append(
-        select(_normalized(memberships.email)).where(
-            memberships.role == "foretagskonto", memberships.email.contains("@")
-        )
-    )
-    with conn.execute(
-        candidates[0].union(*candidates[1:]).execution_options(yield_per=100)
-    ) as rows:
-        for address in rows.scalars():
-            try:
-                aliases = _email_reference_values(address)
-            except ValueError:
-                continue
-            if reference in aliases:
-                return aliases
-    return refs
-
-
 def _memberships(
     conn: Connection, references: tuple[str, ...], *, lock: bool = False
 ) -> list[Row[Any]]:
@@ -102,7 +71,12 @@ def _memberships(
         .select_from(
             company_users_table.outerjoin(companies_table, companies_table.c.id == users.company_id)
         )
-        .where(users.role == "foretagskonto", _sql_references(users.email, references))
+        .where(
+            users.role == "foretagskonto",
+            company_email_reference_matches(
+                conn, users.email, references, include_legacy_spellings=lock
+            ),
+        )
     )
     if lock:
         query = query.order_by(users.id).with_for_update(of=company_users_table)
@@ -116,7 +90,9 @@ def _legacy_membership(memberships: list[Row[Any]]) -> Row[Any] | None:
 
 
 def _account_rows(conn: Connection, references: tuple[str, ...], *, lock: bool = False):
-    return company_credential_rows(conn, references, lock=lock)
+    if lock:
+        return _lock_company_credentials(conn, references)
+    return company_credential_rows(conn, references)
 
 
 def _detail(
@@ -233,7 +209,7 @@ def list_logins(
     with get_engine().connect() as conn:
         with conn.execute(statement.execution_options(yield_per=100)) as rows:
             for row in rows:
-                references = _identity_references(conn, row)
+                references = _administrative_login_references(conn, row)
                 if any(member.owner_id is not None for member in _memberships(conn, references)):
                     continue
                 total += 1
@@ -260,7 +236,7 @@ def get_login(status: str, login_id: int) -> dict[str, Any] | None:
         row = _read_account(conn, status, login_id)
         if row is None:
             return None
-        return _read_detail(conn, status, row, _identity_references(conn, row))
+        return _read_detail(conn, status, row, _administrative_login_references(conn, row))
 
 
 def _writable_login(
@@ -274,7 +250,7 @@ def _writable_login(
     current = _read_account(conn, status, login_id)
     if current is None:
         raise CompanyError("Företagsinloggningen finns inte längre i den här statusen.", 404)
-    references = _identity_references(conn, current)
+    references = _administrative_login_references(conn, current)
     if not references:
         raise CompanyError("Den äldre e-postreferensen behöver utredas.", 409, "email")
     matches = _account_rows(conn, references, lock=True)
@@ -340,7 +316,9 @@ def update_login(
                 for other in accounts
             ):
                 raise CompanyError("E-postadressen används redan av ett annat konto.", 409, "email")
-            previous = company_login_dependencies(conn, (*references, *revised_refs))
+            previous = company_login_dependencies(
+                conn, (*references, *revised_refs), include_legacy_spellings=True
+            )
             if previous.connection_count or previous.request_count:
                 raise CompanyError(
                     "Granska äldre personkopplingar och förfrågningar före adressändringen.",
@@ -348,7 +326,13 @@ def update_login(
                     "email",
                 )
             reset = supervisor_password_resets_table
-            conn.execute(delete(reset).where(_sql_references(reset.c.email, references)))
+            conn.execute(
+                delete(reset).where(
+                    company_email_reference_matches(
+                        conn, reset.c.email, references, include_legacy_spellings=True
+                    )
+                )
+            )
             values["email"] = address
             if status == "pending":
                 values["activation_token"] = _new_activation_token()
@@ -400,10 +384,12 @@ def attach_login(
         company = _lock_companies(conn, company_id)[company_id]
         _check_version(company, company_version, *_COMPANY_VERSION_FIELDS)
         _assert_target_free(conn, company_id)
-        row, _, detail = _writable_login(
+        row, references, detail = _writable_login(
             conn, status, login_id, version, allow_legacy_membership=True
         )
-        if not detail["can_attach"]:
+        if not detail["can_attach"] or company_login_dependencies(
+            conn, references, include_legacy_spellings=True
+        ).blocks_attachment:
             raise CompanyError(
                 "Kontrollera e-postadressen och äldre kopplingar, förfrågningar eller "
                 "återställningar före anknytning.",
@@ -459,7 +445,13 @@ def delete_login(status: str, login_id: int, *, actor: int, version: str) -> Non
         _, references, _ = _writable_login(conn, status, login_id, version)
         # Utan företagsbindning bevaras organisationernas historiska handläggare.
         for field in _RELATED_FIELDS.values():
-            conn.execute(delete(field.table).where(_sql_references(field, references)))
+            conn.execute(
+                delete(field.table).where(
+                    company_email_reference_matches(
+                        conn, field, references, include_legacy_spellings=True
+                    )
+                )
+            )
         table = _ACCOUNTS[status]
         conn.execute(delete(table).where(table.c.id == login_id))
         _audit(conn, actor, "Raderade fristående företagsinloggning", status, login_id)

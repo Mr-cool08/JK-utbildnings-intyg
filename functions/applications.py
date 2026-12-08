@@ -30,7 +30,11 @@ from functions.hashing import (
 from functions.logging import configure_module_logger, mask_hash
 from functions.private_account_lock import lock_private_account_writes
 from functions.requests import as_bool
-from functions.supervisors import company_credential_rows, company_login_dependencies
+from functions.supervisors import (
+    company_credential_rows,
+    company_email_reference_matches,
+    company_login_dependencies,
+)
 
 
 logger = configure_module_logger(__name__)
@@ -361,10 +365,14 @@ def _lock_company_application_credentials(
     try:
         # Fristående kontoändringar tar samma radlås. Vänta inte på en ändring
         # eftersom äldre e-posträttning kan behöva låset på själva ansökan.
-        accounts = company_credential_rows(conn, references, lock=True, nowait=True)
-        if conn.dialect.name == "postgresql" and not any(accounts.values()):
+        accounts = company_credential_rows(
+            conn, references, lock=True, nowait=True, include_legacy_spellings=True
+        )
+        if conn.dialect.name == "postgresql":
             # En väntande inloggning kan ha blivit aktiv mellan de två läsningarna.
-            accounts = company_credential_rows(conn, references, lock=True, nowait=True)
+            accounts = company_credential_rows(
+                conn, references, lock=True, nowait=True, include_legacy_spellings=True
+            )
     except OperationalError as error:
         sqlstate = getattr(error.orig, "sqlstate", getattr(error.orig, "pgcode", None))
         if sqlstate != "55P03":
@@ -457,17 +465,20 @@ def approve_application_request(
         normalized_email = normalize_email(application.email)
         email_references = email_lookup_values(normalized_email)
         membership_email = company_users_table.c.email
+        email_matches = membership_email.in_(email_references)
         active_credential = pending_credential = None
         if application.account_type == "foretagskonto":
             active_credential, pending_credential = _lock_company_application_credentials(
                 conn, email_references,
             )
-            membership_email = func.lower(func.trim(membership_email))
+            email_matches = company_email_reference_matches(
+                conn, membership_email, email_references, include_legacy_spellings=True
+            )
 
         # Lås kontot först och kontrollera sedan om någon redan äger inloggningen.
         existing_user = conn.execute(
             select(company_users_table.c.id).where(
-                membership_email.in_(email_references),
+                email_matches,
                 company_users_table.c.role == application.account_type,
             )
         ).first()
@@ -478,6 +489,7 @@ def approve_application_request(
         if application.account_type == "foretagskonto":
             dependencies = company_login_dependencies(
                 conn, email_references, active_account=active_credential,
+                include_legacy_spellings=True,
             )
             if dependencies.blocks_attachment:
                 raise ValueError(

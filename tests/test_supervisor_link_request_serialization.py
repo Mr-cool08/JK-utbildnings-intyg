@@ -99,16 +99,15 @@ def test_postgres_link_request_waits_for_account_deletion(
     deletion_in_progress = Event()
     finish_deletion = Event()
     if remove_company:
-        lookup_accounts = companies._accounts
+        lock_credentials = companies._lock_company_credentials
 
-        def pause_after_account_lock(conn, references, *, lock=False):
-            accounts = lookup_accounts(conn, references, lock=lock)
-            if lock:
-                deletion_in_progress.set()
-                assert finish_deletion.wait(timeout=10)
+        def pause_after_account_lock(conn, references):
+            accounts = lock_credentials(conn, references)
+            deletion_in_progress.set()
+            assert finish_deletion.wait(timeout=10)
             return accounts
 
-        monkeypatch.setattr(companies, "_accounts", pause_after_account_lock)
+        monkeypatch.setattr(companies, "_lock_company_credentials", pause_after_account_lock)
     else:
         _pause_private_deletion(monkeypatch, deletion_in_progress, finish_deletion)
 

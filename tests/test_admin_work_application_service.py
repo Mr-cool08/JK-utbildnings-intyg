@@ -122,26 +122,31 @@ def test_failure_to_queue_rolls_back_approval_and_company(empty_db, audit_calls)
             assert conn.scalar(select(func.count()).select_from(table)) == 0
 
 
-@pytest.mark.parametrize("conflict", ["owned", "ambiguous"])
+@pytest.mark.parametrize("conflict", ["owned", "ambiguous", "unicode-owner", "unicode-credential"])
 def test_approval_requires_an_unassigned_unambiguous_login(empty_db, audit_calls, conflict):
-    address = "kontakt@example.test"
+    address = "mål@example.test" if conflict.startswith("unicode") else "kontakt@example.test"
+    legacy_email = f"\t {address.upper()} \u00a0"
     application_id = _create_application(email=address)
     with empty_db.begin() as conn:
-        conn.execute(insert(pending_supervisors_table).values(email=address, name="Kontaktperson"))
-        if conflict == "owned":
+        conn.execute(insert(pending_supervisors_table).values(
+            email=legacy_email if conflict == "unicode-credential" else address,
+            name="Kontaktperson",
+        ))
+        if conflict in {"owned", "unicode-owner"}:
             other_company = conn.execute(
                 insert(companies_table).values(orgnr="5560160680", name="Annat företag")
             ).inserted_primary_key[0]
             conn.execute(insert(company_users_table).values(
                 company_id=other_company, role="foretagskonto",
-                name="Kontaktperson", email=f" {address.upper()} ",
+                name="Kontaktperson",
+                email=legacy_email if conflict == "unicode-owner" else f" {address.upper()} ",
             ))
-        else:
+        elif conflict == "ambiguous":
             conn.execute(insert(supervisors_table).values(
                 email=address, name="Kontaktperson", password=token_urlsafe(24),
             ))
 
-    message = "redan registrerad" if conflict == "owned" else "behöver utredas"
+    message = "redan registrerad" if conflict in {"owned", "unicode-owner"} else "behöver utredas"
     with pytest.raises(ValueError, match=message):
         applications.decide_application(application_id, "approved", "", **_REVIEWER)
 
@@ -227,6 +232,31 @@ def test_approval_preserves_existing_login_dependencies(
         assert conn.execute(select(dependency_table)).one() == dependency_before
         for table in (
             companies_table, company_users_table, mail_deliveries_table, pending_supervisors_table,
+        ):
+            assert conn.execute(select(table)).first() is None
+
+
+def test_approval_preserves_orphaned_unicode_reference(empty_db, audit_calls):
+    address = "mål@example.test"
+    application_id = _create_application(email=address)
+    links = supervisor_connections_table
+    stored_reference = "\t MÅL@EXAMPLE.TEST \u00a0"
+    with empty_db.begin() as conn:
+        conn.execute(insert(links).values(
+            supervisor_email=stored_reference, user_personnummer=hash_value("9001011234"),
+        ))
+
+    with pytest.raises(ValueError, match="äldre kopplingar"):
+        applications.decide_application(
+            application_id, "approved", "", queue_mail=_queue_company_decision, **_REVIEWER
+        )
+
+    assert not audit_calls
+    with empty_db.connect() as conn:
+        assert conn.scalar(select(application_requests_table.c.status)) == "pending"
+        assert conn.scalar(select(links.c.supervisor_email)) == stored_reference
+        for table in (
+            companies_table, company_users_table, pending_supervisors_table, mail_deliveries_table,
         ):
             assert conn.execute(select(table)).first() is None
 
