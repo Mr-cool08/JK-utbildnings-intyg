@@ -3,6 +3,7 @@ from threading import Event
 import pytest
 from sqlalchemy import select, update
 
+from admin_test_helpers import activate_private_test_account
 from functions.database import (
     pending_users_table,
     supervisor_link_requests_table,
@@ -15,7 +16,6 @@ from functions.supervisors import (
     create_supervisor_link_request,
     get_supervisor_credential,
 )
-from functions.users import user_create_user
 from services import admin_work_companies as companies
 from test_organization_link_decision_locking import (
     ADDRESS,
@@ -31,7 +31,7 @@ def _request_accounts():
     company = _company_with_active_login()
     registered = register_standard_account("Testperson", "person@example.test", PERSONNUMMER)
     personnummer_hash = registered["personnummer_hash"]
-    assert user_create_user("Tillfälligt privatlösenord 1", personnummer_hash)
+    assert activate_private_test_account("Tillfälligt privatlösenord 1", personnummer_hash)
     credential = get_supervisor_credential(ADDRESS)
     assert credential is not None
     return company, personnummer_hash, credential
