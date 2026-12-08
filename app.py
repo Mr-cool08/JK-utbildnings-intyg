@@ -2090,9 +2090,11 @@ def dashboard():
     if not pnr_hash:
         return redirect("/login")
     pdfs = functions.get_user_pdfs(pnr_hash)
-    for pdf in pdfs:
-        pdf["category_labels"] = labels_for_slugs(pdf.get("categories", []))
-        pdf["editable_name"] = _editable_pdf_name(pdf)
+    for certificate in pdfs:
+        certificate["category_labels"] = labels_for_slugs(
+            certificate.get("categories", [])
+        )
+        certificate["editable_name"] = _editable_pdf_name(certificate)
     grouped_pdfs = []
     groups_by_slug = {}
     for slug, label in COURSE_CATEGORIES:
@@ -2104,16 +2106,16 @@ def dashboard():
         "label": "Okategoriserade intyg",
         "pdfs": [],
     }
-    for pdf in pdfs:
-        categories = pdf.get("categories") or []
+    for certificate in pdfs:
+        categories = certificate.get("categories") or []
         matched = False
         for slug in categories:
             group = groups_by_slug.get(slug)
             if group is not None:
-                group["pdfs"].append(pdf)
+                group["pdfs"].append(certificate)
                 matched = True
         if not matched:
-            uncategorized_group["pdfs"].append(pdf)
+            uncategorized_group["pdfs"].append(certificate)
     visible_groups = [group for group in grouped_pdfs if group["pdfs"]]
     if uncategorized_group["pdfs"]:
         visible_groups.append(uncategorized_group)
@@ -2832,15 +2834,17 @@ def admin_user_overview():  # pragma: no cover
     pnr_hash = functions.hash_value(normalized_personnummer)
     pdfs = functions.get_user_pdfs(pnr_hash)
     overview = []
-    for pdf in pdfs:
-        uploaded_at = pdf.get("uploaded_at")
-        expires_on = pdf.get("expires_on")
+    for certificate in pdfs:
+        uploaded_at = certificate.get("uploaded_at")
+        expires_on = certificate.get("expires_on")
         overview.append(
             {
-                "id": pdf["id"],
-                "filename": pdf["filename"],
-                "categories": pdf.get("categories") or [],
-                "category_labels": labels_for_slugs(pdf.get("categories") or []),
+                "id": certificate["id"],
+                "filename": certificate["filename"],
+                "categories": certificate.get("categories") or [],
+                "category_labels": labels_for_slugs(
+                    certificate.get("categories") or []
+                ),
                 "expires_on": expires_on.isoformat()
                 if (expires_on and hasattr(expires_on, "isoformat"))
                 else None,
