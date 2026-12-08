@@ -1,0 +1,43 @@
+{% extends 'admin_work_base.html' %}
+{% from 'admin_work_record_components.html' import page_nav %}
+{% block title %}Fristående företagsinloggningar{% endblock %}
+{% block content %}
+<header class="admin-heading">
+    <div>
+        <a href="{{ url_for('admin_work.companies_list') }}">Tillbaka till företag</a>
+        <h1>Fristående företagsinloggningar</h1>
+    </div>
+</header>
+<section class="panel" aria-labelledby="legacy-logins">
+    <h2 id="legacy-logins">Inloggningar utan företagskoppling</h2>
+    <form class="admin-filters" method="get" role="search">
+        <label class="field" for="legacy-query">
+            <span>Sök på namn eller e-post</span>
+            <input id="legacy-query" name="q" type="search" value="{{ query }}" maxlength="160" autocomplete="off">
+        </label>
+        <button class="button secondary" type="submit">Sök</button>
+    </form>
+    {% if rows %}
+    <div class="table-scroll">
+        <table class="admin-table">
+            <thead>
+                <tr><th scope="col">Inloggning</th><th scope="col">E-post</th><th scope="col">Status</th></tr>
+            </thead>
+            <tbody>
+                {% for login in rows %}
+                <tr>
+                    <th scope="row"><a href="{{ url_for('admin_work.legacy_company_login', account_status=login.status, login_id=login.id) }}">{{ login.name or 'Kontaktperson saknas' }}</a></th>
+                    <td>{{ login.email or 'Äldre e-postreferens' }}</td>
+                    <td>{{ company_statuses.get(login.status) }}{% if login.needs_review %} · Behöver granskas{% endif %}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <p>Inga fristående företagsinloggningar hittades.</p>
+    {% endif %}
+    {{ page_nav(pager) }}
+</section>
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

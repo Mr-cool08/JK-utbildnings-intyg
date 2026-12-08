@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from hmac import compare_digest, digest
-from typing import Any
+from typing import Any, Literal, NamedTuple
 
 from sqlalchemy import (
     Column,
@@ -19,6 +20,7 @@ from sqlalchemy import (
     literal,
     or_,
     select,
+    union_all,
     update,
 )
 from sqlalchemy.engine import Connection, RowMapping
@@ -41,6 +43,7 @@ from functions.database import (
     user_pdfs_table,
     users_table,
 )
+from functions.emails import service as email_service
 from functions.emails.service import normalize_valid_email
 from functions.hashing import _hash_personnummer, _is_valid_hash, email_lookup_values
 from functions.internal_activation import (
@@ -69,6 +72,7 @@ _ACCOUNTS = {"active": users_table, "pending": pending_users_table}
 _DETAIL_LIMIT = 40
 _meta = MetaData()
 _notes = admin_case_notes_table
+logger = logging.getLogger(__name__)
 
 _people = Table(
     "admin_work_people",
@@ -513,6 +517,7 @@ def person_detail(status: str, person_id: int) -> dict[str, Any] | None:
             version=_version(row) if valid_identity else None,
             deletion_version=_deletion_version(row, counts) if valid_identity else None,
             deletion_counts=counts,
+            deletion_notice_email=None if conflict else _deletion_notice_email(conn, row),
             certificates=_certificate_rows(conn, row),
             connections=connections,
             supervisor_requests=supervisor_requests,
@@ -676,13 +681,41 @@ def send_person_message(
     return {"mail_id": mail_id, "status": "queued"}
 
 
-def delete_person(
+class PersonDeletionResult(NamedTuple):
+    summary: dict[str, int]
+    notice_status: Literal[
+        "not_requested", "unavailable", "accepted", "disabled", "failed", "uncertain"
+    ]
+
+
+def _deletion_notice_email(
+    conn: Connection, row: RowMapping, *, lock: bool = False
+) -> str | None:
+    try:
+        email = _normalized_contact_email(row["email"])
+    except ValueError:
+        return None
+    references = email_lookup_values(email)
+    if lock:
+        lock_private_account_writes(conn, emails=(email,))
+    conflicts = union_all(*(
+        select(table.c.id).where(
+            table.c.personnummer != row["identity"],
+            func.lower(func.trim(table.c.email)).in_(references),
+        )
+        for table in _ACCOUNTS.values()
+    ))
+    return None if conn.scalar(select(conflicts.exists())) else email
+
+
+def _delete_person(
     status: str,
     person_id: int,
     *,
     version: str,
     admin: int,
-) -> dict[str, int]:
+    notify: bool,
+) -> tuple[dict[str, int], str | None]:
     with _write() as conn:
         row = _writable_account(conn, status, person_id, None)
         identity = row["identity"]
@@ -692,6 +725,7 @@ def delete_person(
                 "Kontot eller dess kopplingar har ändrats. Granska aktuell information igen.",
                 status=409,
             )
+        recipient = _deletion_notice_email(conn, row, lock=True) if notify else None
         subject_id = _audit_id(conn, identity, create=True)
         deleted, summary, _ = admin_delete_user_account_by_hash(identity, conn=conn)
         if not deleted:
@@ -708,7 +742,32 @@ def delete_person(
             actor_account_id=admin,
         )
     verify_certificate.cache_clear()
+    return summary, recipient
+
+
+def delete_person(
+    status: str, person_id: int, *, version: str, admin: int
+) -> dict[str, int]:
+    summary, _ = _delete_person(status, person_id, version=version, admin=admin, notify=False)
     return summary
+
+
+def delete_person_with_notice(
+    status: str, person_id: int, *, version: str, admin: int, notify: bool
+) -> PersonDeletionResult:
+    summary, recipient = _delete_person(status, person_id, version=version, admin=admin, notify=notify)
+    if not notify:
+        return PersonDeletionResult(summary, "not_requested")
+    if recipient is None:
+        return PersonDeletionResult(summary, "unavailable")
+    try:
+        accepted = email_service.send_account_deletion_email(recipient)
+    except email_service.EmailDeliveryError as exc:
+        return PersonDeletionResult(summary, "uncertain" if exc.code == "smtp_osakert" else "failed")
+    except Exception:
+        logger.warning("Utfallet för privatkontots raderingsavisering kunde inte bekräftas.")
+        return PersonDeletionResult(summary, "uncertain")
+    return PersonDeletionResult(summary, "accepted" if accepted else "disabled")
 
 
 def _note_subject(

@@ -137,6 +137,14 @@
             {{ csrf(record_csrf) }}
             <input type="hidden" name="action" value="delete">
             <input type="hidden" name="version" value="{{ item.deletion_version }}">
+            {% if item.deletion_notice_email %}
+            <label class="admin-check">
+                <input type="checkbox" name="notify_deletion" value="yes">
+                <span>Skicka raderingsbesked till <strong>{{ item.deletion_notice_email }}</strong></span>
+            </label>
+            {% else %}
+            <p>En verifierad e-postadress saknas för raderingsbesked.</p>
+            {% endif %}
             {{ confirm('Jag har granskat konsekvenserna och vill radera privatkontot.') }}
             <button type="submit" class="button danger">Radera privatkonto</button>
         </form>

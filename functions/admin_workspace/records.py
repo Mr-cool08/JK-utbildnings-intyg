@@ -25,6 +25,7 @@ from functions.database import admin_audit_log_table, get_engine
 from services import (
     admin_work_applications as applications,
     admin_work_companies as companies,
+    admin_work_legacy_company_logins as legacy_logins,
     admin_work_people as people,
 )
 
@@ -48,6 +49,13 @@ _PERSON_STATUSES = {
     "active": "Aktivt",
     "pending": "Väntar på aktivering",
     "missing": "Konto saknas",
+}
+_DELETION_NOTICE_FEEDBACK = {
+    "accepted": "E-posttjänsten accepterade raderingsbeskedet.",
+    "disabled": "E-postutskick är avstängda.",
+    "failed": "Raderingsbeskedet kunde inte skickas.",
+    "unavailable": "En verifierad e-postadress saknas för raderingsbeskedet.",
+    "uncertain": "Raderingsbeskedets sändningsutfall är osäkert.",
 }
 _APPLICATION_TYPES = {"foretagskonto": "Företag", "standard": "Äldre privatansökan"}
 _MAIL_STATUSES = {
@@ -90,6 +98,9 @@ _NAVIGATION = {
     "company": "admin_company_accounts",
     "company_move": "admin_company_accounts",
     "company_new": "admin_company_accounts",
+    "legacy_company_logins": "admin_company_accounts",
+    "legacy_company_login": "admin_company_accounts",
+    "legacy_company_attach": "admin_company_accounts",
     "billing": "admin_invoicing",
 }
 
@@ -436,11 +447,13 @@ def person_detail(account_status: str, person_id: int) -> Any:
                 flash("Kontaktuppgifterna har sparats.", "status")
             elif action == "delete":
                 _require_confirmation()
-                people.delete_person(
+                result = people.delete_person_with_notice(
                     status, person_id, version=request.form.get("version", ""),
-                    admin=actor_id(),
+                    admin=actor_id(), notify=request.form.get("notify_deletion") == "yes",
                 )
                 flash("Privatkontot har raderats.", "status")
+                if feedback := _DELETION_NOTICE_FEEDBACK.get(result.notice_status):
+                    flash(feedback, "status" if result.notice_status == "accepted" else "warning")
                 return redirect(url_for(
                     "admin_work.people_list", **_list_state("people"),
                 ), code=303)
@@ -490,6 +503,119 @@ def companies_list() -> str:
         pager=_pager("admin_work.companies_list", page, total, **values),
         state=_list_state("companies"),
     )
+
+
+@workspace.get("/admin/foretag/aldre-inloggningar")
+def legacy_company_logins() -> str:
+    query = request.args.get("q", "").strip()[:160]
+    page = _page()
+    rows, total = legacy_logins.list_logins(q=query, page=page, per_page=PAGE_SIZE)
+    filters = {"q": query} if query else {}
+    return _render(
+        "legacy_company_logins", query=query, rows=rows, company_statuses=_COMPANY_STATUSES,
+        pager=_pager("admin_work.legacy_company_logins", page, total, **filters),
+    )
+
+
+def _legacy_login(account_status: str, login_id: int) -> dict[str, Any]:
+    item = legacy_logins.get_login(account_status, login_id)
+    if item is None:
+        abort(404)
+    return item
+
+
+def _legacy_attachment_signer() -> URLSafeTimedSerializer:
+    return URLSafeTimedSerializer(
+        current_app.secret_key, salt="admin-anslut-fristaende-foretagsinloggning",
+    )
+
+
+def _preview_legacy_attachment(account_status: str, login_id: int) -> str:
+    item = _legacy_login(account_status, login_id)
+    if item["version"] != request.form.get("version") or not item["can_attach"]:
+        raise companies.CompanyError("Inloggningen behöver granskas igen före anslutning.", 409)
+    destination = legacy_logins.get_attach_target(request.form.get("orgnr", ""))
+    confirmation = _legacy_attachment_signer().dumps({
+        "actor": actor_id(),
+        "status": account_status,
+        "login_id": login_id,
+        "version": item["version"],
+        "company_id": destination["id"],
+        "company_version": destination["version"],
+    })
+    return _render(
+        "legacy_company_attach", item=item, destination=destination, confirmation=confirmation,
+    )
+
+
+def _attach_legacy_login(account_status: str, login_id: int) -> int:
+    _require_confirmation()
+    try:
+        data = _legacy_attachment_signer().loads(
+            request.form.get("attachment_confirmation", ""), max_age=600,
+        )
+    except BadData as error:
+        raise _FormError("Granska företaget på nytt innan du bekräftar anslutningen.") from error
+    if (
+        not isinstance(data, dict)
+        or data.get("actor") != actor_id()
+        or data.get("status") != account_status
+        or data.get("login_id") != login_id
+    ):
+        raise _FormError("Förhandsgranskningen gäller ett annat ärende.")
+    company_id = data["company_id"]
+    legacy_logins.attach_login(
+        account_status, login_id, company_id, actor=actor_id(), version=data["version"],
+        company_version=data["company_version"], reason=request.form.get("reason", ""),
+    )
+    return company_id
+
+
+@workspace.route(
+    "/admin/foretag/aldre-inloggningar/<any(active,pending):account_status>/<int:login_id>",
+    methods=["GET", "POST"],
+)
+def legacy_company_login(account_status: str, login_id: int) -> Any:
+    context: dict[str, Any] = {}
+    status = 200
+    if request.method == "POST":
+        action = request.form.get("action")
+        version = request.form.get("version", "")
+        try:
+            if action == "preview_attach":
+                return _preview_legacy_attachment(account_status, login_id)
+            if action == "attach":
+                company_id = _attach_legacy_login(account_status, login_id)
+                flash("Inloggningen har anslutits till företaget.", "status")
+                return redirect(url_for(
+                    "admin_work.company_detail", company_id=company_id, _anchor="inloggningar",
+                ), code=303)
+            if action == "contact":
+                legacy_logins.update_login(
+                    account_status, login_id, _company_form_values("name", "email"),
+                    actor=actor_id(), version=version,
+                )
+                flash("Kontaktuppgifterna har sparats.", "status")
+                return redirect(url_for(
+                    "admin_work.legacy_company_login", account_status=account_status,
+                    login_id=login_id,
+                ), code=303)
+            if action == "delete":
+                _require_confirmation()
+                legacy_logins.delete_login(
+                    account_status, login_id, actor=actor_id(), version=version,
+                )
+                flash("Den fristående företagsinloggningen har raderats.", "status")
+                return redirect(url_for("admin_work.legacy_company_logins"), code=303)
+            abort(400)
+        except (companies.CompanyError, _FormError) as error:
+            context = _error_fields(error)
+            status = error.status
+    item = _legacy_login(account_status, login_id)
+    return _render(
+        "legacy_company_login", item=item, company_statuses=_COMPANY_STATUSES,
+        history=_history(f"company_login_{account_status}", login_id), **context,
+    ), status
 
 
 _COMPANY_FIELDS = ("name", "invoice_address", "invoice_contact", "invoice_reference")

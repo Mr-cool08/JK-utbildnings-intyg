@@ -450,8 +450,8 @@ def send_password_reset_email(
     return send_email(to_email, "Återställ ditt lösenord", body)
 
 
-def send_account_deletion_email(to_email: str, username: str | None = None) -> None:
-    """Send an account deletion notification."""
+def send_account_deletion_email(to_email: str, username: str | None = None) -> bool:
+    """Return whether SMTP accepted the account deletion notification."""
 
     stripped = username.strip() if username is not None else ""
     display_name = escape(stripped) if stripped else "ditt konto"
@@ -464,7 +464,7 @@ def send_account_deletion_email(to_email: str, username: str | None = None) -> N
     )
 
     body = format_email_html("Ditt konto har raderats", content, accent_color="#ef4444")
-    send_email(to_email, "Ditt konto har raderats", body)
+    return send_email(to_email, "Ditt konto har raderats", body)
 
 
 def send_organization_link_approved_email(to_email: str, company_name: str) -> bool:

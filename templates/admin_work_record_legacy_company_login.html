@@ -1,0 +1,89 @@
+{% extends 'admin_work_base.html' %}
+{% from 'admin_work_record_components.html' import badge, banner, confirm, csrf, field, history_section %}
+{% block title %}{{ item.name or 'Fristående företagsinloggning' }}{% endblock %}
+{% block content %}
+<header class="admin-heading">
+    <div>
+        <a href="{{ url_for('admin_work.legacy_company_logins') }}">Tillbaka till fristående inloggningar</a>
+        <h1>{{ item.name or 'Fristående företagsinloggning' }}</h1>
+        <p>Fristående företagsinloggning · Internt ID {{ item.id }}</p>
+    </div>
+    {{ badge(company_statuses.get(item.status)) }}
+</header>
+
+{{ banner(error|default(none), error_field|default(none)) }}
+{% if item.needs_review %}
+<p class="notice notice-warning" role="status">Identitetsuppgifterna för inloggningen behöver utredas innan du kan ändra den.</p>
+{% endif %}
+<div class="overview-grid">
+    <section class="panel" aria-labelledby="legacy-contact">
+        <h2 id="legacy-contact">Kontouppgifter</h2>
+        <dl class="facts">
+            <div><dt>E-post</dt><dd>{{ item.email or 'Äldre e-postreferens' }}</dd></div>
+            <div><dt>Skapad</dt><dd>{{ record_time(item.created_at) }}</dd></div>
+        </dl>
+        {% if not item.needs_review %}
+        <details class="record-disclosure"{% if failed_action == 'contact' or item.legacy_email %} open{% endif %}>
+            <summary>{{ 'Komplettera verifierad e-postadress' if item.legacy_email else 'Redigera kontaktperson' }}</summary>
+            <form method="post" class="form-stack" data-track-changes>
+                {{ csrf(record_csrf) }}
+                <input type="hidden" name="action" value="contact">
+                <input type="hidden" name="version" value="{{ item.version }}">
+                {{ field('name', 'Kontaktperson', form.get('name') if failed_action == 'contact' else item.name, required=true, maximum=200, invalid=error_field == 'name') }}
+                {% if item.legacy_email %}
+                {{ field('email', 'Inloggningens e-postadress', form.get('email') if failed_action == 'contact' else item.email, type='email', maximum=254, invalid=error_field == 'email') }}
+                <p>Den angivna adressen måste matcha den lagrade äldre referensen.</p>
+                {% endif %}
+                <button class="button secondary" type="submit">Spara kontaktuppgifter</button>
+            </form>
+        </details>
+        {% endif %}
+    </section>
+    <section class="panel" aria-labelledby="legacy-company-assignment">
+        <h2 id="legacy-company-assignment">Anslut till företag</h2>
+        {% if item.can_attach %}
+        <p>Ange organisationsnumret för företaget som ska använda inloggningen.</p>
+        <form method="post" class="form-stack">
+            {{ csrf(record_csrf) }}
+            <input type="hidden" name="action" value="preview_attach">
+            <input type="hidden" name="version" value="{{ item.version }}">
+            {{ field('orgnr', 'Organisationsnummer', form.get('orgnr') if failed_action == 'preview_attach' else '', required=true, maximum=16, invalid=error_field == 'orgnr') }}
+            <button class="button" type="submit">Granska företag</button>
+        </form>
+        {% elif not item.needs_review %}
+        {% if item.legacy_email %}
+        <p>Komplettera en verifierad e-postadress före anslutning.</p>
+        {% endif %}
+        {% if item.connection_count or item.request_count or item.reset_count %}
+        <p>Äldre kopplingar, förfrågningar eller återställningsreferenser måste utredas före anslutning.</p>
+        {% endif %}
+        {% endif %}
+    </section>
+</div>
+<section class="panel" aria-labelledby="legacy-relation-counts">
+    <h2 id="legacy-relation-counts">Registrerade beroenden</h2>
+    <ul>
+        <li>{{ item.connection_count }} personkopplingar</li>
+        <li>{{ item.request_count }} väntande kopplingsförfrågningar</li>
+        <li>{{ item.reset_count }} återställningsreferenser</li>
+    </ul>
+</section>
+{% if not item.needs_review %}
+<section class="panel" aria-labelledby="legacy-delete">
+    <h2 id="legacy-delete">Radera fristående inloggning</h2>
+    <details class="record-disclosure"{% if failed_action == 'delete' %} open{% endif %}>
+        <summary>Visa vad som raderas</summary>
+        <p>Inloggningen och dess kopplingar, förfrågningar och återställningsreferenser raderas. Berörda personers privatkonton och intyg finns kvar.</p>
+        <form method="post" class="form-stack">
+            {{ csrf(record_csrf) }}
+            <input type="hidden" name="action" value="delete">
+            <input type="hidden" name="version" value="{{ item.version }}">
+            {{ confirm('Jag har granskat konsekvenserna och vill radera inloggningen.') }}
+            <button class="button danger" type="submit">Radera inloggning</button>
+        </form>
+    </details>
+</section>
+{% endif %}
+{% if history %}{{ history_section(history, record_time) }}{% endif %}
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

@@ -11,7 +11,12 @@
         {% endif %}
     </div>
     {% if listing == 'companies' %}
-    <a class="button" href="{{ url_for('admin_work.company_create') }}">Skapa företag</a>
+    <div class="admin-actions">
+        {% if not link_person %}
+        <a class="button secondary" href="{{ url_for('admin_work.legacy_company_logins') }}">Fristående inloggningar</a>
+        {% endif %}
+        <a class="button" href="{{ url_for('admin_work.company_create') }}">Skapa företag</a>
+    </div>
     {% elif listing == 'billing' %}
     <a class="button secondary" href="{{ url_for('admin_work.billing_export', **filters) }}">Exportera alla filtrerade företag (CSV)</a>
     {% endif %}

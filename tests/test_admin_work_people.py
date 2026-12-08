@@ -539,6 +539,124 @@ def test_notes_survive_activation_and_are_deleted_with_account(people_db):
     assert people.list_notes("person", replacement_id, status="active") == []
 
 
+@pytest.mark.parametrize(("pending", "notify"), [(False, True), (True, True), (False, False)])
+def test_chosen_deletion_notice_uses_the_stored_address_after_commit(
+    people_db, monkeypatch, pending, notify
+):
+    status = "pending" if pending else "active"
+    person = _account(people_db, pending=pending, email=f" {EMAIL.upper()} ")
+    preview = people.person_detail(status, person)
+    assert preview["deletion_notice_email"] == EMAIL
+    in_flight = []
+
+    def send(recipient, subject, body):
+        assert people.person_detail(status, person) is None
+        assert len(_audit_rows(people_db)) == 1
+        in_flight.append((recipient, subject, body))
+        return True
+
+    monkeypatch.setattr(people.email_service, "send_email", send)
+    result = people.delete_person_with_notice(
+        status, person, version=preview["deletion_version"], admin=15, notify=notify
+    )
+    assert result.notice_status == ("accepted" if notify else "not_requested")
+    expected = [(EMAIL, "Ditt konto har raderats")] if notify else []
+    assert [row[:2] for row in in_flight] == expected
+    assert people.person_detail(status, person) is None
+    assert EMAIL not in str(_audit_rows(people_db))
+
+
+@pytest.mark.parametrize(
+    ("smtp_code", "expected"),
+    [(None, "disabled"), ("smtp_mottagare_avvisad", "failed"), ("smtp_osakert", "uncertain")],
+)
+def test_saved_deletion_has_a_separate_notice_outcome(people_db, monkeypatch, smtp_code, expected):
+    person = _account(people_db)
+    preview = people.person_detail("active", person)
+
+    def send(*args):
+        if smtp_code is not None:
+            raise people.email_service.EmailDeliveryError(smtp_code, "Syntetiskt SMTP-besked")
+        return False
+
+    monkeypatch.setattr(people.email_service, "send_email", send)
+    result = people.delete_person_with_notice(
+        "active", person, version=preview["deletion_version"], admin=15, notify=True
+    )
+    assert result.notice_status == expected
+    assert people.person_detail("active", person) is None
+
+
+@pytest.mark.parametrize("duplicate_email", ["hash", "uppercase"])
+def test_deletion_notice_rechecks_duplicate_representations(
+    people_db, monkeypatch, duplicate_email
+):
+    person = _account(people_db)
+    original = people.person_detail("active", person)
+    assert original["deletion_notice_email"] == EMAIL
+    other = _account(
+        people_db,
+        pending=True,
+        email=hash_value(EMAIL) if duplicate_email == "hash" else f" {EMAIL.upper()} ",
+        personnummer=OTHER_PERSONNUMMER,
+    )
+    assert people.person_detail("active", person)["deletion_notice_email"] is None
+    monkeypatch.setattr(
+        people.email_service, "send_email", lambda *args: pytest.fail("Ny adresskonflikt")
+    )
+
+    result = people.delete_person_with_notice(
+        "active", person, version=original["deletion_version"], admin=15, notify=True
+    )
+    assert result.notice_status == "unavailable"
+    assert people.person_detail("active", person) is None
+    assert people.person_detail("pending", other) is not None
+
+
+@pytest.mark.parametrize("notify", [False, True])
+def test_deletion_never_notifies_a_hash_only_address(people_db, monkeypatch, notify):
+    person = _account(people_db, email=hash_value(EMAIL))
+    preview = people.person_detail("active", person)
+    assert preview["deletion_notice_email"] is None
+    monkeypatch.setattr(
+        people.email_service, "send_email", lambda *args: pytest.fail("Hashad adress")
+    )
+
+    result = people.delete_person_with_notice(
+        "active", person, version=preview["deletion_version"], admin=15, notify=notify
+    )
+    assert result.notice_status == ("unavailable" if notify else "not_requested")
+    assert people.person_detail("active", person) is None
+
+
+def test_deletion_notice_does_not_send_on_an_outdated_form_or_rollback(people_db, monkeypatch):
+    person = _account(people_db)
+    earlier = people.person_detail("active", person)
+    people.update_contact(
+        "active", person, name=earlier["name"], email=NEW_EMAIL, version=earlier["version"], admin=15
+    )
+    monkeypatch.setattr(
+        people.email_service, "send_email", lambda *args: pytest.fail("Raderingen har inte sparats")
+    )
+    with pytest.raises(people.PeopleError) as error:
+        people.delete_person_with_notice(
+            "active", person, version=earlier["deletion_version"], admin=15, notify=True
+        )
+    assert error.value.status == 409
+    current = people.person_detail("active", person)
+    assert current["deletion_notice_email"] == NEW_EMAIL
+
+    def reject_audit(*args, **kwargs):
+        raise RuntimeError("Syntetiskt skrivfel")
+
+    monkeypatch.setattr(people, "log_admin_action", reject_audit)
+    with pytest.raises(RuntimeError, match="Syntetiskt skrivfel"):
+        people.delete_person_with_notice(
+            "active", person, version=current["deletion_version"], admin=15, notify=True
+        )
+    assert people.person_detail("active", person) == current
+
+
 def test_note_updates_are_scoped_to_company(people_db):
     engine = people_db
     with engine.begin() as conn:
