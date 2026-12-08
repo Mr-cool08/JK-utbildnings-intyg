@@ -74,13 +74,16 @@ def find_company_login_addresses(
         .execution_options(yield_per=100)
     )
     addresses = {}
-    for candidate in conn.scalars(candidates):
-        try:
-            address, hashed = email_lookup_values(candidate)
-        except ValueError:
-            continue
-        if hashed in unresolved:
-            addresses[hashed] = address
+    with conn.execute(candidates) as rows:
+        for candidate in rows.scalars():
+            try:
+                address, hashed = email_lookup_values(candidate)
+            except ValueError:
+                continue
+            if hashed in unresolved:
+                addresses[hashed] = address
+                if len(addresses) == len(unresolved):
+                    break
     return addresses
 
 
@@ -587,37 +590,47 @@ def list_supervisor_connections(
         ]
 
 
-def supervisor_has_access(
-    supervisor_email_hash: str, personnummer_hash: str, orgnr: str | None = None
-) -> bool:
-    # Return ``True`` if supervisor has access to the given user.
-    if not _is_valid_hash(personnummer_hash):
-        logger.warning("Avvisade ogiltig hash för personnummer")
-        return False
+def supervisor_people_with_access(
+    supervisor_email_hash: str, identities: Sequence[str], orgnr: str | None = None,
+) -> set[str]:
+    personnummer_hashes = {identity for identity in identities if _is_valid_hash(identity)}
+    if not personnummer_hashes:
+        return set()
     with get_engine().connect() as conn:
         try:
             company_id = _portal_company_id(conn, orgnr)
             if orgnr and company_id is None:
-                return False
+                return set()
             email_values = portal_access_references(
                 conn, supervisor_email_hash, company_id=company_id,
             )
         except ValueError:
             logger.warning("Avvisade ogiltig företagsreferens")
-            return False
-        query = select(supervisor_connections_table.c.id).where(
-            supervisor_connections_table.c.supervisor_email.in_(email_values),
-            supervisor_connections_table.c.user_personnummer == personnummer_hash,
+            return set()
+        links = supervisor_connections_table.c
+        query = select(links.user_personnummer).where(
+            links.supervisor_email.in_(email_values),
+            links.user_personnummer.in_(personnummer_hashes),
         )
         # None används av äldre interna anrop. Portalen skickar även en tom sessionsbindning.
         if orgnr is not None:
-            active = select(users_table.c.id).where(users_table.c.personnummer == personnummer_hash)
+            active = select(users_table.c.id).where(users_table.c.personnummer == links.user_personnummer)
             pending = select(pending_users_table.c.id).where(
-                pending_users_table.c.personnummer == personnummer_hash,
+                pending_users_table.c.personnummer == links.user_personnummer,
             )
             query = query.where(active.exists(), ~pending.exists())
-        row = conn.execute(query).first()
-    return row is not None
+        return set(conn.scalars(query))
+
+
+def supervisor_has_access(
+    supervisor_email_hash: str, personnummer_hash: str, orgnr: str | None = None,
+) -> bool:
+    if not _is_valid_hash(personnummer_hash):
+        logger.warning("Avvisade ogiltig hash för personnummer")
+        return False
+    return personnummer_hash in supervisor_people_with_access(
+        supervisor_email_hash, (personnummer_hash,), orgnr,
+    )
 
 
 def supervisor_remove_connection(

@@ -1182,11 +1182,12 @@ def test_supervisor_share_selection_rechecks_access_before_sending(
     supervisor_setup,
 ):
     pdf_id = functions.get_user_pdfs(supervisor_setup["personnummer_hash"])[0]["id"]
-    access_results = iter([True, False])
+    identity = supervisor_setup["personnummer_hash"]
+    access_results = iter([{identity}, set()])
     sent = []
     monkeypatch.setattr(
         app.functions,
-        "supervisor_has_access",
+        "supervisor_people_with_access",
         lambda *_args: next(access_results),
     )
     monkeypatch.setattr(

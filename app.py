@@ -1272,9 +1272,9 @@ def supervisor_download_pdf(person_hash: str, pdf_id: int):
     if not functions.supervisor_has_access(email_hash, person_hash, supervisor_orgnr):
         logger.warning(
             "Handledare %s försökte komma åt pdf %s för %s utan behörighet",
-            email_hash,
+            mask_email_reference(email_hash),
             pdf_id,
-            person_hash,
+            mask_hash(person_hash),
         )
         abort(404)
     pdf = functions.get_pdf_content(person_hash, pdf_id)
@@ -1311,15 +1311,14 @@ def _share_supervisor_pdf_items(
 
     supervisor_orgnr = session.get("supervisor_orgnr") or ""
     person_hashes = list(dict.fromkeys(person_hash for person_hash, _ in unique_items))
-    denied_person_hashes = [
-        person_hash
-        for person_hash in person_hashes
-        if not functions.supervisor_has_access(email_hash, person_hash, supervisor_orgnr)
-    ]
+    allowed = functions.supervisor_people_with_access(
+        email_hash, person_hashes, supervisor_orgnr,
+    )
+    denied_person_hashes = [person_hash for person_hash in person_hashes if person_hash not in allowed]
     if denied_person_hashes:
         logger.warning(
             "Handledare %s försökte dela intyg för %s utan behörighet",
-            email_hash,
+            mask_email_reference(email_hash),
             [mask_hash(person_hash) for person_hash in denied_person_hashes],
         )
         return "Åtgärden kunde inte utföras.", 404
@@ -1368,11 +1367,10 @@ def _share_supervisor_pdf_items(
         ]
     owner_name = None if multiple_owners else owner_names[person_hashes[0]]
 
-    revoked_person_hashes = [
-        person_hash
-        for person_hash in person_hashes
-        if not functions.supervisor_has_access(email_hash, person_hash, supervisor_orgnr)
-    ]
+    allowed = functions.supervisor_people_with_access(
+        email_hash, person_hashes, supervisor_orgnr,
+    )
+    revoked_person_hashes = [person_hash for person_hash in person_hashes if person_hash not in allowed]
     if revoked_person_hashes:
         logger.warning(
             "Handledarens behörighet ändrades före delning för %s",
