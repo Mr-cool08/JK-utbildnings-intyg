@@ -992,7 +992,7 @@ def create_supervisor_link_request(
                 mask_email_reference(supervisor_email_hash),
             )
             return False, "missing_supervisor"
-        supervisor_email_reference, email_values = scope
+        supervisor_email_reference, request_references = scope
         account = supervisors_table.c
         supervisor = select(account.id).where(account.email == supervisor_email_reference)
         if supervisor_id is not None:
@@ -1022,9 +1022,15 @@ def create_supervisor_link_request(
         ) is not None:
             return False, "identity_conflict"
 
+        # Ett verifierat äldre alias kan avse en väntande förfrågan utan att ge läsåtkomst.
+        readable_references = portal_access_references(
+            conn, supervisor_email_reference, company_id=company_id,
+        )
+        if not readable_references:
+            return False, "missing_supervisor"
         existing_connection = conn.execute(
             select(supervisor_connections_table.c.id).where(
-                supervisor_connections_table.c.supervisor_email.in_(email_values),
+                supervisor_connections_table.c.supervisor_email.in_(readable_references),
                 supervisor_connections_table.c.user_personnummer == pnr_hash,
             )
         ).first()
@@ -1033,7 +1039,7 @@ def create_supervisor_link_request(
 
         existing_request = conn.execute(
             select(supervisor_link_requests_table.c.id).where(
-                supervisor_link_requests_table.c.supervisor_email.in_(email_values),
+                supervisor_link_requests_table.c.supervisor_email.in_(request_references),
                 supervisor_link_requests_table.c.user_personnummer == pnr_hash,
             )
         ).first()
@@ -1094,7 +1100,10 @@ def user_accept_link_request(
         )
         if scope is None:
             return False
-        owner, references = scope
+        owner, _ = scope
+        readable_references = portal_access_references(conn, owner)
+        if not readable_references:
+            return False
 
         requests = supervisor_link_requests_table.c
         consumed = conn.execute(
@@ -1109,7 +1118,7 @@ def user_accept_link_request(
 
         existing_connection = conn.execute(
             select(supervisor_connections_table.c.id).where(
-                supervisor_connections_table.c.supervisor_email.in_(references),
+                supervisor_connections_table.c.supervisor_email.in_(readable_references),
                 supervisor_connections_table.c.user_personnummer == personnummer_hash,
             )
         ).first()

@@ -551,4 +551,39 @@ def test_private_portal_preserves_verified_legacy_company_records(empty_db):
         assert conn.scalar(select(requests.c.id)) is None
 
 
+def test_company_can_request_readable_access_with_a_legacy_plaintext_link(empty_db):
+    orgnr, address = "5500000012", "alfa@example.test"
+    name, password = "Syntetiska Alfa AB", token_urlsafe(24)
+    _active_company(orgnr, name, address, password)
+    company_reference = functions.hash_value(address)
+    private, identity, document = _private_account_with_certificate(empty_db)
+    credentials = functions.supervisors_table
+    links = functions.supervisor_connections_table
+    requests = functions.supervisor_link_requests_table
+    with empty_db.begin() as conn:
+        conn.execute(credentials.update().where(credentials.c.email == address).values(
+            email=company_reference,
+        ))
+        conn.execute(links.insert().values(supervisor_email=address, user_personnummer=identity))
+
+    company = app.app.test_client()
+    _supervisor_login(company, orgnr, password)
+    _assert_company_certificate(company, document, visible=False)
+    assert "Kopplingsförfrågan har skickats." in _company_request(company)
+    assert "Det finns redan en kopplingsförfrågan" in _company_request(company)
+
+    with empty_db.connect() as conn:
+        request_id = conn.scalar(select(requests.c.id).where(requests.c.supervisor_email == company_reference))
+    approve_path = f"/dashboard/kopplingsforfragan/id/{request_id}/godkann"
+    response = private.post(
+        approve_path, data=_dashboard_form(private, approve_path, owner=name), follow_redirects=True,
+    )
+    assert "Kopplingen är nu aktiv." in response.get_data(as_text=True)
+    _assert_company_certificate(company, document, visible=True)
+    assert "Standardkontot är redan kopplat till ditt konto." in _company_request(company)
+    with empty_db.connect() as conn:
+        assert set(conn.scalars(select(links.c.supervisor_email))) == {address, company_reference}
+        assert conn.scalar(select(requests.c.id)) is None
+
+
 # Copyright (c) Liam Suorsa and Mika Suorsa
