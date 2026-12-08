@@ -10,6 +10,7 @@ from typing import Any
 
 from flask import current_app
 from sqlalchemy import Connection, and_, delete, func, insert, literal, or_, select, union_all, update
+from sqlalchemy.sql import ColumnElement
 from werkzeug.datastructures import FileStorage
 
 from course_categories import normalize_category_slugs
@@ -36,6 +37,8 @@ MAX_UPLOAD_ROWS = 20
 MAX_NOTE_LENGTH = 300
 UPLOAD_TOKEN_AGE = 24 * 60 * 60
 RECEIPT_RETENTION = timedelta(days=2)
+_LEGACY_RECEIPT_PREFIX = "i:"
+_PROTECTED_RECEIPT_PREFIX = "p:"
 MAX_DUPLICATE_CANDIDATES = 32
 MAX_DUPLICATE_COMPARE_BYTES = 16 * 1024 * 1024
 PERSONNUMMER_PATTERN = re.compile(r"(?:[0-9]{2})?[0-9]{6}[-+]?[0-9]{4}")
@@ -77,6 +80,7 @@ class SavedUploadRow:
     index: int
     pdf_id: int | None
     filename: str | None
+    status: str
 
 
 def stockholm_today() -> date:
@@ -104,6 +108,7 @@ def _revision(row: Any) -> str:
         row.note,
         row.expires_on,
         row.uploaded_at,
+        row.internal_import_id,
         row.import_version,
     )
 
@@ -122,6 +127,7 @@ def _editable_certificate():
         pdfs.c.note,
         pdfs.c.expires_on,
         pdfs.c.uploaded_at,
+        pdfs.c.internal_import_id,
         certificate_import_version(),
     )
 
@@ -256,12 +262,34 @@ def upload_owner_key(personnummer: str) -> str:
     return _signature("intygsmottagare", personnummer)
 
 
+def _batch_receipt_row_keys(batch_id: str) -> dict[str, int]:
+    return {
+        f"{prefix}{batch_id}{index:02d}": index
+        for prefix in (_LEGACY_RECEIPT_PREFIX, _PROTECTED_RECEIPT_PREFIX)
+        for index in range(MAX_UPLOAD_ROWS)
+    }
+
+
+def _receipt_pdf_link(conn: Connection) -> ColumnElement[bool]:
+    match = receipts.c.pdf_id == pdfs.c.id
+    if conn.dialect.name == "sqlite":
+        # Nya kvitton skyddas av raderingstriggern. Äldre länkar kräver en styrkt tidsordning.
+        return and_(
+            match,
+            or_(
+                receipts.c.upload_id.startswith(_PROTECTED_RECEIPT_PREFIX, autoescape=True),
+                func.julianday(pdfs.c.uploaded_at) < func.julianday(receipts.c.saved_at),
+            ),
+        )
+    return match
+
+
 def get_batch_owner(conn: Connection, batch_id: str, owner_key: str) -> str | None:
     # Ett väntande konto kan ha bytt internt ID när den första filen sparats.
     candidates = conn.scalars(
         select(pdfs.c.personnummer)
-        .join(receipts, receipts.c.pdf_id == pdfs.c.id)
-        .where(receipts.c.upload_id.startswith(f"i:{batch_id}", autoescape=True))
+        .join(receipts, _receipt_pdf_link(conn))
+        .where(receipts.c.upload_id.in_(_batch_receipt_row_keys(batch_id)))
         .distinct()
     )
     return next(
@@ -323,28 +351,29 @@ def _prior_upload(
     conn: Connection, batch_id: str, index: int, owner_key: str, fingerprint: str
 ) -> tuple[UploadResult | None, bool]:
     batch_key = f"i:{batch_id}ag"
-    row_key = f"i:{batch_id}{index:02d}"
+    row_key = f"{_PROTECTED_RECEIPT_PREFIX}{batch_id}{index:02d}"
+    legacy_row_key = f"{_LEGACY_RECEIPT_PREFIX}{batch_id}{index:02d}"
     matches = {
         row.upload_id: row
         for row in conn.execute(
-            select(receipts.c.upload_id, receipts.c.digest, receipts.c.pdf_id).where(
-                receipts.c.upload_id.in_([batch_key, row_key])
+            select(receipts.c.upload_id, receipts.c.digest).where(
+                receipts.c.upload_id.in_([batch_key, row_key, legacy_row_key])
             )
         )
     }
     batch = matches.get(batch_key)
     if batch is not None and not hmac.compare_digest(batch.digest, owner_key):
         raise CertificateConflict("Uppladdningen hör till en annan mottagare.")
-    row = matches.get(row_key)
+    row = matches.get(row_key) or matches.get(legacy_row_key)
     if row is not None:
         if not hmac.compare_digest(row.digest, fingerprint):
             raise CertificateConflict("Den här raden har redan sparats med andra uppgifter.")
-        return UploadResult(row.pdf_id, "already_saved"), True
+        return UploadResult(None, "already_saved"), True
     return None, batch is not None
 
 
 def saved_upload_rows(batch_id: str, personnummer: str) -> list[SavedUploadRow]:
-    row_keys = {f"i:{batch_id}{index:02d}": index for index in range(MAX_UPLOAD_ROWS)}
+    row_keys = _batch_receipt_row_keys(batch_id)
     with pdf_read_connection() as conn:
         owner = conn.scalar(
             select(receipts.c.digest).where(receipts.c.upload_id == f"i:{batch_id}ag")
@@ -352,14 +381,27 @@ def saved_upload_rows(batch_id: str, personnummer: str) -> list[SavedUploadRow]:
         if owner is None or not hmac.compare_digest(owner, upload_owner_key(personnummer)):
             return []
         rows = conn.execute(
-            select(receipts.c.upload_id, pdfs.c.id, pdfs.c.filename)
+            select(
+                receipts.c.upload_id,
+                receipts.c.pdf_id.label("receipt_pdf_id"),
+                pdfs.c.id,
+                pdfs.c.filename,
+            )
             .select_from(receipts)
             .outerjoin(
-                pdfs, and_(receipts.c.pdf_id == pdfs.c.id, pdfs.c.personnummer == personnummer)
+                pdfs, and_(_receipt_pdf_link(conn), pdfs.c.personnummer == personnummer)
             )
             .where(receipts.c.upload_id.in_(row_keys))
         )
-        return [SavedUploadRow(row_keys[row.upload_id], row.id, row.filename) for row in rows]
+        saved = []
+        for row in rows:
+            status = "already_saved"
+            if row.receipt_pdf_id is None:
+                status = "deleted"
+            elif row.id is None:
+                status = "unverified"
+            saved.append(SavedUploadRow(row_keys[row.upload_id], row.id, row.filename, status))
+        return saved
 
 
 def _has_identical_pdf(conn: Connection, personnummer: str, pdf_id: int, content: bytes) -> bool:
@@ -440,7 +482,7 @@ def save_upload_row(
         duplicate_content = _has_identical_pdf(conn, target.personnummer, pdf_id, blob.content)
         conn.execute(
             insert(receipts).values(
-                upload_id=f"i:{batch_id}{index:02d}",
+                upload_id=f"{_PROTECTED_RECEIPT_PREFIX}{batch_id}{index:02d}",
                 digest=fingerprint,
                 pdf_id=pdf_id,
             )
@@ -469,7 +511,10 @@ def prune_upload_receipts() -> None:
     with pdf_write_transaction() as conn:
         conn.execute(
             delete(receipts).where(
-                receipts.c.upload_id.startswith("i:", autoescape=True),
+                or_(
+                    receipts.c.upload_id.startswith(_LEGACY_RECEIPT_PREFIX, autoescape=True),
+                    receipts.c.upload_id.startswith(_PROTECTED_RECEIPT_PREFIX, autoescape=True),
+                ),
                 receipts.c.saved_at < cutoff,
             )
         )

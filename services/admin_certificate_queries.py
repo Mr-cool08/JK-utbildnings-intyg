@@ -41,7 +41,7 @@ _SENSITIVE_SEARCH = re.compile(
     r"|[0-9a-f]{64}",
     re.IGNORECASE,
 )
-RevisionFields = tuple[int, str, str, bool, str, str, date | None, datetime, int | None]
+RevisionFields = tuple[int, str, str, bool, str, str, date | None, datetime, str | None, int | None]
 
 
 def certificate_import_version() -> ColumnElement[int]:
@@ -237,7 +237,10 @@ _certificate_metadata = select(
     _owner_name.label("owner_name"),
 ).select_from(_ownership)
 _certificate_revision = _certificate_metadata.add_columns(
-    user_pdfs_table.c.personnummer, user_pdfs_table.c.note, certificate_import_version()
+    user_pdfs_table.c.personnummer,
+    user_pdfs_table.c.note,
+    user_pdfs_table.c.internal_import_id,
+    certificate_import_version(),
 )
 
 
@@ -273,6 +276,7 @@ def _certificate_row(row: RowMapping, today: date) -> CertificateRow:
             row.note,
             row.expires_on,
             row.uploaded_at,
+            row.internal_import_id,
             row.import_version,
         )
     return CertificateRow(

@@ -1,16 +1,23 @@
 {% extends 'admin_work_cert_base.html' %}
 {% block title %}Ladda upp intyg{% endblock %}
 
+{% set saved_statuses = ('saved', 'already_saved') %}
+{% set settled_statuses = saved_statuses + ('deleted', 'unverified') %}
+
 {% macro field_alert(key, input_id) %}
     {% if errors.get(key) %}<span class="work-cert-error" id="{{ input_id }}-error">{{ errors[key] }}</span>{% endif %}
 {% endmacro %}
 
+{% macro upload_summary(saved_count, row_count, has_unavailable) -%}
+    {{ saved_count }} av {{ row_count }} intyg {{ 'är bekräftat sparade' if has_unavailable else 'har sparats' }}.
+{%- endmacro %}
+
 {% macro upload_row(index, row, required_file=false) %}
     {% set status = row.status or '' %}
-    {% if status in ('saved', 'already_saved') %}
+    {% if status in settled_statuses %}
         <div class="work-cert-file">
             <strong class="work-cert-title">{{ row.filename }}</strong>
-            <p class="work-cert-status">{{ row.message or ('Sparades tidigare' if status == 'already_saved' else 'Sparad') }}</p>
+            <p class="work-cert-status">{{ row.message }}</p>
             {% if row.warning %}<p class="work-cert-status work-cert-help">{{ row.warning }}</p>{% endif %}
             {% if row.pdf_url %}<a href="{{ row.pdf_url }}">Öppna intyget</a>{% endif %}
         </div>
@@ -72,8 +79,10 @@
 {% endmacro %}
 
 {% block certificate_content %}
-    {% set successful_rows = upload_rows|selectattr('status', 'in', ('saved', 'already_saved'))|list %}
-    {% set complete = upload_rows and successful_rows|length == upload_rows|length %}
+    {% set saved_count = upload_rows|selectattr('status', 'in', saved_statuses)|list|length %}
+    {% set settled_count = upload_rows|selectattr('status', 'in', settled_statuses)|list|length %}
+    {% set has_unavailable = settled_count > saved_count %}
+    {% set complete = upload_rows and settled_count == upload_rows|length %}
     <header class="work-cert-head">
         <div>
             <a href="{{ back_url }}">Tillbaka till intygslistan</a>
@@ -142,7 +151,7 @@
         {% if complete %}
             <section class="work-cert-panel" aria-labelledby="cert-upload-complete">
                 <h2 id="cert-upload-complete">Resultat per fil</h2>
-                <p>{{ successful_rows|length }} av {{ upload_rows|length }} intyg har sparats.</p>
+                <p>{{ upload_summary(saved_count, upload_rows|length, has_unavailable) }}</p>
                 <div class="work-cert-files">
                     {% for row in upload_rows %}{{ upload_row(row.index, row) }}{% endfor %}
                 </div>
@@ -221,7 +230,7 @@
                 <section class="work-cert-panel" aria-labelledby="cert-files-heading">
                     <h2 id="cert-files-heading">{{ 'Resultat per fil' if upload_rows else 'Filer' }}</h2>
                     {% if upload_rows %}
-                        <p>{{ successful_rows|length }} av {{ upload_rows|length }} intyg har sparats. Välj vilka återstående filer du vill försöka med igen.</p>
+                        <p>{{ upload_summary(saved_count, upload_rows|length, has_unavailable) }} Välj vilka återstående filer du vill försöka med igen.</p>
                     {% else %}
                         <p>PDF, PNG eller JPG. Bilder sparas som PDF. Högst {{ max_upload_mb|default(50) }} MB per uppladdning.</p>
                     {% endif %}

@@ -14,13 +14,15 @@ import pytest
 from PIL import Image
 from sqlalchemy import insert, select
 from sqlalchemy.exc import SQLAlchemyError
-from werkzeug.datastructures import MultiDict
+from werkzeug.datastructures import FileStorage, MultiDict
 
 import app
 import functions
 import test_internal_api as internal_api_test
 from course_categories import COURSE_CATEGORIES
+from functions import admin_certificate_writes as certificate_writes
 from functions import outbound_mail
+from functions.admin_workspace import certificates as certificate_routes
 from functions.database import (
     admin_audit_log_table,
     admin_upload_receipts_table,
@@ -422,37 +424,88 @@ def test_upload_receipt_never_points_to_private_upload_reusing_deleted_id(
 
     replay = _post_upload(admin_client, form, [original_upload])
     assert replay.status_code == 200
-    assert "Filen är redan sparad." in replay.get_data(as_text=True)
+    assert "Filen sparades tidigare och har därefter raderats." in replay.get_data(as_text=True)
     assert all(urlsplit(link).path != replacement_url for link in _FormInputs(replay).links)
+    assert not _UploadRetryInputs(replay).data
     assert len(_pdf_rows(empty_db)) == 1
 
     retry = _submit_retry(admin_client, partial, {1: (PDF_CONTENT, "korrigerat-intyg.pdf")})
     assert retry.status_code == 200
     retry_body = retry.get_data(as_text=True)
-    assert "2 av 2 intyg har sparats" in retry_body
+    assert "1 av 2 intyg är bekräftat sparade." in retry_body
+    assert "Filen sparades tidigare och har därefter raderats." in retry_body
     assert replacement_filename not in retry_body
     assert all(urlsplit(link).path != replacement_url for link in _FormInputs(retry).links)
+    assert not _UploadRetryInputs(retry).data
     assert [(row.filename, row.content) for row in _pdf_rows(empty_db)] == [
         (replacement_filename, replacement_content),
         ("korrigerat-intyg.pdf", PDF_CONTENT),
     ]
 
 
-def test_sqlite_receipt_unlink_migration_preserves_existing_receipt(empty_db):
-    _, _, pdf_id = _seed_pdf(empty_db)
+def test_sqlite_receipt_unlink_migration_corrects_only_provably_stale_links(empty_db, admin_client):
+    owner_id, owner_hash, valid_pdf_id = _seed_pdf(empty_db)
+    ambiguous_pdf_id = functions.store_pdf_blob(
+        owner_hash, "tvetydigt.pdf", PDF_CONTENT, [DEFAULT_CATEGORY]
+    )
+    old_pdf_id = functions.store_pdf_blob(
+        owner_hash, "tidigare.pdf", PDF_CONTENT, [DEFAULT_CATEGORY]
+    )
+    pdfs = functions.user_pdfs_table
     receipts = admin_upload_receipts_table
     migrations = schema_migrations_table
+    receipt_migration = "0028_admin_upload_receipts"
     migration = "0032_admin_upload_receipt_sqlite_unlink"
+    form = _upload_form(admin_client, owner_id=owner_id)
+    saved_at = datetime.now(timezone.utc).replace(microsecond=0)
+    with app.app.app_context():
+        batch = certificate_routes._signer("uppladdning").loads(form["upload_token"])["batch"]
+        owner_key = certificate_writes.upload_owner_key(owner_hash)
+        old_upload = FileStorage(
+            io.BytesIO(PDF_CONTENT), "tidigare.pdf", content_type="application/pdf"
+        )
+        stale_digest = certificate_writes._upload_fingerprint(
+            old_upload, DEFAULT_CATEGORY, "", None
+        )
+    valid_key, ambiguous_key, stale_key = (f"i:{batch}{row:02d}" for row in range(3))
     with empty_db.begin() as conn:
-        assert conn.scalar(
-            select(migrations.c.version).where(migrations.c.version == "0028_admin_upload_receipts")
-        ) == "0028_admin_upload_receipts"
+        original_migration = select(migrations.c.version).where(
+            migrations.c.version == receipt_migration
+        )
+        assert conn.scalar(original_migration) == receipt_migration
         conn.exec_driver_sql("DROP TRIGGER trg_admin_upload_receipts_unlink_pdf")
         conn.execute(migrations.delete().where(migrations.c.version == migration))
+        # Äldre SQLite-datum kan lagras med annan separator och tidszonsmarkering.
+        for pdf_id, seconds in [(valid_pdf_id, -1), (ambiguous_pdf_id, 0), (old_pdf_id, -1)]:
+            stamp = (saved_at + timedelta(seconds=seconds)).isoformat()
+            conn.exec_driver_sql(
+                "UPDATE user_pdfs SET uploaded_at = ? WHERE id = ?", (stamp, pdf_id)
+            )
         conn.execute(
-            insert(receipts).values(upload_id="aldre-kvitto", digest="a" * 64, pdf_id=pdf_id)
+            insert(receipts),
+            [
+                {"upload_id": key, "pdf_id": pdf_id, "saved_at": saved_at, "digest": digest}
+                for key, pdf_id, digest in [
+                    (f"i:{batch}ag", None, owner_key),
+                    (valid_key, valid_pdf_id, "a" * 64),
+                    (ambiguous_key, ambiguous_pdf_id, "b" * 64),
+                    (stale_key, old_pdf_id, stale_digest),
+                ]
+            ],
         )
-        before = conn.execute(select(receipts)).one()
+    assert functions.delete_user_pdf(PERSONNUMMER, old_pdf_id)
+    newer_id = functions.store_pdf_blob(
+        owner_hash, "nytt-intyg.pdf", b"%PDF-1.4 nyare fil", [DEFAULT_CATEGORY]
+    )
+    assert newer_id == old_pdf_id
+    with empty_db.begin() as conn:
+        conn.execute(
+            pdfs.update()
+            .where(pdfs.c.id == newer_id)
+            .values(uploaded_at=saved_at + timedelta(seconds=1))
+        )
+        before = {row.upload_id: dict(row) for row in conn.execute(select(receipts)).mappings()}
+        assert before[stale_key]["pdf_id"] == newer_id
 
     run_migrations(empty_db)
     with empty_db.begin() as conn:
@@ -463,12 +516,32 @@ def test_sqlite_receipt_unlink_migration_preserves_existing_receipt(empty_db):
     with empty_db.connect() as conn:
         applied = select(migrations.c.version).where(migrations.c.version == migration)
         assert conn.scalar(applied) == migration
-        assert conn.execute(select(receipts)).one() == before
+        migrated = {row.upload_id: dict(row) for row in conn.execute(select(receipts)).mappings()}
+    assert migrated == {**before, stale_key: {**before[stale_key], "pdf_id": None}}
 
-    assert functions.delete_user_pdf(PERSONNUMMER, pdf_id)
+    with app.app.app_context():
+        settled = certificate_writes.saved_upload_rows(batch, owner_hash)
+    by_index = {row.index: (row.pdf_id, row.filename) for row in settled}
+    assert by_index == {0: (valid_pdf_id, "testintyg.pdf"), 1: (None, None), 2: (None, None)}
+
+    replay = _post_upload(admin_client, form, [(PDF_CONTENT, "tidigare.pdf")], first_row=2)
+    assert replay.status_code == 200
+    replay_html = replay.get_data(as_text=True)
+    assert "1 av 3 intyg är bekräftat sparade." in replay_html
+    assert "Filen sparades tidigare. Länken kan inte verifieras." in replay_html
+    assert not _UploadRetryInputs(replay).data
+    assert "tvetydigt.pdf" not in replay_html
+    assert "nytt-intyg.pdf" not in replay_html
+    links = {urlsplit(link).path for link in _FormInputs(replay).links}
+    assert f"{CERTIFICATES_URL}/{valid_pdf_id}" in links
+    assert f"{CERTIFICATES_URL}/{ambiguous_pdf_id}" not in links
+    assert f"{CERTIFICATES_URL}/{newer_id}" not in links
+    assert [row.id for row in _pdf_rows(empty_db)] == [valid_pdf_id, ambiguous_pdf_id, newer_id]
+
+    assert functions.delete_user_pdf(PERSONNUMMER, valid_pdf_id)
     with empty_db.connect() as conn:
-        after = conn.execute(select(receipts)).one()
-    assert after._mapping == {**before._mapping, "pdf_id": None}
+        after = {row.upload_id: dict(row) for row in conn.execute(select(receipts)).mappings()}
+    assert after == {**migrated, valid_key: {**migrated[valid_key], "pdf_id": None}}
 
 
 def test_concurrent_replays_of_same_row_commit_once(empty_db, admin_client, monkeypatch):
@@ -942,6 +1015,124 @@ def test_stale_delete_confirmation_cannot_remove_replaced_internal_certificate(a
     )
     fresh_confirmation = _FormInputs(admin_client.get(delete_url)).values
     assert fresh_confirmation["revision"] != stale_form["revision"]
+
+
+def test_stale_delete_confirmation_cannot_remove_separate_import_with_recycled_id(
+    empty_db, admin_client
+):
+    internal_client = internal_api_test.create_app(api_key=internal_api_test.API_KEY).test_client()
+    imported = internal_api_test._post(internal_client)
+    assert imported.status_code == 201
+    first_import = imported.get_json()
+    (first_pdf,) = _pdf_rows(empty_db)
+    delete_url = f"{CERTIFICATES_URL}/{first_pdf.id}/ta-bort"
+    confirmation = _FormInputs(admin_client.get(delete_url)).values
+    old_form = {
+        "csrf_token": confirmation["csrf_token"],
+        "revision": confirmation["revision"],
+        "confirm": "1",
+    }
+
+    assert functions.delete_user_pdf(internal_api_test.PERSONNUMMER, first_pdf.id)
+    imported_again = internal_api_test._post(
+        internal_client, intyg=internal_api_test._pdf(internal_api_test.CORRECTED)
+    )
+    assert imported_again.status_code == 201
+    second_import = imported_again.get_json()
+    assert first_import["version"] == second_import["version"] == 1
+    assert first_import["import_id"] != second_import["import_id"]
+    assert first_import["intyg_id"] == second_import["intyg_id"] == first_pdf.id
+    pdfs = functions.user_pdfs_table
+    with empty_db.begin() as conn:
+        # Isolera importidentiteten från skillnader i SQLite-tid och övriga revisionsfält.
+        conn.execute(
+            pdfs.update().where(pdfs.c.id == first_pdf.id).values(uploaded_at=first_pdf.uploaded_at)
+        )
+    (second_pdf,) = _pdf_rows(empty_db)
+    fields = ("filename", "personnummer", "original_filename", "categories", "note", "expires_on")
+    assert [first_pdf[name] for name in fields] == [second_pdf[name] for name in fields]
+    assert first_pdf.uploaded_at == second_pdf.uploaded_at
+
+    response = admin_client.post(delete_url, data=old_form)
+    assert response.status_code == 409
+    assert functions.get_pdf_content(internal_api_test._person_hash(), first_pdf.id) == (
+        first_pdf.filename,
+        internal_api_test.CORRECTED,
+    )
+
+
+@pytest.mark.parametrize("operation", ["edit", "delete"])
+def test_invalid_certificate_submission_keeps_reviewed_revision(admin_client, operation):
+    internal_client = internal_api_test.create_app(api_key=internal_api_test.API_KEY).test_client()
+    imported = internal_api_test._post(internal_client)
+    assert imported.status_code == 201
+    certificate = imported.get_json()
+    pdf_id = certificate["intyg_id"]
+    url = f"{CERTIFICATES_URL}/{pdf_id}"
+    if operation == "delete":
+        url += "/ta-bort"
+    initial = _FormInputs(admin_client.get(url)).values
+    submitted = {
+        "csrf_token": initial["csrf_token"],
+        "revision": initial["revision"],
+    }
+
+    replaced = internal_api_test._correct(internal_client, certificate["import_id"])
+    assert replaced.status_code == 200
+    assert replaced.get_json()["version"] == 2
+    if operation == "edit":
+        invalid = {**submitted, "filename": "Rättat intyg", "category": "finns-inte"}
+        valid = {"filename": "Rättat intyg", "category": ALTERNATIVE_CATEGORY}
+    else:
+        invalid = submitted
+        valid = {"confirm": "1"}
+    rejected = admin_client.post(url, data=invalid)
+    assert rejected.status_code == 400
+    retry = _FormInputs(rejected).values
+    assert retry["revision"] == initial["revision"]
+
+    response = admin_client.post(
+        url, data={**valid, "csrf_token": retry["csrf_token"], "revision": retry["revision"]}
+    )
+    assert response.status_code == 409
+    assert _FormInputs(response).values["revision"] == initial["revision"]
+    assert functions.get_pdf_content(internal_api_test._person_hash(), pdf_id) == (
+        "Utbildningsintyg.pdf",
+        internal_api_test.CORRECTED,
+    )
+
+
+def test_batch_confirmation_rejects_replaced_internal_certificate(empty_db, admin_client):
+    internal_client = internal_api_test.create_app(api_key=internal_api_test.API_KEY).test_client()
+    imported = internal_api_test._post(internal_client)
+    assert imported.status_code == 201
+    certificate = imported.get_json()
+    fields = _FormInputs(admin_client.get(CERTIFICATES_URL)).values
+    preview = admin_client.post(
+        BATCH_URL,
+        data={
+            "csrf_token": fields["csrf_token"],
+            "selection_token": fields["selection_token"],
+            "ids": [str(certificate["intyg_id"])],
+            "operation": "category",
+            "category": ALTERNATIVE_CATEGORY,
+        },
+    )
+    assert preview.status_code == 200
+    confirmation = _FormInputs(preview).values
+
+    replaced = internal_api_test._correct(internal_client, certificate["import_id"])
+    assert replaced.status_code == 200
+    response = admin_client.post(
+        BATCH_URL,
+        data={"csrf_token": confirmation["csrf_token"], "batch_token": confirmation["batch_token"]},
+    )
+    assert response.status_code == 200
+    assert "Intyget har ändrats." in response.get_data(as_text=True)
+    assert "batch_token" not in _FormInputs(response).values
+    (row,) = _pdf_rows(empty_db)
+    assert row.categories == internal_api_test.CATEGORY
+    assert row.content == internal_api_test.CORRECTED
 
 
 def test_server_pagination_search_and_date_filters(empty_db, admin_client):

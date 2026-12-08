@@ -1804,6 +1804,17 @@ def _migration_0032_admin_upload_receipt_sqlite_unlink(conn: Connection) -> None
             "AFTER DELETE ON user_pdfs FOR EACH ROW "
             "BEGIN UPDATE admin_upload_receipts SET pdf_id = NULL WHERE pdf_id = OLD.id; END"
         )
+        receipts = admin_upload_receipts_table
+        # Bryt bara länkar där det nuvarande intyget är yngre än kvittot.
+        later_pdf = (
+            select(user_pdfs_table.c.id)
+            .where(
+                user_pdfs_table.c.id == receipts.c.pdf_id,
+                func.julianday(user_pdfs_table.c.uploaded_at) > func.julianday(receipts.c.saved_at),
+            )
+            .exists()
+        )
+        conn.execute(receipts.update().where(later_pdf).values(pdf_id=None))
 
 
 MIGRATIONS: List[Tuple[str, MigrationFn]] = [

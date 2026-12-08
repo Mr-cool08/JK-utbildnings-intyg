@@ -234,14 +234,16 @@ def certificate_detail(pdf_id: int) -> ResponseReturnValue:
     values = {}
     errors = {}
     status = 200
+    revision = None
     if request.method == "POST":
+        revision = request.form.get("revision", "")
         values = {
             key: request.form.get(key, "") for key in ("filename", "category", "note", "expires_on")
         }
         try:
             changed = writes.update_metadata(
                 pdf_id,
-                request.form.get("revision", ""),
+                revision,
                 values["filename"],
                 values["category"],
                 values["note"],
@@ -289,10 +291,8 @@ def certificate_detail(pdf_id: int) -> ResponseReturnValue:
                 certificate["expires_on"].isoformat() if certificate["expires_on"] else ""
             ),
         }
-    revision = writes.revision_for_certificate(record)
-    if "revision" in errors:
-        # Behåll svaret från det inaktuella formuläret för granskning.
-        revision = request.form.get("revision", "")
+    if revision is None:
+        revision = writes.revision_for_certificate(record)
     companies = [
         {"name": company.name, "url": _related_url("company_detail", company_id=company.id)}
         for company in company_lookup.companies
@@ -342,13 +342,15 @@ def certificate_delete(pdf_id: int) -> ResponseReturnValue:
     return_state, back_url = _return_state()
     errors = {}
     status = 200
+    revision = None
     if request.method == "POST":
+        revision = request.form.get("revision", "")
         if request.form.get("confirm") != "1":
             errors["__all__"] = "Bekräfta att intyget ska tas bort."
             status = 400
         else:
             try:
-                writes.delete_certificate(pdf_id, request.form.get("revision", ""), actor_name())
+                writes.delete_certificate(pdf_id, revision, actor_name())
             except writes.CertificateMissing:
                 abort(404)
             except writes.CertificateConflict as exc:
@@ -361,9 +363,8 @@ def certificate_delete(pdf_id: int) -> ResponseReturnValue:
         record = queries.get_certificate(conn, pdf_id)
     if record is None:
         abort(404)
-    revision = writes.revision_for_certificate(record)
-    if "revision" in errors:
-        revision = request.form.get("revision", "")
+    if revision is None:
+        revision = writes.revision_for_certificate(record)
     return _render(
         "delete",
         certificate=_certificate_row(record, return_state),
@@ -486,16 +487,24 @@ def _restore_saved_rows(
     rows: list[_UploadRow], batch: str, personnummer: str, return_state: str
 ) -> list[_UploadRow]:
     by_index = {row.index: row for row in rows}
+    messages = {
+        "already_saved": "Filen är redan sparad.",
+        "deleted": "Filen sparades tidigare och har därefter raderats.",
+        "unverified": "Filen sparades tidigare. Länken kan inte verifieras.",
+    }
     for saved in writes.saved_upload_rows(batch, personnummer):
-        if saved.index not in by_index:
-            by_index[saved.index] = _UploadRow(
-                saved.index,
-                filename=saved.filename or f"Fil {saved.index + 1}",
-                status="already_saved",
-                message="Filen är redan sparad.",
-            )
-        row = by_index[saved.index]
-        if row.status == "already_saved" and saved.pdf_id is not None:
+        row = by_index.get(saved.index)
+        if row is None:
+            row = _UploadRow(saved.index)
+            by_index[saved.index] = row
+        elif row.status != "already_saved":
+            continue
+        row.status = saved.status
+        row.message = messages[saved.status]
+        row.filename = f"Fil {saved.index + 1}"
+        row.pdf_url = None
+        if saved.status == "already_saved" and saved.pdf_id is not None:
+            row.filename = saved.filename or row.filename
             row.pdf_url = url_for(
                 "admin_work.certificate_detail", pdf_id=saved.pdf_id, return_state=return_state
             )
