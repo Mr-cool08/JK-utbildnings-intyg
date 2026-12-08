@@ -1155,6 +1155,151 @@ def test_legacy_company_request_approval_uses_selected_portal_login(
         assert conn.scalars(select(requests.c.id)).all() == [unrelated_id]
 
 
+def _preview_company_grant(target, person_id, *, origin=None):
+    destination = companies.get_connection_destination(target)
+    common = {
+        "actor": ACTOR,
+        "reason": "Verifierad administrativ rättelse",
+        "target_login_id": destination["login_id"],
+        "target_login_version": destination["login_version"],
+    }
+    if origin is None:
+        return {"company_id": target, "operation": "add", "person_id": person_id, **common}
+    source, = companies.get_company(origin)["connections"]
+    return {
+        "company_id": origin,
+        "operation": "move",
+        "target_company_id": target,
+        "connection_id": source["id"],
+        "connection_version": source["version"],
+        **common,
+    }
+
+
+@pytest.mark.parametrize("operation", ["add", "move"])
+def test_admin_grant_refuses_competing_legacy_target_membership(
+    legacy_company_references_db, operation,
+):
+    engine = legacy_company_references_db
+    address = "mål@example.test"
+    origin_address = "origin@example.test"
+    target = _company(FIRST_ORG, address)
+    origin = _company(SECOND_ORG, origin_address) if operation == "move" else None
+    person_id, pnr_hash = _person(engine)
+    if origin is not None:
+        _link(origin, person_id)
+    action = _preview_company_grant(target, person_id, origin=origin)
+
+    requests = supervisor_link_requests_table
+    legacy_address = "\t\u00a0MÅL@EXAMPLE.TEST\u2003\t"
+    with engine.begin() as conn:
+        competitor = conn.execute(companies_table.insert().values(
+            orgnr="5566778899", name="Annat företag",
+        )).inserted_primary_key[0]
+        conn.execute(company_users_table.insert().values(
+            company_id=competitor, role="foretagskonto",
+            email=legacy_address, name="Annan kontakt",
+        ))
+        request_id = conn.execute(requests.insert().values(
+            supervisor_email=address, user_personnummer=pnr_hash,
+        )).inserted_primary_key[0]
+
+    with pytest.raises(companies.CompanyError) as preview_error:
+        companies.get_connection_destination(target)
+    assert preview_error.value.status == 409
+    with pytest.raises(companies.CompanyError) as write_error:
+        companies.change_connection(**action)
+    assert write_error.value.status == 409
+
+    with engine.connect() as conn:
+        links = supervisor_connections_table
+        stored = conn.scalars(
+            select(links.c.supervisor_email).where(links.c.user_personnummer == pnr_hash)
+        ).all()
+        assert stored == ([origin_address] if origin is not None else [])
+        assert conn.scalars(select(requests.c.id)).all() == [request_id]
+
+
+@pytest.mark.parametrize("operation", ["add", "move"])
+def test_admin_grant_clears_legacy_target_requests_and_can_be_revoked(
+    legacy_company_references_db, operation,
+):
+    engine = legacy_company_references_db
+    address = "mål@example.test"
+    target = _company_without_login(engine)
+    login_id = _seed_legacy_login(engine, target, address)
+    similar_address = "mal@example.test"
+    unrelated = _company(SECOND_ORG, similar_address)
+    origin_address = "origin@example.test"
+    origin = _company("5566778899", origin_address) if operation == "move" else None
+    person_id, pnr_hash = _person(engine)
+    if origin is not None:
+        _link(origin, person_id)
+
+    reference = hash_value(address)
+    legacy_address = "\t\u00a0MÅL@EXAMPLE.TEST\u2003\t"
+    legacy_hash = f"\t {reference.upper()} \u00a0"
+    other_person = hash_value("9202021234")
+    requests = supervisor_link_requests_table
+    links = supervisor_connections_table
+    with engine.begin() as conn:
+        conn.execute(users_table.insert().values(
+            username="Annan testperson", email="annan@example.test",
+            password="unused", personnummer=other_person,
+        ))
+        dormant_id = conn.execute(links.insert().values(
+            supervisor_email=legacy_address, user_personnummer=pnr_hash,
+        )).inserted_primary_key[0]
+        request_ids = {}
+        for label, email, personnummer in (
+            ("target-address", legacy_address, pnr_hash),
+            ("target-hash", legacy_hash, pnr_hash),
+            ("other-person", legacy_address, other_person),
+            ("other-company", "\t\u00a0MAL@EXAMPLE.TEST\u2003\t", pnr_hash),
+        ):
+            request_ids[label] = conn.execute(requests.insert().values(
+                supervisor_email=email, user_personnummer=personnummer,
+            )).inserted_primary_key[0]
+
+    before = companies.get_company(target)
+    assert {row["id"] for row in before["requests"]} == {
+        request_ids["target-address"], request_ids["target-hash"], request_ids["other-person"],
+    }
+    dormant, = before["connections"]
+    assert dormant["id"] == dormant_id and not dormant["access_confirmed"]
+    assert not supervisor_has_access(reference, pnr_hash, FIRST_ORG)
+
+    action = _preview_company_grant(target, person_id, origin=origin)
+    assert action["target_login_id"] == login_id
+    companies.change_connection(**action)
+
+    detail = companies.get_company(target)
+    assert [row["id"] for row in detail["requests"]] == [request_ids["other-person"]]
+    assert [row["id"] for row in companies.get_company(unrelated)["requests"]] == [
+        request_ids["other-company"]
+    ]
+    assert supervisor_has_access(reference, pnr_hash, FIRST_ORG)
+    assert not supervisor_has_access(similar_address, pnr_hash, SECOND_ORG)
+    if origin is not None:
+        assert not supervisor_has_access(origin_address, pnr_hash, "5566778899")
+    granted, = [row for row in detail["connections"] if row["access_confirmed"]]
+    with engine.connect() as conn:
+        assert conn.scalar(
+            select(links.c.supervisor_email).where(links.c.id == granted["id"])
+        ) == reference
+
+    companies.change_connection(
+        target, actor=ACTOR, operation="remove", reason="Verifierad återkallelse",
+        connection_id=granted["id"], connection_version=granted["version"],
+    )
+    assert companies.get_company(target)["connections"] == []
+    assert not supervisor_has_access(reference, pnr_hash, FIRST_ORG)
+    with engine.connect() as conn:
+        assert set(conn.scalars(select(requests.c.id))) == {
+            request_ids["other-person"], request_ids["other-company"],
+        }
+
+
 def test_canonical_unicode_reference_matches_after_legacy_lookup(legacy_company_references_db):
     table = pending_supervisors_table
     address = "mål@example.test"
