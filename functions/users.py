@@ -890,6 +890,24 @@ def _pending_supervisor_portal_owner_matches(
     ) is not None
 
 
+def _pending_supervisor_portal_owner_precedes(
+    conn: Connection,
+    owner: tuple[int, int],
+    active_login_id: int,
+    email_values: tuple[str, str],
+) -> bool:
+    from functions.supervisors import company_portal_memberships
+
+    company_id, membership_id = owner
+    with company_portal_memberships(conn, (company_id,)) as memberships:
+        for member in memberships:
+            if member.id == active_login_id:
+                break
+            if member.id == membership_id:
+                return _pending_supervisor_portal_owner_matches(conn, member, email_values)
+    return False
+
+
 def _complete_supervisor_legacy_email(
     email_hash: str,
     normalized_email: str,
@@ -1095,6 +1113,17 @@ def _complete_supervisor_legacy_email(
             portal_after = _legacy_supervisor_portal_selection(conn, owner)
             if portal_before is not None and (
                 portal_after is None or portal_after.login_id != portal_before.login_id
+            ):
+                raise _LegacySupervisorAccessConflict
+            # Kompletteringen får inte göra en tidigare osynlig väntande
+            # inloggning valbar framför den nuvarande efter aktivering.
+            if (
+                pending_owner_verified is False
+                and owner is not None
+                and portal_before is not None
+                and _pending_supervisor_portal_owner_precedes(
+                    conn, owner, portal_before.login_id, email_values
+                )
             ):
                 raise _LegacySupervisorAccessConflict
             if _legacy_supervisor_portal_link_people(conn, owner, portal_after) - portal_people_before:

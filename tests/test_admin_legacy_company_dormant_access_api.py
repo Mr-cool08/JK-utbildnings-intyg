@@ -1,3 +1,4 @@
+from datetime import timedelta
 from secrets import token_urlsafe
 from threading import Event, local
 
@@ -145,7 +146,7 @@ def _assert_unchanged(engine, before):
     assert changed == []
 
 
-def _company_portal(reference):
+def _company_portal(reference, *, password=_PASSWORD):
     client = app.test_client()
     assert client.get("/foretagskonto/login").status_code == 200
     with client.session_transaction() as session:
@@ -154,7 +155,7 @@ def _company_portal(reference):
         "/foretagskonto/login",
         data={
             "orgnr": _ORGNR,
-            "password": _PASSWORD,
+            "password": password,
             "csrf_token": csrf,
         },
     )
@@ -166,6 +167,27 @@ def _company_portal(reference):
 
 def _download(client, person, pdf_id):
     return client.get(f"/foretagskonto/standardkonto/{person}/pdf/{pdf_id}")
+
+
+def _activate_company(token, password):
+    client = app.test_client()
+    path = f"/foretagskonto/skapa/{token}"
+    assert b'name="password"' in client.get(path).data
+    activated = client.post(path, data={"password": password, "confirm": password})
+    assert activated.location == "/foretagskonto/login"
+    assert b'name="password"' not in client.get(path).data
+
+
+def _skip_unusable_uppercase_hash(monkeypatch, raw_reference):
+    lookup = supervisors._email_reference_values
+
+    def lookup_without_unusable_hash(value):
+        # Isolera tolkningen av versal hash. Portalens kandidaturval är oförändrat.
+        if value == raw_reference:
+            raise ValueError("Den äldre medlemsreferensen saknar stöd i portalen.")
+        return lookup(value)
+
+    monkeypatch.setattr(supervisors, "_email_reference_values", lookup_without_unusable_hash)
 
 
 def _private_dashboard(person):
@@ -449,12 +471,7 @@ def test_pending_company_completion_preserves_post_activation_access(empty_db, t
                 connection_id, expected_email,
             )
 
-    client = app.test_client()
-    path = f"/foretagskonto/skapa/{pending.activation_token}"
-    assert b'name="password"' in client.get(path).data
-    activated = client.post(path, data={"password": _PASSWORD, "confirm": _PASSWORD})
-    assert activated.location == "/foretagskonto/login"
-    assert b'name="password"' not in client.get(path).data
+    _activate_company(pending.activation_token, _PASSWORD)
     with empty_db.connect() as conn:
         assert conn.scalar(select(pending_supervisors_table.c.id)) is None
         assert conn.scalar(select(supervisors_table.c.email)) == expected_email
@@ -498,15 +515,7 @@ def test_company_completion_keeps_selected_portal_login(empty_db, monkeypatch):
             )
         )
     pdf_id = store_pdf_blob(_PERSON, "Befintligt intyg.pdf", b"%PDF-1.4 test")
-    lookup = supervisors._email_reference_values
-
-    def lookup_without_unusable_hash(value):
-        # Isolera tolkningen av versal hash. Portalens kandidaturval är oförändrat.
-        if value == raw_candidate:
-            raise ValueError("Den äldre medlemsreferensen saknar stöd i portalen.")
-        return lookup(value)
-
-    monkeypatch.setattr(supervisors, "_email_reference_values", lookup_without_unusable_hash)
+    _skip_unusable_uppercase_hash(monkeypatch, raw_candidate)
     with empty_db.connect() as conn:
         ordered_members = list(
             supervisors.company_portal_memberships(conn, (selected_member.company_id,))
@@ -530,6 +539,101 @@ def test_company_completion_keeps_selected_portal_login(empty_db, monkeypatch):
         )[selected_member.company_id]
     assert portal_after == portal_before
     assert _download(_company_portal(selected_reference), _PERSON, pdf_id).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("higher_priority", "unusable"),
+    (
+        pytest.param(True, True, id="higher-unusable"),
+        pytest.param(False, True, id="lower-unusable"),
+        pytest.param(True, False, id="higher-eligible"),
+    ),
+)
+def test_pending_company_completion_preserves_portal_priority(
+    empty_db, monkeypatch, higher_priority, unusable,
+):
+    selected_reference = _seed_company(empty_db)
+    candidate_address = "senarekontakt@example.test"
+    candidate_reference = hash_value(candidate_address)
+    raw_candidate = candidate_reference.upper() if unusable else candidate_reference
+    activation_token = token_urlsafe(24)
+    candidate_password = "Senare testlösenord"
+    denied = higher_priority and unusable
+    memberships = company_users_table.c
+    pending = pending_supervisors_table.c
+    accounts = supervisors_table.c
+    links = supervisor_connections_table.c
+    with empty_db.begin() as conn:
+        selected_member = conn.execute(select(company_users_table)).one()
+        company_id = selected_member.company_id
+        updated_at = selected_member.updated_at
+        if not higher_priority:
+            updated_at -= timedelta(days=1)
+        candidate_member_id = conn.execute(
+            company_users_table.insert().values(
+                company_id=company_id, role="foretagskonto", name="Senare kontakt",
+                email=raw_candidate, updated_at=updated_at,
+            )
+        ).inserted_primary_key[0]
+        pending_id = conn.execute(
+            pending_supervisors_table.insert().values(
+                name="Senare kontakt", email=candidate_reference, activation_token=activation_token,
+            )
+        ).inserted_primary_key[0]
+        conn.execute(
+            supervisor_connections_table.insert().values(
+                user_personnummer=_PERSON, supervisor_email=selected_reference,
+            )
+        )
+    pdf_id = store_pdf_blob(_PERSON, "Befintligt intyg.pdf", b"%PDF-1.4 test")
+    if unusable:
+        _skip_unusable_uppercase_hash(monkeypatch, raw_candidate)
+    with empty_db.connect() as conn:
+        ordered_members = list(supervisors.company_portal_memberships(conn, (company_id,)))
+        expected_first = candidate_member_id if higher_priority else selected_member.id
+        assert ordered_members[0].id == expected_first
+        assert conn.scalars(select(links.supervisor_email)).all() == [selected_reference]
+        portal_before = supervisors.get_company_portal_logins(conn, (company_id,))[company_id]
+    assert portal_before.login_id == selected_member.id
+    assert _download(_company_portal(selected_reference), _PERSON, pdf_id).status_code == 200
+    before = _snapshot(empty_db)
+
+    response = _complete(candidate_reference, address=candidate_address)
+
+    if denied:
+        assert response.status_code == 409
+        assert response.get_json() == {"status": "error", "message": _CONFLICT}
+        _assert_unchanged(empty_db, before)
+    else:
+        assert response.status_code == 200
+        assert response.get_json()["status"] == "success"
+        with empty_db.connect() as conn:
+            assert conn.execute(select(pending.email, pending.activation_token)).one() == (
+                candidate_address, activation_token,
+            )
+
+    _activate_company(activation_token, candidate_password)
+
+    expected_membership = raw_candidate if denied else candidate_address
+    expected_credential = candidate_reference if denied else candidate_address
+    with empty_db.connect() as conn:
+        assert conn.scalar(select(pending.id).where(pending.id == pending_id)) is None
+        assert conn.scalar(select(memberships.email).where(memberships.id == candidate_member_id)) == (
+            expected_membership
+        )
+        assert conn.scalar(select(accounts.email).where(accounts.name == "Senare kontakt")) == (
+            expected_credential
+        )
+        assert conn.scalars(select(links.supervisor_email)).all() == [selected_reference]
+        portal_after = supervisors.get_company_portal_logins(conn, (company_id,))[company_id]
+    if higher_priority and not unusable:
+        assert portal_after.login_id == candidate_member_id
+        assert portal_after.email_reference == candidate_address
+        portal = _company_portal(candidate_address, password=candidate_password)
+        assert _download(portal, _PERSON, pdf_id).status_code == 404
+    else:
+        assert portal_after == portal_before
+        assert _download(_company_portal(selected_reference), _PERSON, pdf_id).status_code == 200
 
 
 def test_postgres_completion_rechecks_access_after_concurrent_revocation(admin_postgres):
