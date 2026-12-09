@@ -479,6 +479,17 @@ def company_portal_memberships(
     )
 
 
+def company_portal_membership_references(value: str | None) -> tuple[str, ...]:
+    """Returnera de kontoreferenser medlemsraden kan välja i portalen."""
+    stored_email = (value or "").strip()
+    if _is_valid_hash(stored_email):
+        return (stored_email,)
+    try:
+        return email_lookup_values(stored_email)
+    except ValueError:
+        return ()
+
+
 def get_company_portal_logins(
     conn: Connection, company_ids: Sequence[int]
 ) -> dict[int, SupervisorPortalLogin]:
@@ -490,15 +501,10 @@ def get_company_portal_logins(
     candidates: list[tuple[int, int, str, tuple[str, ...], str]] = []
     references: set[str] = set()
     for row in rows:
-        stored_email = (row.email or "").strip()
-        try:
-            login_email = (
-                stored_email if _is_valid_hash(stored_email) else normalize_email(stored_email)
-            )
-            lookup_values = _email_reference_values(login_email)
-        except ValueError:
+        lookup_values = company_portal_membership_references(row.email)
+        if not lookup_values:
             continue
-        candidates.append((row.company_id, row.id, login_email, lookup_values, row.name))
+        candidates.append((row.company_id, row.id, lookup_values[0], lookup_values, row.name))
         references.update(lookup_values)
 
     if not references:

@@ -193,10 +193,14 @@ def test_active_contact_address_change_preserves_normal_certificate_access(compa
     assert download.status_code == 200 and download.data == _PDF_CONTENT
 
 
-def test_active_contact_change_rejects_dormant_link_before_later_portal_change(company_db):
+@pytest.mark.parametrize("hashed_credential", [True, False], ids=["hash", "plaintext"])
+def test_active_contact_change_rejects_dormant_link_before_later_portal_change(
+    company_db, hashed_credential,
+):
     reference = hash_value(_OLD)
+    credential = reference if hashed_credential else _OLD
     company_id, older_login, older_password, pdf_url = _seed_active_contact(
-        company_db, reference, reference, relation=_OLD,
+        company_db, reference, credential, relation=_OLD,
     )
     preferred_address = "huvudkontakt@example.test"
     preferred_password = token_urlsafe(24)
@@ -224,9 +228,12 @@ def test_active_contact_change_rejects_dormant_link_before_later_portal_change(c
     removed = _company_login_action(company_id, preferred_login, "delete_login", confirm="yes")
 
     assert removed.status_code == 303
-    fallback_portal = _open_company_portal(older_password)
-    assert _FILENAME not in _dashboard(fallback_portal)
-    assert fallback_portal.get(pdf_url).status_code == 404
+    if hashed_credential:
+        fallback_portal = _open_company_portal(older_password)
+        assert _FILENAME not in _dashboard(fallback_portal)
+        assert fallback_portal.get(pdf_url).status_code == 404
+    else:
+        _assert_portal_login_denied(older_password, pdf_url)
 
 
 # Copyright (c) Liam Suorsa and Mika Suorsa

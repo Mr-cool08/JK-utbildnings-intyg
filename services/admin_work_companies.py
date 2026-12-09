@@ -61,6 +61,7 @@ from functions.supervisors import (
     company_credential_rows,
     company_email_reference_matches,
     company_login_dependencies,
+    company_portal_membership_references,
     company_portal_memberships,
     find_company_login_addresses,
     get_company_portal_logins,
@@ -763,11 +764,8 @@ def _preserve_contact_access(
             company_email_reference_matches(conn, membership.email, refs),
         )
     )
-    # En väntande inloggning behåller kontoreferensen vid aktivering.
-    # Aktiva äldre konton kan redan ha relationer knutna till sin referensfamilj.
-    portal_member = member_email is not None and (
-        active or current_reference in _available_references(member_email.strip())
-    )
+    # Även en aktiv inloggning måste kunna väljas ur den sparade medlemsreferensen.
+    portal_member = current_reference in company_portal_membership_references(member_email)
     effective_refs = _email_reference_values(current_reference) if portal_member else ()
     if all(ref in effective_refs for ref in (*refs, *request_refs)):
         return
