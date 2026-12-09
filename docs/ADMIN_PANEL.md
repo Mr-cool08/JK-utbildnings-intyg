@@ -61,6 +61,7 @@ worker initierar databasen i sin egen process. Antalet trådar och serverns
 tidsgräns följer produktionsbildens standardvärden.
 Flask-felsökaren och automatisk omladdning aktiveras bara vid lokal
 loopbackbindning med `DEV_MODE=true`. Produktionsbilden använder också Gunicorn.
+Varje Gunicorn-process i produktionsbilden använder en egen PostgreSQL-pool.
 
 ## Införande och återställning
 

@@ -79,6 +79,22 @@ def test_render_retains_dev_mode_without_flask_debug(monkeypatch):
     assert flask_app.debug is False
 
 
+@pytest.mark.parametrize("backend", ["postgresql", "sqlite"])
+def test_wsgi_worker_replaces_only_the_inherited_postgres_pool(monkeypatch, backend):
+    import wsgi
+
+    dispose = Mock()
+    engine = SimpleNamespace(dialect=SimpleNamespace(name=backend), dispose=dispose)
+    monkeypatch.setattr(wsgi, "get_engine", lambda: engine)
+
+    wsgi._replace_inherited_postgres_pool()
+
+    if backend == "postgresql":
+        dispose.assert_called_once_with(close=False)
+    else:
+        dispose.assert_not_called()
+
+
 def test_trusted_proxy_hops_handles_defaults_and_invalid(caplog):
     original_propagate = app.logger.propagate
     app.logger.propagate = True
