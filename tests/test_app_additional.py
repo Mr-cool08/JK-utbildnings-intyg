@@ -1,10 +1,46 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
 import logging
+from unittest.mock import Mock
 
+import pytest
 from flask import Flask
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 import app
+
+
+@pytest.mark.parametrize(
+    ("render", "dev_mode", "dev_host", "expected_host", "expected_debug"),
+    [
+        (None, "false", "0.0.0.0", "127.0.0.1", False),
+        (None, "true", None, "127.0.0.1", True),
+        ("false", "true", "192.0.2.10", "192.0.2.10", False),
+        ("true", "false", None, "0.0.0.0", False),
+        ("true", "true", "127.0.0.1", "0.0.0.0", False),
+    ],
+)
+def test_standalone_start_keeps_render_reachable_and_debug_local(
+    monkeypatch, render, dev_mode, dev_host, expected_host, expected_debug
+):
+    for key, value in {"RENDER": render, "APP_DEV_HOST": dev_host}.items():
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    monkeypatch.setenv("DEV_MODE", dev_mode)
+    monkeypatch.setenv("PORT", "10000")
+    flask_app = Flask(__name__)
+    run = Mock()
+    monkeypatch.setattr(flask_app, "run", run)
+
+    app._run_standalone(flask_app)
+
+    run.assert_called_once_with(
+        debug=expected_debug,
+        host=expected_host,
+        port=10000,
+        request_handler=app.AccessLogRequestHandler,
+    )
 
 
 def test_trusted_proxy_hops_handles_defaults_and_invalid(caplog):

@@ -3547,19 +3547,29 @@ def datetimeformat(value, date_format="%Y-%m-%d %H:%M:%S"):  # pragma: no cover
     return datetime.datetime.fromtimestamp(value).strftime(date_format)
 
 
-if __name__ == "__main__":  # pragma: no cover
-    debug_mode = as_bool(os.getenv("DEV_MODE"))
+def _run_standalone(flask_app: Flask) -> None:
+    dev_mode = as_bool(os.getenv("DEV_MODE"))
+    host = "127.0.0.1"
+    if as_bool(os.getenv("RENDER")):
+        host = "0.0.0.0"
+    elif dev_mode:
+        host = os.getenv("APP_DEV_HOST", host)
+
+    debug_mode = dev_mode and host in {"127.0.0.1", "::1"}
     logger.critical(
         "Starting app from app.py, Debug is %s", "ENABLED" if debug_mode else "DISABLED"
     )
+    flask_app.run(
+        debug=debug_mode,
+        host=host,
+        port=int(os.getenv("PORT", 8000)),
+        request_handler=AccessLogRequestHandler,
+    )
 
+
+if __name__ == "__main__":  # pragma: no cover
     try:
-        app.run(
-            debug=debug_mode,
-            host=os.getenv("APP_DEV_HOST", "127.0.0.1") if debug_mode else "127.0.0.1",
-            port=int(os.getenv("PORT", 8000)),
-            request_handler=AccessLogRequestHandler,
-        )
+        _run_standalone(app)
     except KeyboardInterrupt:
         logger.info("Applikationen avbröts av användaren")
         try:
