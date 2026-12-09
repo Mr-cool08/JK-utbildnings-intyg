@@ -58,6 +58,9 @@ def test_render_start_uses_gunicorn_port_and_private_access_logs(monkeypatch):
     assert sys.argv[1:] == [
         "--bind", ":13123",
         "--workers", "1",
+        "--threads", "8",
+        "--timeout", "60",
+        "--log-level", "info",
         "--access-logformat", "%(h)s %(t)s %(m)s %(H)s %(s)s %(b)s",
         "wsgi:app",
     ]

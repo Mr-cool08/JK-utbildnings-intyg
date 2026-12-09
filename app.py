@@ -607,6 +607,9 @@ def _run_on_render() -> None:
     sys.argv[1:] = [
         "--bind", f":{port}",
         "--workers", "1",
+        "--threads", "8",
+        "--timeout", "60",
+        "--log-level", "info",
         "--access-logformat", "%(h)s %(t)s %(m)s %(H)s %(s)s %(b)s",
         "wsgi:app",
     ]
