@@ -572,7 +572,7 @@ def create_app() -> Flask:
 
     app.config["MAX_CONTENT_LENGTH"] = UPLOAD_MAX_BYTES
     dev_mode = as_bool(os.getenv("DEV_MODE"))
-    debug_mode = dev_mode
+    debug_mode = dev_mode and not as_bool(os.getenv("RENDER"))
     app.config["DEV_MODE"] = dev_mode
     app.config["DEBUG"] = debug_mode
     if not dev_mode:
@@ -598,6 +598,24 @@ def create_app() -> Flask:
     return app
 
 
+
+
+def _run_on_render() -> None:
+    from gunicorn.app.wsgiapp import run
+
+    port = int(os.getenv("PORT", "10000"))
+    sys.argv[1:] = [
+        "--bind", f":{port}",
+        "--access-logformat", "%(h)s %(t)s %(m)s %(H)s %(s)s %(b)s",
+        "wsgi:app",
+    ]
+    run()
+
+
+if __name__ == "__main__" and as_bool(os.getenv("RENDER")):
+    # Gunicorn laddar samma WSGI-ingång som produktionsbilden.
+    _run_on_render()
+    raise SystemExit
 
 
 app = create_app()
@@ -3549,12 +3567,7 @@ def datetimeformat(value, date_format="%Y-%m-%d %H:%M:%S"):  # pragma: no cover
 
 def _run_standalone(flask_app: Flask) -> None:
     dev_mode = as_bool(os.getenv("DEV_MODE"))
-    host = "127.0.0.1"
-    if as_bool(os.getenv("RENDER")):
-        host = "0.0.0.0"
-    elif dev_mode:
-        host = os.getenv("APP_DEV_HOST", host)
-
+    host = os.getenv("APP_DEV_HOST", "127.0.0.1") if dev_mode else "127.0.0.1"
     debug_mode = dev_mode and host in {"127.0.0.1", "::1"}
     logger.critical(
         "Starting app from app.py, Debug is %s", "ENABLED" if debug_mode else "DISABLED"

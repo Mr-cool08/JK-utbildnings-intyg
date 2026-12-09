@@ -1,5 +1,7 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
 import logging
+import sys
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -10,23 +12,20 @@ import app
 
 
 @pytest.mark.parametrize(
-    ("render", "dev_mode", "dev_host", "expected_host", "expected_debug"),
+    ("dev_mode", "dev_host", "expected_host", "expected_debug"),
     [
-        (None, "false", "0.0.0.0", "127.0.0.1", False),
-        (None, "true", None, "127.0.0.1", True),
-        ("false", "true", "192.0.2.10", "192.0.2.10", False),
-        ("true", "false", None, "0.0.0.0", False),
-        ("true", "true", "127.0.0.1", "0.0.0.0", False),
+        ("false", "0.0.0.0", "127.0.0.1", False),
+        ("true", None, "127.0.0.1", True),
+        ("true", "192.0.2.10", "192.0.2.10", False),
     ],
 )
-def test_standalone_start_keeps_render_reachable_and_debug_local(
-    monkeypatch, render, dev_mode, dev_host, expected_host, expected_debug
+def test_standalone_start_keeps_debug_local(
+    monkeypatch, dev_mode, dev_host, expected_host, expected_debug
 ):
-    for key, value in {"RENDER": render, "APP_DEV_HOST": dev_host}.items():
-        if value is None:
-            monkeypatch.delenv(key, raising=False)
-        else:
-            monkeypatch.setenv(key, value)
+    if dev_host is None:
+        monkeypatch.delenv("APP_DEV_HOST", raising=False)
+    else:
+        monkeypatch.setenv("APP_DEV_HOST", dev_host)
     monkeypatch.setenv("DEV_MODE", dev_mode)
     monkeypatch.setenv("PORT", "10000")
     flask_app = Flask(__name__)
@@ -41,6 +40,35 @@ def test_standalone_start_keeps_render_reachable_and_debug_local(
         port=10000,
         request_handler=app.AccessLogRequestHandler,
     )
+
+
+def test_render_start_uses_gunicorn_port_and_private_access_logs(monkeypatch):
+    start = Mock()
+    monkeypatch.setitem(sys.modules, "gunicorn.app.wsgiapp", SimpleNamespace(run=start))
+    monkeypatch.setattr(sys, "argv", ["app.py"])
+    monkeypatch.setenv("PORT", "13123")
+
+    app._run_on_render()
+
+    start.assert_called_once_with()
+    assert sys.argv[1:] == [
+        "--bind", ":13123",
+        "--access-logformat", "%(h)s %(t)s %(m)s %(H)s %(s)s %(b)s",
+        "wsgi:app",
+    ]
+
+
+def test_render_retains_dev_mode_without_flask_debug(monkeypatch):
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setenv("DEV_MODE", "true")
+    monkeypatch.setenv("secret_key", "render-test-secret")
+    monkeypatch.setenv("ENABLE_DEMO_MODE", "false")
+    monkeypatch.setattr(app.functions, "create_database", lambda: None)
+
+    flask_app = app.create_app()
+
+    assert flask_app.config["DEV_MODE"] is True
+    assert flask_app.debug is False
 
 
 def test_trusted_proxy_hops_handles_defaults_and_invalid(caplog):
