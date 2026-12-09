@@ -2,7 +2,7 @@
 import logging
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 from flask import Flask
@@ -43,16 +43,21 @@ def test_standalone_start_keeps_debug_local(
 
 
 def test_render_start_uses_gunicorn_port_and_private_access_logs(monkeypatch):
-    start = Mock()
-    monkeypatch.setitem(sys.modules, "gunicorn.app.wsgiapp", SimpleNamespace(run=start))
+    server = Mock()
+    gunicorn = SimpleNamespace(WSGIApplication=lambda: server)
+    monkeypatch.setitem(sys.modules, "gunicorn.app.wsgiapp", gunicorn)
     monkeypatch.setattr(sys, "argv", ["app.py"])
     monkeypatch.setenv("PORT", "13123")
 
     app._run_on_render()
 
-    start.assert_called_once_with()
+    assert server.mock_calls == [
+        call.cfg.set("preload_app", False),
+        call.run(),
+    ]
     assert sys.argv[1:] == [
         "--bind", ":13123",
+        "--workers", "1",
         "--access-logformat", "%(h)s %(t)s %(m)s %(H)s %(s)s %(b)s",
         "wsgi:app",
     ]

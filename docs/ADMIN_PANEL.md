@@ -56,7 +56,8 @@ kontaktvägar.
 `python app.py` lyssnar på loopback som standard. Vid prov från en annan
 enhet kan utvecklingsservern bindas till en uttryckligt vald lokal
 nätverksadress med `DEV_MODE=true` och `APP_DEV_HOST`.
-På Render startar samma kommando Gunicorn på den port tjänsten anger.
+På Render startar samma kommando Gunicorn på den port tjänsten anger. En
+worker initierar databasen i sin egen process.
 Flask-felsökaren och automatisk omladdning aktiveras bara vid lokal
 loopbackbindning med `DEV_MODE=true`. Produktionsbilden använder också Gunicorn.
 

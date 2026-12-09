@@ -601,15 +601,19 @@ def create_app() -> Flask:
 
 
 def _run_on_render() -> None:
-    from gunicorn.app.wsgiapp import run
+    from gunicorn.app.wsgiapp import WSGIApplication
 
     port = int(os.getenv("PORT", "10000"))
     sys.argv[1:] = [
         "--bind", f":{port}",
+        "--workers", "1",
         "--access-logformat", "%(h)s %(t)s %(m)s %(H)s %(s)s %(b)s",
         "wsgi:app",
     ]
-    run()
+    server = WSGIApplication()
+    # Låt en worker initiera databasen utan att ärva huvudprocessens anslutningar.
+    server.cfg.set("preload_app", False)
+    server.run()
 
 
 if __name__ == "__main__" and as_bool(os.getenv("RENDER")):
