@@ -719,6 +719,30 @@ def company_mail_target(
         return int(next(iter(accounts.values())).id)
 
 
+_DORMANT_CONNECTION_ERROR = (
+    "Adressändringen skulle återaktivera en äldre koppling som saknar åtkomst. "
+    "Granska kopplingen före ändringen."
+)
+
+
+def _portal_linked_people(
+    conn: Connection, company_id: int, selected: SupervisorPortalLogin | None,
+) -> set[str]:
+    if selected is None:
+        return set()
+    references = portal_access_references(conn, selected.email_reference, company_id=company_id)
+    if not references:
+        return set()
+    links = supervisor_connections_table.c
+    identities = conn.scalars(
+        select(links.user_personnummer)
+        .where(links.supervisor_email.in_(references))
+        .order_by(links.id)
+        .with_for_update()
+    )
+    return {identity for identity in identities if _is_valid_hash(identity)}
+
+
 def _preserve_contact_access(
     conn: Connection,
     refs: tuple[str, ...],
@@ -748,24 +772,20 @@ def _preserve_contact_access(
     if all(ref in effective_refs for ref in (*refs, *request_refs)):
         return
 
-    links = supervisor_connections_table.c
-    connections = conn.execute(
-        select(links.supervisor_email, links.user_personnummer)
-        .where(links.supervisor_email.in_(refs))
-        .order_by(links.id)
-        .with_for_update()
-    ).all()
-    # Behåll åtkomsten när samma person redan har en koppling via kontots referens.
-    effective_people = {
-        row.user_personnummer for row in connections if row.supervisor_email in effective_refs
-    }
-    if any(row.user_personnummer not in effective_people for row in connections):
-        raise CompanyError(
-            "Adressändringen skulle återaktivera en äldre koppling som saknar åtkomst. "
-            "Granska kopplingen före ändringen.",
-            409,
-            "email",
-        )
+    if not active:
+        # Väntande konton saknar en aktiv portal även efter adressändringen.
+        links = supervisor_connections_table.c
+        connections = conn.execute(
+            select(links.supervisor_email, links.user_personnummer)
+            .where(links.supervisor_email.in_(refs))
+            .order_by(links.id)
+            .with_for_update()
+        ).all()
+        effective_people = {
+            row.user_personnummer for row in connections if row.supervisor_email in effective_refs
+        }
+        if any(row.user_personnummer not in effective_people for row in connections):
+            raise CompanyError(_DORMANT_CONNECTION_ERROR, 409, "email")
 
     requests = supervisor_link_requests_table.c
     aliases = conn.execute(
@@ -841,6 +861,7 @@ def update_login(
             active, pending = _one_account(conn, login.id, refs, lock=True)
         else:
             refs, active, pending = _confirmed_login_email(conn, login, lock=True)
+        linked_people_before = None
         if address != login.email:
             _assert_unassigned(
                 conn, tuple(dict.fromkeys((*refs, *new_refs))), excluding=login.id,
@@ -862,6 +883,8 @@ def update_login(
                 )
             )
             request_refs = tuple(dict.fromkeys((*refs, *request_aliases)))
+            if active:
+                linked_people_before = _portal_linked_people(conn, company_id, selected)
             _preserve_contact_access(
                 conn, refs, request_refs, next(iter(active or pending)),
                 owner=(company_id, login.id), active=bool(active),
@@ -909,6 +932,17 @@ def update_login(
             raise CompanyError(
                 "Ändringen skulle byta företagets inloggning i portalen.", 409, "email"
             )
+        if linked_people_before is not None:
+            linked_people_after = _portal_linked_people(conn, company_id, current)
+            if linked_people_after - linked_people_before:
+                raise CompanyError(_DORMANT_CONNECTION_ERROR, 409, "email")
+            if linked_people_before - linked_people_after:
+                raise CompanyError(
+                    "Adressändringen skulle ta bort befintlig intygsåtkomst. "
+                    "Granska kopplingarna före ändringen.",
+                    409,
+                    "email",
+                )
         _touch(conn, company_id)
         changed = "Kontaktperson och e-postadress" if address != login.email else "Kontaktperson"
         _audit(

@@ -678,7 +678,7 @@ def test_company_login_validates_updates_and_repairs_only_matching_legacy_identi
     engine, _ = company_db
     old_email = "first@example.com"
     company_id = _company(FIRST_ORG, old_email)
-    person_id, _ = _person(engine)
+    person_id, person_reference = _person(engine)
     _link(company_id, person_id)
     login = companies.get_company(company_id)["logins"][0]
     legacy = hash_value(old_email)
@@ -708,16 +708,31 @@ def test_company_login_validates_updates_and_repairs_only_matching_legacy_identi
             actor=ACTOR,
         )
 
+    matching_address = {"name": "Ny kontakt", "email": "FIRST@example.com"}
+    if not legacy_active:
+        assert get_supervisor_login_details_for_orgnr(FIRST_ORG) is None
+        assert not supervisor_has_access(old_email, person_reference, FIRST_ORG)
+        before = companies.get_company(company_id)
+        with pytest.raises(companies.CompanyError, match="återaktivera") as error:
+            companies.update_login(
+                company_id, login["id"], matching_address, version=login["version"], actor=ACTOR,
+            )
+        assert (error.value.status, error.value.field) == (409, "email")
+        assert companies.get_company(company_id) == before
+        assert get_supervisor_login_details_for_orgnr(FIRST_ORG) is None
+        assert not supervisor_has_access(old_email, person_reference, FIRST_ORG)
+        return
+
+    assert get_supervisor_login_details_for_orgnr(FIRST_ORG)["email_hash"] == legacy
+    assert supervisor_has_access(legacy, person_reference, FIRST_ORG)
     companies.update_login(
-        company_id,
-        login["id"],
-        {"name": "Ny kontakt", "email": "FIRST@example.com"},
-        version=login["version"],
-        actor=ACTOR,
+        company_id, login["id"], matching_address, version=login["version"], actor=ACTOR,
     )
     corrected = companies.get_company(company_id)
     assert corrected["logins"][0]["email"] == old_email
     assert corrected["connections"][0]["user_id"] == person_id
+    assert get_supervisor_login_details_for_orgnr(FIRST_ORG)["email_hash"] == old_email
+    assert supervisor_has_access(old_email, person_reference, FIRST_ORG)
     assert verify_supervisor_credentials(old_email, "test-pass-12345")
     with pytest.raises(companies.CompanyError, match="har ändrats"):
         companies.company_mail_target(
@@ -767,8 +782,8 @@ def test_update_company_contact_merges_already_effective_aliases(company_db):
     assert after["connection_total"] == 1
     assert after["request_total"] == 1
     assert after["connections"][0]["access_confirmed"]
-    assert supervisor_has_access(revised_address, pnr_hash)
-    assert not supervisor_has_access(address, pnr_hash)
+    assert supervisor_has_access(revised_address, pnr_hash, FIRST_ORG)
+    assert not supervisor_has_access(address, pnr_hash, FIRST_ORG)
 
 
 def test_update_company_contact_does_not_restore_dormant_access(company_db):
@@ -805,8 +820,8 @@ def test_update_company_contact_does_not_restore_dormant_access(company_db):
     selected = get_supervisor_login_details_for_orgnr(FIRST_ORG)
     assert selected["name"] == "Ny kontakt"
     assert selected["email_hash"] == reference
-    assert supervisor_has_access(selected["email_hash"], linked)
-    assert not supervisor_has_access(selected["email_hash"], dormant)
+    assert supervisor_has_access(selected["email_hash"], linked, FIRST_ORG)
+    assert not supervisor_has_access(selected["email_hash"], dormant, FIRST_ORG)
 
     detail = companies.get_company(company_id)
     assert sorted(row["access_confirmed"] for row in detail["connections"]) == [False, True]
