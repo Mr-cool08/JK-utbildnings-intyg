@@ -772,20 +772,19 @@ def _preserve_contact_access(
     if all(ref in effective_refs for ref in (*refs, *request_refs)):
         return
 
-    if not active:
-        # Väntande konton saknar en aktiv portal även efter adressändringen.
-        links = supervisor_connections_table.c
-        connections = conn.execute(
-            select(links.supervisor_email, links.user_personnummer)
-            .where(links.supervisor_email.in_(refs))
-            .order_by(links.id)
-            .with_for_update()
-        ).all()
-        effective_people = {
-            row.user_personnummer for row in connections if row.supervisor_email in effective_refs
-        }
-        if any(row.user_personnummer not in effective_people for row in connections):
-            raise CompanyError(_DORMANT_CONNECTION_ERROR, 409, "email")
+    # En historisk inloggning kan bli portalens val när en annan tas bort.
+    links = supervisor_connections_table.c
+    connections = conn.execute(
+        select(links.supervisor_email, links.user_personnummer)
+        .where(links.supervisor_email.in_(refs))
+        .order_by(links.id)
+        .with_for_update()
+    ).all()
+    effective_people = {
+        row.user_personnummer for row in connections if row.supervisor_email in effective_refs
+    }
+    if any(row.user_personnummer not in effective_people for row in connections):
+        raise CompanyError(_DORMANT_CONNECTION_ERROR, 409, "email")
 
     requests = supervisor_link_requests_table.c
     aliases = conn.execute(

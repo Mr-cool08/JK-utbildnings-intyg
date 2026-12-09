@@ -61,7 +61,7 @@ def _seed_active_contact(engine, member, credential, *, relation=None):
     return company_id, login_id, password, pdf_url
 
 
-def _company_contact_form(company_id, login_id, new_address):
+def _company_login_action(company_id, login_id, action, **data):
     client = app.test_client()
     csrf = token_urlsafe(24)
     sign_in_admin(client, csrf_token=csrf)
@@ -69,13 +69,23 @@ def _company_contact_form(company_id, login_id, new_address):
     detail = client.get(path)
     assert detail.status_code == 200
     contents = detail.get_data(as_text=True)
-    edit_form = contents.split('name="action" value="login">', maxsplit=1)[1].split("</form>")[0]
+    forms = contents.split(f'name="action" value="{action}">')[1:]
+    form_bodies = (part.split("</form>", 1)[0] for part in forms)
+    edit_form = next(
+        form for form in form_bodies if f'name="login_id" value="{login_id}"' in form
+    )
     version = re.search(r'name="version" value="([^"]+)"', edit_form)
-    assert version and f'name="login_id" value="{login_id}"' in edit_form
+    assert version
     return client.post(path, data={
-        "csrf_token": csrf, "action": "login", "login_id": str(login_id),
-        "version": version[1], "name": "Ny kontakt", "email": new_address,
+        "csrf_token": csrf, "action": action, "login_id": str(login_id),
+        "version": version[1], **data,
     })
+
+
+def _company_contact_form(company_id, login_id, new_address):
+    return _company_login_action(
+        company_id, login_id, "login", name="Ny kontakt", email=new_address,
+    )
 
 
 def _portal_login(password):
@@ -181,6 +191,42 @@ def test_active_contact_address_change_preserves_normal_certificate_access(compa
     assert _FILENAME in _dashboard(portal)
     download = portal.get(pdf_url)
     assert download.status_code == 200 and download.data == _PDF_CONTENT
+
+
+def test_active_contact_change_rejects_dormant_link_before_later_portal_change(company_db):
+    reference = hash_value(_OLD)
+    company_id, older_login, older_password, pdf_url = _seed_active_contact(
+        company_db, reference, reference, relation=_OLD,
+    )
+    preferred_address = "huvudkontakt@example.test"
+    preferred_password = token_urlsafe(24)
+    with company_db.begin() as conn:
+        preferred_login = conn.execute(
+            company_users_table.insert().values(
+                company_id=company_id, role="foretagskonto",
+                name="Huvudkontakt", email=preferred_address,
+            )
+        ).inserted_primary_key[0]
+        conn.execute(supervisors_table.insert().values(
+            name="Huvudkontakt", email=preferred_address,
+            password=hash_password(preferred_password),
+        ))
+    assert _open_company_portal(preferred_password).get(pdf_url).status_code == 404
+    before = _snapshot(company_db)
+
+    response = _company_contact_form(company_id, older_login, _OLD)
+
+    assert response.status_code == 409
+    assert "återaktivera" in response.get_data(as_text=True)
+    assert _snapshot(company_db) == before
+    assert _open_company_portal(preferred_password).get(pdf_url).status_code == 404
+
+    removed = _company_login_action(company_id, preferred_login, "delete_login", confirm="yes")
+
+    assert removed.status_code == 303
+    fallback_portal = _open_company_portal(older_password)
+    assert _FILENAME not in _dashboard(fallback_portal)
+    assert fallback_portal.get(pdf_url).status_code == 404
 
 
 # Copyright (c) Liam Suorsa and Mika Suorsa
