@@ -56,6 +56,7 @@ from course_categories import (
 
 from functions.emails import service as email_service
 from functions.pdf import service as pdf
+from functions.pdf_storage import DUPLICATE_PDF_FILENAME_MESSAGE
 from functions.notifications import critical_events
 from functions import security as sec
 from functions.dates import add_months_to_date as _add_months_to_date
@@ -119,15 +120,7 @@ ALLOWED_PDF_UPLOAD_ERRORS = {
     "Bilden kunde inte konverteras till PDF.",
     "PDF:en blockerades av säkerhetsskannern.",
 }
-ALLOWED_PDF_METADATA_UPDATE_ERRORS = {
-    "Intygsnamnet kan inte vara tomt.",
-    "Intygsnamnet innehåller inga tillåtna tecken.",
-    "Intygsnamnet får vara högst 120 tecken.",
-    "Intygsnamnet måste anges som text.",
-    "Anteckningen måste anges som text.",
-    "Utgångsdatum måste anges som text.",
-    "Antal månader måste anges som text.",
-    "Antal år måste anges som text.",
+ALLOWED_PDF_EXPIRY_ERRORS = {
     "Välj ett utgångsdatum.",
     "Välj ett giltigt utgångsdatum.",
     "Utgångsdatum kan inte vara tidigare än idag.",
@@ -137,8 +130,21 @@ ALLOWED_PDF_METADATA_UPDATE_ERRORS = {
     "Ange ett giltigt antal år.",
     "Antal år kan inte vara mindre än 0.",
     "Antal år får vara högst 100.",
+    "Ange hur många månader intyget gäller.",
+    "Ange hur många år intyget gäller.",
     "Ange antal år, månader eller båda.",
     "Välj ett giltigt alternativ för utgångsdatum.",
+}
+ALLOWED_PDF_METADATA_UPDATE_ERRORS = {
+    *ALLOWED_PDF_EXPIRY_ERRORS,
+    "Intygsnamnet kan inte vara tomt.",
+    "Intygsnamnet innehåller inga tillåtna tecken.",
+    f"Intygsnamnet får vara högst {pdf.EDITABLE_PDF_NAME_MAX_LENGTH} tecken.",
+    "Intygsnamnet måste anges som text.",
+    "Anteckningen måste anges som text.",
+    "Utgångsdatum måste anges som text.",
+    "Antal månader måste anges som text.",
+    "Antal år måste anges som text.",
 }
 ALLOWED_SUPERVISOR_ACTIVATION_ERRORS = {
     "Lösenordet måste vara minst 8 tecken.",
@@ -189,10 +195,11 @@ class SafeUserPayloadError(ValueError):
 
 
 def _safe_user_error(message: str, allowed: set[str], fallback: str) -> str:
-    # Returnera bara godkända felmeddelanden till användaren.
+    # Svara med programmets text även när undantaget matchar en känd text.
     cleaned = (message or "").strip()
-    if cleaned in allowed:
-        return cleaned
+    for public_message in allowed:
+        if public_message == cleaned:
+            return public_message
     return fallback
 
 
@@ -2311,8 +2318,8 @@ def user_upload_filename_check_route() -> ResponseReturnValue:
 
     try:
         pdf.ensure_pdf_upload_filenames_available(personnummer, [(filename, mimetype)])
-    except pdf.DuplicatePdfFilenameError as exc:
-        return jsonify({"fel": str(exc)}), 409
+    except pdf.DuplicatePdfFilenameError:
+        return jsonify({"fel": DUPLICATE_PDF_FILENAME_MESSAGE}), 409
     except ValueError as exc:
         return jsonify({"fel": _pdf_upload_error_message(exc)}), 400
 
@@ -2363,7 +2370,9 @@ def user_upload_pdf_route() -> ResponseReturnValue:
             expiry_years_raw,
         )
     except ValueError as exc:
-        return _user_pdf_upload_error(str(exc))
+        return _user_pdf_upload_error(
+            _safe_user_error(str(exc), ALLOWED_PDF_EXPIRY_ERRORS, "Ogiltigt utgångsdatum.")
+        )
 
     try:
         pdf.save_pdf_for_user(
@@ -2374,8 +2383,8 @@ def user_upload_pdf_route() -> ResponseReturnValue:
             expires_on=expires_on,
             logger=logger,
         )
-    except pdf.DuplicatePdfFilenameError as exc:
-        return _user_pdf_upload_error(str(exc), 409)
+    except pdf.DuplicatePdfFilenameError:
+        return _user_pdf_upload_error(DUPLICATE_PDF_FILENAME_MESSAGE, 409)
     except ValueError as exc:
         return _user_pdf_upload_error(_pdf_upload_error_message(exc))
     except Exception:
@@ -2552,7 +2561,7 @@ def user_update_pdf_route(pdf_id: int):
             "Antal år",
         ).strip()
     except ValueError as exc:
-        current_app.logger.info("PDF update payload validation failed: %s", exc)
+        current_app.logger.info("PDF update payload validation failed")
         return (
             jsonify(
                 {
@@ -2588,8 +2597,11 @@ def user_update_pdf_route(pdf_id: int):
             current_expires_on=current_expires_on,
         )
     except ValueError as exc:
-        current_app.logger.info("PDF metadata update validation failed: %s", exc)
-        return jsonify({"fel": str(exc)}), 400
+        current_app.logger.info("PDF metadata update validation failed")
+        message = _safe_user_error(
+            str(exc), ALLOWED_PDF_METADATA_UPDATE_ERRORS, "Ogiltig begäran."
+        )
+        return jsonify({"fel": message}), 400
 
     try:
         updated = functions.update_user_pdf_metadata(
@@ -2599,8 +2611,8 @@ def user_update_pdf_route(pdf_id: int):
             note,
             expires_on,
         )
-    except pdf.DuplicatePdfFilenameError as exc:
-        return jsonify({"fel": str(exc)}), 409
+    except pdf.DuplicatePdfFilenameError:
+        return jsonify({"fel": DUPLICATE_PDF_FILENAME_MESSAGE}), 409
     except Exception:
         logger.exception("Kunde inte uppdatera intyg %s för användare", pdf_id)
         return jsonify({"fel": "Ett fel inträffade när intyget skulle uppdateras."}), 500
