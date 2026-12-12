@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -131,8 +132,9 @@ def list_applications(
         ]
         if search.isascii() and search.isdecimal() and len(search) <= 9:
             search_filters.append(_APPLICATION.id == int(search))
-        if len(search) == 11 and search[6] == "-":
-            search_filters.append(_APPLICATION.orgnr_normalized == search.replace("-", "", 1))
+        orgnr = re.sub(r"[\s-]", "", search)
+        if len(orgnr) == 10 and orgnr.isascii() and orgnr.isdecimal():
+            search_filters.append(_APPLICATION.orgnr_normalized == orgnr)
         filters.append(or_(*search_filters))
 
     size = min(max(per_page, 1), 100)

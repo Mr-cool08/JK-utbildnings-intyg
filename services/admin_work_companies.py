@@ -1826,7 +1826,6 @@ def change_connection(
                 raise CompanyError("Kopplingen har ändrats. Ladda om sidan.", 409)
             source_refs = logins.references[origin_login.id]
 
-        login = None
         person = _person_by_hash(conn, personnummer)
         if operation == "add" and person_version is not None:
             if (
@@ -1879,7 +1878,6 @@ def change_connection(
                 login_id=origin_login.id if origin_login is not None else None,
             )
         else:
-            assert person is not None and login is not None
             _store_link_proposal(
                 conn, person, companies[target], login, selected, portal_refs,
                 actor=actor, reason=reason, origin=origin_login, connection=stored_connection,
@@ -1981,7 +1979,6 @@ def resolve_request(
         if result.rowcount != 1:
             raise CompanyError("Förfrågan har redan handlagts. Ladda om sidan.", 409)
         if decision == "approve" and source == "company":
-            assert person is not None
             _store_link_proposal(
                 conn, person, company, login, selected, refs,
                 actor=actor, reason=reason, company_request_id=request_id,
@@ -2013,7 +2010,10 @@ def _delete_login_data(conn: Connection, logins: list[Row[Any]]) -> tuple[str, .
     accounts = _lock_company_credentials(conn, references)
     stored_emails = tuple(row.email for matches in accounts.values() for row in matches)
     for login_id, refs in by_login.items():
-        _assert_unassigned(conn, refs, excluding=login_id, include_legacy_spellings=True)
+        _assert_unassigned(
+            conn, refs, excluding=login_id, include_legacy_spellings=True,
+            include_portal_member_spellings=True,
+        )
         if sum(email.strip().lower() in refs for email in stored_emails) > 1:
             raise CompanyError("Företagsinloggningens identitet behöver utredas.", 409)
 

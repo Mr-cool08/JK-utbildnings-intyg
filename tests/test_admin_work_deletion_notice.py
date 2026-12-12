@@ -130,7 +130,7 @@ def _deletion_form(client, url):
     ],
 )
 def test_admin_deletion_reports_saved_action_and_optional_notice(
-    request, db_fixture, monkeypatch, status, smtp_code, result, feedback,
+    request, db_fixture, monkeypatch, caplog, status, smtp_code, result, feedback,
 ):
     engine = request.getfixturevalue(db_fixture)
     table, account_id = _account(engine, status)
@@ -146,7 +146,7 @@ def test_admin_deletion_reports_saved_action_and_optional_notice(
         _assert_request(deletion, requested=True)
         calls.append((address, username))
         if smtp_code == "unexpected":
-            raise RuntimeError(_SMTP_DETAIL)
+            raise TypeError(_SMTP_DETAIL)
         if smtp_code is not None:
             raise email_service.EmailDeliveryError(smtp_code, _SMTP_DETAIL)
         return result != "avstängt"
@@ -162,6 +162,9 @@ def test_admin_deletion_reports_saved_action_and_optional_notice(
     assert [item.status_code for item in response.history] == [303]
     body = response.get_data(as_text=True)
     assert "Privatkontot har raderats." in body
+    if smtp_code == "unexpected":
+        assert "Oväntat fel (TypeError) i raderingsbesked" in caplog.text
+        assert _SMTP_DETAIL not in caplog.text
     if feedback:
         assert feedback in body
         assert calls == [(_ADDRESS, None)]

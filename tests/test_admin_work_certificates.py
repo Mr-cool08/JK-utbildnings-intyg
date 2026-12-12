@@ -16,6 +16,13 @@ from werkzeug.datastructures import FileStorage, MultiDict
 
 import app
 import functions
+from admin_test_helpers import (
+    CERTIFICATE_UPLOAD_URL as UPLOAD_URL,
+    PDF_CONTENT,
+    FormInputs as _FormInputs,
+    certificate_upload_form as _upload_form,
+    post_certificate_upload as _post_upload,
+)
 from course_categories import COURSE_CATEGORIES
 from functions import admin_certificate_writes as certificate_writes
 from functions.admin_workspace import certificates as certificate_routes
@@ -34,26 +41,9 @@ DEFAULT_CATEGORY, ALTERNATIVE_CATEGORY = (
 )
 PERSONNUMMER = "9001011234"
 OWNER_EMAIL = "admin-intyg-test@example.com"
-PDF_CONTENT = b"%PDF-1.4 testintyg"
 CERTIFICATES_URL = "/admin/intyg"
-UPLOAD_URL = f"{CERTIFICATES_URL}/ladda-upp"
 BATCH_URL = f"{CERTIFICATES_URL}/batch"
 LOGIN_CLIENT_NUMBERS = count(1)
-
-
-class _FormInputs(HTMLParser):
-    def __init__(self, response):
-        super().__init__()
-        self.values = {}
-        self.links = []
-        self.feed(response.get_data(as_text=True))
-
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        if tag == "input" and "name" in attrs and "value" in attrs:
-            self.values.setdefault(attrs["name"], attrs["value"])
-        if tag == "a" and "href" in attrs:
-            self.links.append(attrs["href"])
 
 
 class _UploadRetryInputs(HTMLParser):
@@ -160,29 +150,6 @@ def _seed_pdf(engine, *, filename="testintyg.pdf", expires_on: date | None = Non
         expires_on=expires_on,
     )
     return owner_id, owner_hash, pdf_id
-
-
-def _upload_form(client, *, owner_id, kind="active"):
-    selection = {"owner_kind": kind, "owner_id": owner_id}
-    response = client.get(UPLOAD_URL, query_string=selection)
-    assert response.status_code == 200
-    assert b"data-cert-add-row" in response.data
-    assert b"data-cert-upload-template" in response.data
-    values = _FormInputs(response).values
-    return {
-        **selection,
-        "csrf_token": values["csrf_token"],
-        "upload_token": values["upload_token"],
-        "common_category": DEFAULT_CATEGORY,
-    }
-
-
-def _post_upload(client, fields, uploads, *, first_row=0):
-    data = MultiDict(fields)
-    for row, (content, filename) in enumerate(uploads, start=first_row):
-        data.add("row", str(row))
-        data.add(f"file_{row}", (io.BytesIO(content), filename))
-    return client.post(UPLOAD_URL, data=data)
 
 
 def _submit_retry(client, response, uploads):

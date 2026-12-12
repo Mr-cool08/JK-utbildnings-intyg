@@ -1,7 +1,11 @@
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
+from io import BytesIO
 
 from sqlalchemy import select
+from werkzeug.datastructures import MultiDict
 
+from course_categories import COURSE_CATEGORIES
 from functions.database import (
     admin_accounts_table,
     admin_company_link_proposals_table,
@@ -11,6 +15,48 @@ from functions.database import (
 )
 from functions.hashing import hash_password
 from functions.users import user_create_user
+
+
+CERTIFICATE_UPLOAD_URL = "/admin/intyg/ladda-upp"
+PDF_CONTENT = b"%PDF-1.4 testintyg"
+
+
+class FormInputs(HTMLParser):
+    def __init__(self, response):
+        super().__init__()
+        self.values = {}
+        self.links = []
+        self.feed(response.get_data(as_text=True))
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "input" and "name" in attrs and "value" in attrs:
+            self.values.setdefault(attrs["name"], attrs["value"])
+        if tag == "a" and "href" in attrs:
+            self.links.append(attrs["href"])
+
+
+def certificate_upload_form(client, *, owner_id, kind="active"):
+    selection = {"owner_kind": kind, "owner_id": owner_id}
+    response = client.get(CERTIFICATE_UPLOAD_URL, query_string=selection)
+    assert response.status_code == 200
+    assert b"data-cert-add-row" in response.data
+    assert b"data-cert-upload-template" in response.data
+    values = FormInputs(response).values
+    return {
+        **selection,
+        "csrf_token": values["csrf_token"],
+        "upload_token": values["upload_token"],
+        "common_category": COURSE_CATEGORIES[0][0],
+    }
+
+
+def post_certificate_upload(client, fields, uploads, *, first_row=0):
+    data = MultiDict(fields)
+    for row, (content, filename) in enumerate(uploads, start=first_row):
+        data.add("row", str(row))
+        data.add(f"file_{row}", (BytesIO(content), filename))
+    return client.post(CERTIFICATE_UPLOAD_URL, data=data)
 
 
 def activate_private_test_account(password, identity):

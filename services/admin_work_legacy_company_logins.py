@@ -21,7 +21,7 @@ from functions.database import (
     supervisor_password_resets_table,
     supervisors_table,
 )
-from functions.hashing import validate_orgnr
+from functions.hashing import normalize_email_reference, validate_orgnr
 from functions.supervisors import (
     CompanyEmailSpellingLookup,
     _email_reference_values,
@@ -337,8 +337,7 @@ def update_login(
         values = {"name": name}
         if address is not None and address != row.email:
             revised_refs = _email_reference_values(address)
-            verified_same_identity = not set(references).isdisjoint(revised_refs)
-            if not verified_same_identity:
+            if normalize_email_reference(row.email) not in revised_refs:
                 raise CompanyError(
                     "E-postadressen måste motsvara den äldre referensen eller den sparade adressen.",
                     409,

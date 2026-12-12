@@ -11,8 +11,8 @@ from typing import Any
 
 from flask import current_app, url_for
 from sqlalchemy import (
-    BigInteger, Column, Integer, MetaData, String, Table, UniqueConstraint, delete, insert, or_,
-    select, update,
+    BigInteger, Column, Integer, MetaData, String, Table, UniqueConstraint, delete, insert, null,
+    or_, select, update,
 )
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.exc import IntegrityError
@@ -196,7 +196,11 @@ def request_change(
         old_address = companies._stored_address(account.current_email)
         if account.current_email == address:
             return "Kontot använder redan den angivna adressen."
-        matching_reference = account.current_email == email_lookup_values(address)[1]
+        _, address_hash = email_lookup_values(address)
+        stored_reference = account.current_email
+        if kind.startswith("legacy_"):
+            stored_reference = stored_reference.strip().lower()
+        matching_reference = stored_reference == address_hash
         same_mailbox = old_address == address or matching_reference
         needs_legacy_confirmation = kind.startswith("legacy_") or (
             kind == "company" and old_address is None
@@ -315,10 +319,13 @@ def _confirm(conn: Connection, row: RowMapping, account: Account, *, owner: bool
             ) from None
         conn.execute(delete(_CHANGES).where(match))
         return True
-    values = {"old_token": None, "owner_approved": 1} if owner else {
-        "new_token": None, "new_confirmed": 1,
-    }
-    conn.execute(update(_CHANGES).where(match).values(**values))
+    token_column, confirmation_column = (
+        (_CHANGES.c.old_token, _CHANGES.c.owner_approved)
+        if owner else (_CHANGES.c.new_token, _CHANGES.c.new_confirmed)
+    )
+    conn.execute(
+        update(_CHANGES).where(match).values({token_column: null(), confirmation_column: 1})
+    )
     return False
 
 

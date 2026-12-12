@@ -5,11 +5,12 @@ import pytest
 from sqlalchemy import select, update
 
 import app
+from admin_test_helpers import (
+    PDF_CONTENT, FormInputs, certificate_upload_form, post_certificate_upload, sign_in_admin,
+)
 from functions import admin_create_user, outbound_mail, pending_users_table, user_pdfs_table, users_table
 from functions.admin_workspace.communications import public_mail_url
 from functions.emails import service as email_service
-from test_admin_work_certificates import PDF_CONTENT, _FormInputs, _logged_in_admin
-from test_admin_work_certificates import _post_upload, _upload_form
 
 
 EMAIL = "aktivering-intyg-person@example.com"
@@ -17,12 +18,19 @@ PERSONNUMMER = "19900101-1239"
 PERSON_NAME = "Väntande testkonto"
 
 
+@pytest.fixture
+def admin_client(empty_db):
+    client = app.app.test_client()
+    sign_in_admin(client)
+    return client
+
+
 def _seed_pending_activation(client, db, *, queued_only=False):
     assert admin_create_user(EMAIL, PERSON_NAME, PERSONNUMMER)
     with db.connect() as conn:
         account = conn.execute(select(pending_users_table)).one()
-    form = _upload_form(client, owner_id=account.id, kind="pending")
-    response = _post_upload(client, form, [(PDF_CONTENT, "aktiveringsintyg.pdf")])
+    form = certificate_upload_form(client, owner_id=account.id, kind="pending")
+    response = post_certificate_upload(client, form, [(PDF_CONTENT, "aktiveringsintyg.pdf")])
     assert response.status_code == 200
     assert "Filen sparades." in response.get_data(as_text=True)
     with db.connect() as conn:
@@ -54,7 +62,7 @@ def _activate_from_person_page(client, account_id):
     page = client.get(path)
     assert page.status_code == 200
     assert "Skicka aktivering" in page.get_data(as_text=True)
-    form = _FormInputs(page).values
+    form = FormInputs(page).values
     response = client.post(path, data={
         "action": "activation",
         "confirm": "yes",
@@ -68,7 +76,7 @@ def _activate_from_person_page(client, account_id):
 
 
 @pytest.mark.parametrize("outcome", ["uncertain", "running", "failed", "failed-at-cap", "accepted"])
-def test_person_activation_preserves_existing_certificate_delivery(empty_db, monkeypatch, outcome):
+def test_person_activation_preserves_existing_certificate_delivery(empty_db, monkeypatch, outcome, admin_client):
     sent = []
 
     def fake_send(recipient, link, **_kwargs):
@@ -81,7 +89,7 @@ def test_person_activation_preserves_existing_certificate_delivery(empty_db, mon
 
     monkeypatch.setenv("DISABLE_EMAILS", "false")
     monkeypatch.setattr(email_service, "send_creation_email", fake_send)
-    client = _logged_in_admin()
+    client = admin_client
     account_id = _seed_pending_activation(client, empty_db, queued_only=outcome == "running")
 
     job = _activation_job(empty_db, account_id)
@@ -110,7 +118,7 @@ def test_person_activation_preserves_existing_certificate_delivery(empty_db, mon
         assert f"Gränsen på {outbound_mail.MAX_ATTEMPTS} försök har nåtts" in html
 
 
-def test_older_uncertain_activation_blocks_a_later_queued_duplicate(empty_db, monkeypatch):
+def test_older_uncertain_activation_blocks_a_later_queued_duplicate(empty_db, monkeypatch, admin_client):
     sent = []
 
     def fake_send(recipient, link, **_kwargs):
@@ -119,7 +127,7 @@ def test_older_uncertain_activation_blocks_a_later_queued_duplicate(empty_db, mo
 
     monkeypatch.setenv("DISABLE_EMAILS", "false")
     monkeypatch.setattr(email_service, "send_creation_email", fake_send)
-    client = _logged_in_admin()
+    client = admin_client
     account_id = _seed_pending_activation(client, empty_db)
     original = _activation_job(empty_db, account_id)
     assert (original.state, original.attempts) == ("uncertain", 1)
@@ -143,7 +151,7 @@ def test_older_uncertain_activation_blocks_a_later_queued_duplicate(empty_db, mo
     ]
 
 
-def test_person_activation_sends_existing_queued_certificate_delivery_once(empty_db, monkeypatch):
+def test_person_activation_sends_existing_queued_certificate_delivery_once(empty_db, monkeypatch, admin_client):
     sent = []
 
     def fake_send(recipient, link, **_kwargs):
@@ -152,7 +160,7 @@ def test_person_activation_sends_existing_queued_certificate_delivery_once(empty
 
     monkeypatch.setenv("DISABLE_EMAILS", "false")
     monkeypatch.setattr(email_service, "send_creation_email", fake_send)
-    client = _logged_in_admin()
+    client = admin_client
     account_id = _seed_pending_activation(client, empty_db, queued_only=True)
     queued = _activation_job(empty_db, account_id)
     assert (queued.state, queued.attempts) == ("queued", 0)

@@ -834,9 +834,6 @@ def _send_deletion_notice(recipient: str) -> DeletionNoticeStatus:
         if exc.code in {"smtp_mottagare_avvisad", "smtp_utskicksfel"}:
             return "rejected"
         return "failed"
-    except Exception:
-        logger.warning("Utfallet för privatkontots raderingsbesked kunde inte bekräftas.")
-        return "uncertain"
     return "accepted" if accepted else "disabled"
 
 
@@ -849,9 +846,18 @@ def delete_person_with_notice(
     if not notify:
         return PersonDeletionResult(summary, "not_requested")
 
-    outcome: DeletionNoticeStatus = (
-        "unavailable" if recipient is None else _send_deletion_notice(recipient)
-    )
+    outcome: DeletionNoticeStatus = "unavailable"
+    if recipient is not None:
+        try:
+            outcome = _send_deletion_notice(recipient)
+        except Exception as error:
+            # Raderingen är redan sparad. Rapportera felet utan känsligt SMTP-innehåll.
+            logger.error(
+                "Oväntat fel (%s) i raderingsbesked för raderingspost %s.",
+                type(error).__name__, deletion_entry_id,
+                extra={"skip_error_email": True},
+            )
+            outcome = "uncertain"
     result, details = _DELETION_NOTICE_RESULTS[outcome]
     try:
         log_admin_action(

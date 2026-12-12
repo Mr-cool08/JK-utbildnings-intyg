@@ -96,15 +96,31 @@ def test_old_company_token_cannot_reset_a_recreated_account(empty_db):
     assert functions.verify_supervisor_credentials(EMAIL, OLD_PASSWORD)
 
 
-def test_company_reset_rolls_back_token_claim_when_password_update_misses(empty_db):
-    token = _create_supervisor_reset(empty_db)
-    with empty_db.begin() as conn:
-        conn.exec_driver_sql("""
-            CREATE TRIGGER skip_test_password_update BEFORE UPDATE OF password ON supervisors
-            BEGIN
-                SELECT RAISE(IGNORE);
-            END
-        """)
+@pytest.mark.parametrize("db_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgresql"])
+def test_company_reset_rolls_back_token_claim_when_password_update_misses(request, db_fixture):
+    db = request.getfixturevalue(db_fixture)
+    token = _create_supervisor_reset(db)
+    with db.begin() as conn:
+        if conn.dialect.name == "sqlite":
+            conn.exec_driver_sql("""
+                CREATE TRIGGER skip_test_password_update BEFORE UPDATE OF password ON supervisors
+                BEGIN
+                    SELECT RAISE(IGNORE);
+                END
+            """)
+        else:
+            conn.exec_driver_sql("""
+                CREATE FUNCTION skip_test_password_update() RETURNS trigger
+                LANGUAGE plpgsql AS $$
+                BEGIN
+                    RETURN NULL;
+                END;
+                $$
+            """)
+            conn.exec_driver_sql("""
+                CREATE TRIGGER skip_test_password_update BEFORE UPDATE OF password ON supervisors
+                FOR EACH ROW EXECUTE FUNCTION skip_test_password_update()
+            """)
 
     assert not functions.reset_supervisor_password_with_token(token, NEW_PASSWORD)
     assert functions.get_supervisor_password_reset(token)["used_at"] is None

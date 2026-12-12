@@ -29,7 +29,11 @@ from functions.supervisors import (
 )
 from services import admin_work_companies as companies
 from services import admin_work_legacy_company_logins as legacy
-from test_organization_link_decision_locking import _wait_for_postgres_lock
+from test_organization_link_decision_locking import (
+    _POSTGRES_LOCK_HOLD_SECONDS,
+    _POSTGRES_WAIT_SECONDS,
+    _wait_for_postgres_lock,
+)
 
 
 _TEST_ACTIVATION_TOKEN = token_urlsafe(24)
@@ -582,7 +586,7 @@ def test_postgres_approval_blocks_stale_standalone_deletion(admin_postgres, monk
     def pause_approval_after_lock(conn, *args, **kwargs):
         rows = credential_rows(conn, *args, **kwargs)
         approval_locked.set()
-        assert finish_approval.wait(timeout=10)
+        assert finish_approval.wait(timeout=_POSTGRES_LOCK_HOLD_SECONDS)
         return rows
 
     def observe_deletion(conn, *args, **kwargs):
@@ -597,17 +601,19 @@ def test_postgres_approval_blocks_stale_standalone_deletion(admin_postgres, monk
             applications.approve_application_request, application_id, "Testadmin", strict=True,
         )
         try:
-            assert approval_locked.wait(timeout=5)
+            assert approval_locked.wait(timeout=_POSTGRES_WAIT_SECONDS)
             deletion = pool.submit(
                 legacy.delete_login, status, login_id, actor=ACTOR, version=version,
             )
-            backend_pid = deletion_backend_pids.get(timeout=5)
-            assert _wait_for_postgres_lock(admin_postgres, backend_pid, lock_type=None)
+            backend_pid = deletion_backend_pids.get(timeout=_POSTGRES_WAIT_SECONDS)
+            assert _wait_for_postgres_lock(
+                admin_postgres, backend_pid, lock_type=None, decision=deletion,
+            )
         finally:
             finish_approval.set()
-        result = approval.result(timeout=10)
+        result = approval.result(timeout=_POSTGRES_WAIT_SECONDS)
         with pytest.raises(companies.CompanyError) as conflict:
-            deletion.result(timeout=10)
+            deletion.result(timeout=_POSTGRES_WAIT_SECONDS)
 
     assert conflict.value.status == 409
     assert result["pending_supervisor_created"] is False

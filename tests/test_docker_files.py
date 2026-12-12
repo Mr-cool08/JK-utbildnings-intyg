@@ -349,17 +349,12 @@ def test_entrypoint_access_log_excludes_activation_token_from_requests():
 def test_entrypoint_requires_explicit_true_for_dev_mode():
     entrypoint = _read(ROOT / "entrypoint.sh")
     local_database_case = re.search(
-        r'case "\$\{enable_local_db\}:\$\{enable_demo_mode\}" in\s+([^)]+)\)',
+        r'case "\$\{enable_local_db\}" in\s+([^)]*)\)',
         entrypoint,
     )
 
     assert local_database_case is not None
-    dev_mode_patterns = [
-        pattern
-        for pattern in local_database_case.group(1).split("|")
-        if pattern.endswith(":*")
-    ]
-    assert dev_mode_patterns == ["true:*"]
+    assert local_database_case.group(1).strip() == "true"
 
 
 def test_cloudflare_tunnel_network_and_storage_isolation():

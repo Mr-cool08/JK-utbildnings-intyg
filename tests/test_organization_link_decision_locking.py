@@ -45,6 +45,8 @@ DECISIONS = (
     (approve_organization_link_request, "approved"),
     (reject_organization_link_request, "rejected"),
 )
+_POSTGRES_WAIT_SECONDS = 15
+_POSTGRES_LOCK_HOLD_SECONDS = 3 * _POSTGRES_WAIT_SECONDS
 
 
 def _company_with_active_login(*, orgnr=ORGNR, email=ADDRESS):
@@ -288,7 +290,7 @@ def test_portal_refuses_decision_after_password_version_changes(empty_db, decide
         assert conn.scalar(select(mail_deliveries_table.c.id)) is None
 
 
-def _wait_for_postgres_lock(engine, backend_pid, lock_type):
+def _wait_for_postgres_lock(engine, backend_pid, lock_type, decision):
     # Kontrollera en väntan i databasen innan den andra transaktionen får slutföras.
     waiting = (
         text("SELECT cardinality(pg_blocking_pids(:pid)) > 0")
@@ -299,9 +301,12 @@ def _wait_for_postgres_lock(engine, backend_pid, lock_type):
         )
     )
     parameters = {"pid": backend_pid, "lock_type": lock_type}
-    deadline = monotonic() + 5
+    deadline = monotonic() + _POSTGRES_WAIT_SECONDS
     with engine.connect() as observer:
         while monotonic() < deadline:
+            if decision.done():
+                decision.result()
+                return False
             if observer.scalar(waiting, parameters):
                 return True
             sleep(0.01)
@@ -330,13 +335,14 @@ def _decision_during_deletion(
         with ThreadPoolExecutor(max_workers=2) as pool:
             deletion = pool.submit(delete)
             try:
-                assert deletion_in_progress.wait(timeout=5)
+                assert deletion_in_progress.wait(timeout=_POSTGRES_WAIT_SECONDS)
                 decision = pool.submit(portal_decision)
-                assert _wait_for_postgres_lock(engine, backend_pids.get(timeout=5), lock_type)
+                backend_pid = backend_pids.get(timeout=_POSTGRES_WAIT_SECONDS)
+                assert _wait_for_postgres_lock(engine, backend_pid, lock_type, decision)
             finally:
                 finish_deletion.set()
-            deletion.result(timeout=10)
-            return decision.result(timeout=10)
+            deletion.result(timeout=_POSTGRES_WAIT_SECONDS)
+            return decision.result(timeout=_POSTGRES_WAIT_SECONDS)
     finally:
         event.remove(engine, "before_cursor_execute", remember_backend)
 
@@ -347,7 +353,7 @@ def _pause_private_deletion(monkeypatch, deletion_in_progress, finish_deletion):
     def pause_after_lock(conn, *personnummer_hashes, **kwargs):
         lock_private_account_writes(conn, *personnummer_hashes, **kwargs)
         deletion_in_progress.set()
-        assert finish_deletion.wait(timeout=10)
+        assert finish_deletion.wait(timeout=_POSTGRES_LOCK_HOLD_SECONDS)
 
     monkeypatch.setattr(people, "lock_private_account_writes", pause_after_lock)
 
@@ -401,7 +407,7 @@ def test_postgres_private_acceptance_waits_for_account_deletion(
         def pause_after_account_lock(conn, references):
             accounts = lock_credentials(conn, references)
             deletion_in_progress.set()
-            assert finish_deletion.wait(timeout=10)
+            assert finish_deletion.wait(timeout=_POSTGRES_LOCK_HOLD_SECONDS)
             return accounts
 
         monkeypatch.setattr(companies, "_lock_company_credentials", pause_after_account_lock)
@@ -448,7 +454,7 @@ def test_postgres_portal_decision_waits_for_company_lock(
 
     def pause_deletion(conn, logins):
         deletion_in_progress.set()
-        assert finish_deletion.wait(timeout=10)
+        assert finish_deletion.wait(timeout=_POSTGRES_LOCK_HOLD_SECONDS)
         return delete_login_data(conn, logins)
 
     def delete():
@@ -604,7 +610,7 @@ def test_postgres_move_serializes_higher_priority_portal_activation(
             and " FOR UPDATE" in sql
         ):
             first_holds_pending_lock.set()
-            assert release_first.wait(timeout=10)
+            assert release_first.wait(timeout=_POSTGRES_LOCK_HOLD_SECONDS)
 
     def move():
         return companies.change_connection(

@@ -164,7 +164,7 @@ def certificate_upload() -> ResponseReturnValue:
     values: dict[str, str] = {}
     errors: dict[str, str] = {}
     upload_rows: list[_UploadRow] = []
-    token = ""
+    token: str
     if recipient is None:
         search = form.get("recipient_q", "").strip()
         if search:
@@ -227,7 +227,7 @@ def certificate_upload() -> ResponseReturnValue:
         owner_id=owner_id,
         values=values,
         errors=errors,
-        upload_token=token,
+        upload_token=token if recipient is not None else None,
         upload_rows=upload_rows,
         max_rows=writes.MAX_UPLOAD_ROWS,
     ), 400 if errors else 200

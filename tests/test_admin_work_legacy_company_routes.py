@@ -28,8 +28,11 @@ def _hidden(response, name):
 
 
 @pytest.mark.parametrize("stale_target", [False, True])
+@pytest.mark.parametrize("format_hash", [str, lambda value: f" \t{value.upper()} "], ids=[
+    "canonical", "legacy-spelling",
+])
 def test_admin_legacy_login_requires_verified_address_and_confirmed_company(
-    empty_db, stale_target, monkeypatch,
+    empty_db, stale_target, format_hash, monkeypatch,
 ):
     links = {}
 
@@ -44,7 +47,8 @@ def test_admin_legacy_login_requires_verified_address_and_confirmed_company(
             name="Exempelföretaget", orgnr=_ORGNR,
         )).inserted_primary_key[0]
         login_id = conn.execute(supervisors_table.insert().values(
-            name="Äldre kontaktperson", email=hash_value(_ADDRESS), password=hash_password(_PASSWORD),
+            name="Äldre kontaktperson", email=format_hash(hash_value(_ADDRESS)),
+            password=hash_password(_PASSWORD),
         )).inserted_primary_key[0]
     client = app.test_client()
     url = f"{_LIST}/active/{login_id}"

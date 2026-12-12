@@ -28,6 +28,7 @@ from functions.organization_links import approve_organization_link_request
 from functions.password_resets import create_supervisor_password_reset_token
 from functions.supervisors import (
     company_email_reference_matches,
+    get_company_portal_logins,
     get_supervisor_login_details_for_orgnr,
     supervisor_activate_account,
     supervisor_has_access,
@@ -128,6 +129,34 @@ def _link(company_id, person_id, login_id=None):
         reason="Rättelse enligt dokumenterat godkännande",
     )
     decide_admin_link_for_test(person_id, company_id)
+
+
+@pytest.mark.parametrize(("sort", "positions"), [
+    ("name", (2, 3, 4, 5, 8, 1, 6, 7)),
+    ("name_desc", (1, 6, 7, 2, 3, 4, 5, 8)),
+    ("oldest", (1, 2, 4, 8, 3, 5, 6, 7)),
+    ("newest", (3, 5, 6, 7, 1, 2, 4, 8)),
+])
+def test_company_status_pagination_keeps_tied_rows_across_batches(
+    company_db, monkeypatch, sort, positions,
+):
+    engine, _ = company_db
+    monkeypatch.setattr(companies, "_BATCH", 3)
+    identities = []
+    with engine.begin() as conn:
+        for index, (name, year) in enumerate((
+            ("Beta", 2020), ("alfa", 2020), ("ALFA", 2021), ("alfa", 2020),
+            ("ALFA", 2021), ("BETA", 2021), ("Beta", 2021), ("Alfa", 2020),
+        ), 1):
+            identities.append(conn.execute(companies_table.insert().values(
+                name=name, orgnr=f"55696683{index:02}",
+                created_at=datetime(year, 1, 1, tzinfo=timezone.utc),
+            ).returning(companies_table.c.id)).scalar_one())
+    expected = [identities[position - 1] for position in positions]
+    for page in range(1, 5):
+        rows, total = companies.list_companies(status="missing", sort=sort, page=page, per_page=3)
+        assert total == len(expected)
+        assert [row["id"] for row in rows] == expected[(page - 1) * 3 : page * 3]
 
 
 @pytest.mark.parametrize(
@@ -640,6 +669,38 @@ def test_delete_login_preserves_company_and_other_login(company_db):
     with engine.connect() as conn:
         assert conn.execute(select(users_table.c.id)).scalar_one() == person_id
         assert conn.execute(select(user_pdfs_table.c.filename)).scalar_one() == "Testintyg.pdf"
+
+
+@pytest.mark.parametrize("operation", ["login", "company"])
+def test_company_deletion_keeps_credential_claimed_by_legacy_portal_membership(company_db, operation):
+    engine, audits = company_db
+    address = "owner@example.test"
+    company_id = _company(FIRST_ORG, address)
+    with engine.begin() as conn:
+        other_id = conn.execute(companies_table.insert().values(
+            orgnr=SECOND_ORG, name="Testbolag med äldre kontakt",
+        ).returning(companies_table.c.id)).scalar_one()
+        conn.execute(company_users_table.insert().values(
+            company_id=other_id, role="foretagskonto", name="Äldre kontakt",
+            email=f"\r\n{address}\n",
+        ))
+        portal = get_company_portal_logins(conn, (company_id, other_id))
+        assert portal[other_id].email_reference == address
+    detail = companies.get_company(company_id)
+    login, = detail["logins"]
+    audits_before = list(audits)
+
+    with pytest.raises(companies.CompanyError) as error:
+        if operation == "login":
+            companies.delete_login(company_id, login["id"], actor=ACTOR, version=login["version"])
+        else:
+            companies.delete_company(company_id, actor=ACTOR, version=detail["version"])
+
+    assert error.value.status == 409
+    assert audits == audits_before
+    assert verify_supervisor_credentials(address, "test-pass-12345")
+    assert companies.get_company(company_id)["logins"] == detail["logins"]
+    assert companies.get_company(other_id) is not None
 
 
 @pytest.mark.parametrize("with_pending_account", [True, False])

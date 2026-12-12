@@ -431,13 +431,18 @@ def test_search_escapes_wildcards_and_paginates(empty_db):
     matches, count = applications.list_applications(query="%")
     assert count == 1
     assert [item["id"] for item in matches] == [application_id]
-    matches, count = applications.list_applications(
-        query="556677-8899", status="pending", account_type="foretagskonto"
-    )
-    assert count == 1
-    assert matches[0]["id"] == application_id
     matches, count = applications.list_applications(per_page=1, page=2)
     assert count == 2
+    assert [item["id"] for item in matches] == [application_id]
+
+
+@pytest.mark.parametrize("orgnr", ["5566778899", "556677-8899", "556677 8899", " 556677 - 8899 "])
+def test_search_accepts_common_organization_number_formats(_empty_db, orgnr):
+    application_id = _create_application()
+    matches, count = applications.list_applications(
+        query=orgnr, status="pending", account_type="foretagskonto",
+    )
+    assert count == 1
     assert [item["id"] for item in matches] == [application_id]
 
 

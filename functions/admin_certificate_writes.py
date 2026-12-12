@@ -201,13 +201,13 @@ def update_metadata(
                     labels.append("namn")
             except ValueError as exc:
                 raise CertificateFieldError("filename", str(exc)) from exc
-        for field, value, label in (
+        for field_name, value, label in (
             ("categories", selected_category or row.categories, "kategori"),
             ("note", note, "anteckning"),
             ("expires_on", expires_on, "utgångsdatum"),
         ):
-            if value != getattr(row, field):
-                values[field] = value
+            if value != getattr(row, field_name):
+                values[field_name] = value
                 labels.append(label)
         if not values:
             return False

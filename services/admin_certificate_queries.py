@@ -6,13 +6,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 
-from sqlalchemy import String, case, false, func, literal, or_, select, union_all
+from sqlalchemy import case, false, func, literal, or_, select, union_all
 from sqlalchemy.engine import Connection, Row, RowMapping
 from sqlalchemy.sql import ColumnElement, Select
 
 from course_categories import labels_for_slugs, normalize_category_slugs
 from functions.database import (
-    admin_audit_log_table,
     certificate_imports_table,
     companies_table,
     company_users_table,
@@ -435,21 +434,6 @@ def get_selected_certificates(conn: Connection, ids: Sequence[int]) -> dict[int,
         _certificate_revision.where(user_pdfs_table.c.id.in_(selected))
     ).mappings()
     return {row.id: _certificate_row(row, today) for row in matches}
-
-
-def get_certificate_history(conn: Connection, certificate_id: int) -> list[RowMapping]:
-    if not 1 <= certificate_id <= MAX_DATABASE_ID:
-        return []
-    log = admin_audit_log_table.c
-    object_id = str(certificate_id) if isinstance(log.object_id.type, String) else certificate_id
-    return list(
-        conn.execute(
-            select(log.admin, log.action, log.details, log.result, log.created_at)
-            .where(log.object_type == "intyg", log.object_id == object_id)
-            .order_by(log.created_at.desc(), log.id.desc())
-            .limit(30)
-        ).mappings()
-    )
 
 
 def _legacy_company_candidates(

@@ -28,7 +28,10 @@ from functions.emails import service as email_service
 from functions.users import admin_update_user_account_by_hash
 from functions.hashing import hash_value
 from services import admin_work_companies
-from test_organization_link_decision_locking import _wait_for_postgres_lock
+from test_organization_link_decision_locking import (
+    _POSTGRES_LOCK_HOLD_SECONDS,
+    _wait_for_postgres_lock,
+)
 
 
 CONFIRMATION_KEY = b"fixture signing key"
@@ -232,7 +235,7 @@ def test_company_application_retry_serializes_company_login_change(
         calls.append(email)
         if len(calls) == 2:
             sending.set()
-            assert release.wait(timeout=20)
+            assert release.wait(timeout=_POSTGRES_LOCK_HOLD_SECONDS if postgres else 20)
         raise email_service.EmailDeliveryError("smtp_mottagare_avvisad", "Syntetiskt avvisat")
 
     def block_real_transport(*_args, **_kwargs):
@@ -277,7 +280,7 @@ def test_company_application_retry_serializes_company_login_change(
             edit = pool.submit(edit_affected_company)
             if postgres:
                 backend_pid = editor_backend.get(timeout=5)
-                assert _wait_for_postgres_lock(engine, backend_pid, lock_type=None)
+                assert _wait_for_postgres_lock(engine, backend_pid, lock_type=None, decision=edit)
             else:
                 with pytest.raises(admin_work_companies.CompanyError) as rejected:
                     edit.result(timeout=5)
