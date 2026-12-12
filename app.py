@@ -80,7 +80,10 @@ from functions.admin_workspace import communications as admin_communications_rou
 from functions.admin_workspace import core as admin_core
 from functions.admin_workspace import operations as admin_operations
 from functions.admin_workspace import records as admin_records
+from functions.email_change_routes import email_changes
 from functions.organization_links import OrganizationLinkDecision
+from functions.users import PrivateSessionCredential, get_private_session_credential
+from services import admin_work_companies
 
 ensure_csrf_token = sec.ensure_csrf_token
 validate_csrf_token = sec.validate_csrf_token
@@ -634,6 +637,7 @@ if __name__ == "__main__" and as_bool(os.getenv("RENDER")):
 
 app = create_app()
 app.register_blueprint(admin_core.workspace)
+app.register_blueprint(email_changes)
 app.before_request(admin_core.protect_admin)
 app.after_request(admin_core.admin_response)
 app.context_processor(admin_core.admin_context)
@@ -641,10 +645,13 @@ app.context_processor(admin_core.admin_context)
 
 
 def _is_account_link_path() -> bool:
-    return request.path.rstrip("/") == internal_activation.ACTIVATION_PATH or (
+    return request.path.rstrip("/") in (
+        internal_activation.ACTIVATION_PATH, "/kontouppgifter/epostbyte",
+    ) or (
         request.path.startswith((
             "/create_user/", "/foretagskonto/skapa/", "/aterstall-losenord/",
             "/foretagskonto/aterstall-losenord/", "/verify_certificate/",
+            "/kontouppgifter/epostbyte/",
         ))
     )
 
@@ -849,6 +856,47 @@ def _require_supervisor() -> tuple[str, str]:
     if supervisor is None:
         abort(403)
     return supervisor
+
+
+def _private_session_proof(credential: PrivateSessionCredential) -> str:
+    key = current_app.secret_key
+    if not key:
+        raise RuntimeError("Sessionsnyckeln saknas.")
+    secret = key.encode() if isinstance(key, str) else key
+    material = f"private-session:{credential.id}:{credential.password_hash}".encode()
+    return hmac.digest(secret, material, "sha256").hex()
+
+
+def _clear_private_session() -> None:
+    for key in ("user_logged_in", "personnummer", "personnummer_raw", "username", "private_proof"):
+        session.pop(key, None)
+
+
+def _resolve_private_session() -> tuple[str, PrivateSessionCredential] | None:
+    if not session.get("user_logged_in"):
+        return None
+    identity = session.get("personnummer")
+    proof = session.get("private_proof")
+    if isinstance(identity, str) and isinstance(proof, str):
+        credential = get_private_session_credential(identity)
+        if credential and secrets.compare_digest(proof, _private_session_proof(credential)):
+            return identity, credential
+    _clear_private_session()
+    return None
+
+
+def _private_session_identity() -> tuple[int, str] | None:
+    current = _resolve_private_session()
+    return (current[1].id, current[0]) if current else None
+
+
+def _company_session_identity() -> tuple[int, str] | None:
+    current = _resolve_supervisor_session()
+    return (g.supervisor_credential.id, current[0]) if current else None
+
+
+app.extensions["private_session_identity"] = _private_session_identity
+app.extensions["company_session_identity"] = _company_session_identity
 
 
 @app.context_processor
@@ -2090,11 +2138,13 @@ def login():
                 401,
             )
         logger.debug("Inloggningsförsök för %s", mask_hash(personnummer_hash))
-        if functions.check_personnummer_password(personnummer, password):
+        credential = get_private_session_credential(personnummer_hash)
+        if credential and functions.verify_password(credential.password_hash, password):
             session["user_logged_in"] = True
             session["personnummer"] = personnummer_hash
             session["personnummer_raw"] = personnummer
-            session["username"] = functions.get_username_by_personnummer_hash(personnummer_hash)
+            session["username"] = credential.name
+            session["private_proof"] = _private_session_proof(credential)
             logger.info("Användare %s loggade in", mask_hash(personnummer_hash))
             return redirect("/dashboard")
 
@@ -2188,17 +2238,11 @@ def _company_link_approval_verifier(
 @app.route("/dashboard", methods=["GET"])
 def dashboard():
     # Visa alla PDF:er för den inloggade användaren.
-    if not session.get("user_logged_in"):
+    current = _resolve_private_session()
+    if current is None:
         logger.debug("Oautentiserad åtkomst till dashboard")
         return redirect("/login")
-    pnr_hash = session.get("personnummer")
-    user_name = session.get("username")
-    if not user_name and pnr_hash:
-        user_name = functions.get_username_by_personnummer_hash(pnr_hash)
-        if user_name:
-            session["username"] = user_name
-    if not pnr_hash:
-        return redirect("/login")
+    pnr_hash, credential = current
     pdfs = functions.get_user_pdfs(pnr_hash)
     for certificate in pdfs:
         certificate["category_labels"] = labels_for_slugs(
@@ -2263,8 +2307,7 @@ def dashboard():
                 pnr_hash, kind, row[f"{kind}_id"],
                 row["supervisor_email"], row["created_at"],
             )
-    logger.debug("Dashboard för %s visar %d pdfer", pnr_hash, len(pdfs))
-    user_name = _format_display_name(user_name)
+    logger.debug("Dashboard för %s visar %d pdfer", mask_hash(pnr_hash), len(pdfs))
     csrf_token = sec.ensure_csrf_token()
     return render_template(
         "dashboard.html",
@@ -2272,8 +2315,9 @@ def dashboard():
         course_categories=COURSE_CATEGORIES,
         category_summary=category_summary,
         grouped_pdfs=visible_groups,
-        user_name=user_name,
+        user_name=_format_display_name(credential.name),
         pending_link_requests=pending_link_requests,
+        admin_link_proposals=admin_work_companies.list_link_proposals(pnr_hash),
         supervisor_connections=supervisor_connections,
         csrf_token=csrf_token,
         today_iso=date.today().isoformat(),
@@ -2302,7 +2346,7 @@ def _pdf_upload_error_message(exc: ValueError) -> str:
 @app.post("/dashboard/ladda-upp/kontrollera-filnamn")
 def user_upload_filename_check_route() -> ResponseReturnValue:
     personnummer = session.get("personnummer_raw")
-    if not session.get("user_logged_in") or not personnummer:
+    if _resolve_private_session() is None or not personnummer:
         return jsonify({"fel": "Du måste vara inloggad för att ladda upp intyg."}), 401
 
     payload = request.get_json(silent=True)
@@ -2328,7 +2372,8 @@ def user_upload_filename_check_route() -> ResponseReturnValue:
 
 @app.post("/dashboard/ladda-upp")
 def user_upload_pdf_route() -> ResponseReturnValue:
-    if not session.get("user_logged_in"):
+    current = _resolve_private_session()
+    if current is None:
         if _is_ajax_pdf_upload():
             return _user_pdf_upload_error(
                 "Du måste vara inloggad för att ladda upp intyg.", 401
@@ -2375,14 +2420,17 @@ def user_upload_pdf_route() -> ResponseReturnValue:
         )
 
     try:
-        pdf.save_pdf_for_user(
+        save_pdf_for_user(
             personnummer,
             uploaded_file,
             [category],
             note=note,
             expires_on=expires_on,
             logger=logger,
+            expected_credential=current[1],
         )
+    except pdf.UploadAccountChanged as exc:
+        return _user_pdf_upload_error(str(exc), 409)
     except pdf.DuplicatePdfFilenameError:
         return _user_pdf_upload_error(DUPLICATE_PDF_FILENAME_MESSAGE, 409)
     except ValueError as exc:
@@ -2396,6 +2444,32 @@ def user_upload_pdf_route() -> ResponseReturnValue:
     if _is_ajax_pdf_upload():
         return jsonify({"redirect_url": dashboard_url})
     return redirect(dashboard_url)
+
+
+@app.post("/dashboard/kopplingsforslag/<int:proposal_id>")
+def user_decide_admin_link_proposal(proposal_id: int) -> ResponseReturnValue:
+    current = _resolve_private_session()
+    if current is None:
+        return redirect(url_for("login"))
+    if not validate_csrf_token():
+        flash(CSRF_EXPIRED_MESSAGE, "error")
+        return redirect(url_for("dashboard"), code=303)
+    decision = request.form.get("decision")
+    if decision not in {"approve", "reject"} or not 0 < proposal_id <= 2_147_483_647:
+        flash("Välj ett giltigt beslut för kopplingen.", "error")
+        return redirect(url_for("dashboard"), code=303)
+    identity, credential = current
+    approve = decision == "approve"
+    try:
+        admin_work_companies.decide_link_proposal(
+            identity, proposal_id, approve=approve, expected_account_id=credential.id,
+            expected_password_hash=credential.password_hash,
+        )
+    except admin_work_companies.CompanyError as error:
+        flash(str(error), "error")
+    else:
+        flash("Kopplingen är nu aktiv." if approve else "Kopplingsförslaget har avböjts.", "success")
+    return redirect(url_for("dashboard"), code=303)
 
 
 @app.post("/dashboard/kopplingsforfragan/<supervisor_hash>/godkann")
@@ -2419,16 +2493,14 @@ def user_reject_link_request_by_id_route(request_id: int):
 
 
 def _handle_user_link_request_action(selection: int | str, *, approve: bool):
-    if not session.get("user_logged_in"):
+    current = _resolve_private_session()
+    if current is None:
         return redirect("/login")
     by_id = isinstance(selection, int)
     if not validate_csrf_token(allow_if_absent=not by_id):
         flash(CSRF_EXPIRED_MESSAGE, "error")
         return redirect("/dashboard")
-    personnummer_hash = session.get("personnummer")
-    if not personnummer_hash:
-        flash("Inte inloggad.", "error")
-        return redirect("/login")
+    personnummer_hash = current[0]
     if approve:
         if not isinstance(selection, int):
             flash(CSRF_EXPIRED_MESSAGE, "error")
@@ -2457,15 +2529,13 @@ def _handle_user_link_request_action(selection: int | str, *, approve: bool):
 
 @app.post("/dashboard/kopplingar/<supervisor_hash>/ta-bort")
 def user_remove_supervisor_connection_route(supervisor_hash: str):
-    if not session.get("user_logged_in"):
+    current = _resolve_private_session()
+    if current is None:
         return redirect("/login")
     if not validate_csrf_token(allow_if_absent=True):
         flash("Formuläret är inte längre giltigt. Ladda om sidan och försök igen.", "error")
         return redirect("/dashboard")
-    personnummer_hash = session.get("personnummer")
-    if not personnummer_hash:
-        flash("Inte inloggad.", "error")
-        return redirect("/login")
+    personnummer_hash = current[0]
     if functions.user_remove_supervisor_connection(personnummer_hash, supervisor_hash):
         flash("Kopplingen har tagits bort.", "success")
     else:
@@ -2475,15 +2545,13 @@ def user_remove_supervisor_connection_route(supervisor_hash: str):
 
 @app.post("/dashboard/kopplingar/id/<int:connection_id>/ta-bort")
 def user_remove_supervisor_connection_by_id_route(connection_id: int):
-    if not session.get("user_logged_in"):
+    current = _resolve_private_session()
+    if current is None:
         return redirect("/login")
     if not validate_csrf_token():
         flash("Formuläret är inte längre giltigt. Ladda om sidan och försök igen.", "error")
         return redirect("/dashboard")
-    personnummer_hash = session.get("personnummer")
-    if not personnummer_hash:
-        flash("Inte inloggad.", "error")
-        return redirect("/login")
+    personnummer_hash = current[0]
     verify = _company_link_selection_verifier(personnummer_hash, "connection", connection_id)
     if verify is not None and functions.user_remove_supervisor_connection_by_id(
         personnummer_hash, connection_id, verify_selection=verify,
@@ -2496,7 +2564,7 @@ def user_remove_supervisor_connection_by_id_route(connection_id: int):
 
 @app.post("/dashboard/intyg/<int:pdf_id>/ta-bort")
 def user_delete_pdf_route(pdf_id: int):
-    if not session.get("user_logged_in"):
+    if _resolve_private_session() is None:
         return redirect("/login")
 
     if not validate_csrf_token(allow_if_absent=True):
@@ -2522,7 +2590,8 @@ def user_delete_pdf_route(pdf_id: int):
 
 @app.post("/dashboard/intyg/<int:pdf_id>/uppdatera")
 def user_update_pdf_route(pdf_id: int):
-    if not session.get("user_logged_in"):
+    current = _resolve_private_session()
+    if current is None:
         return jsonify({"fel": "Du måste vara inloggad för att uppdatera intyg."}), 401
 
     if not validate_csrf_token():
@@ -2531,7 +2600,7 @@ def user_update_pdf_route(pdf_id: int):
     personnummer = session.get("personnummer_raw")
     if not personnummer:
         return jsonify({"fel": "Kunde inte identifiera användaren. Logga in igen."}), 400
-    personnummer_hash = functions.hash_value(personnummer)
+    personnummer_hash = current[0]
 
     payload = request.get_json(silent=True) or {}
     if not isinstance(payload, dict):
@@ -2641,19 +2710,12 @@ def user_update_pdf_route(pdf_id: int):
 
 @app.route("/dashboard/upload", methods=["GET"])
 def user_upload_page():
-    if not session.get("user_logged_in"):
+    current = _resolve_private_session()
+    if current is None:
         logger.debug("Oautentiserad åtkomst till uppladdningssidan")
         return redirect("/login")
 
-    personnummer_hash = session.get("personnummer")
-    if not personnummer_hash:
-        return redirect("/login")
-
-    user_name = session.get("username")
-    if not user_name:
-        user_name = functions.get_username_by_personnummer_hash(personnummer_hash)
-        if user_name:
-            session["username"] = user_name
+    personnummer_hash, credential = current
 
     csrf_token = sec.ensure_csrf_token()
     certificate_count = functions.count_user_pdfs(personnummer_hash)
@@ -2661,7 +2723,7 @@ def user_upload_page():
         "upload_intyg.html",
         course_categories=COURSE_CATEGORIES,
         csrf_token=csrf_token,
-        user_name=_format_display_name(user_name),
+        user_name=_format_display_name(credential.name),
         certificate_count=certificate_count,
         today_iso=date.today().isoformat(),
         max_upload_mb=UPLOAD_MAX_MB,
@@ -2673,12 +2735,11 @@ def user_upload_page():
 @app.route("/my_pdfs/<int:pdf_id>")
 def download_pdf(pdf_id: int):
     # Serve a stored PDF for the logged-in user from the database.
-    if not session.get("user_logged_in"):
+    current = _resolve_private_session()
+    if current is None:
         logger.debug("Oautentiserat nedladdningsförsök för %s", pdf_id)
         return redirect("/login")
-    pnr_hash = session.get("personnummer")
-    if not pnr_hash:
-        return redirect("/login")
+    pnr_hash = current[0]
     as_attachment = request.args.get("download", "1") != "0"
     pdf = functions.get_pdf_content(pnr_hash, pdf_id)
     if not pdf:
@@ -2703,7 +2764,8 @@ def download_pdf(pdf_id: int):
 @app.route("/share_pdf", methods=["POST"])
 def share_pdf() -> tuple[Response, int]:  # pragma: no cover
     # Share a PDF with a recipient via e-post.
-    if not session.get("user_logged_in"):
+    current = _resolve_private_session()
+    if current is None:
         logger.debug("Oautentiserat delningsförsök")
         return jsonify({"fel": "Du måste vara inloggad för att dela intyg."}), 401
 
@@ -2754,10 +2816,7 @@ def share_pdf() -> tuple[Response, int]:  # pragma: no cover
         logger.debug("Tom recipient_email i share_pdf: %r", payload)
         return jsonify({"fel": "Ange en e-postadress."}), 400
 
-    pnr_hash = session.get("personnummer")
-    if not pnr_hash:
-        logger.error("Delningsbegäran saknar personnummer i session. Nycklar: %s", sorted(session.keys()))
-        return jsonify({"fel": "Saknar användaruppgifter."}), 400
+    pnr_hash, credential = current
 
     attachments: list[tuple[str, bytes]] = []
     attachment_category_labels: list[list[str]] = []
@@ -2774,11 +2833,7 @@ def share_pdf() -> tuple[Response, int]:  # pragma: no cover
             labels_for_slugs(pdf_metadata.get("categories") or [])
         )
 
-    sender_name = session.get("username")
-    if not sender_name:
-        sender_name = functions.get_username_by_personnummer_hash(pnr_hash)
-        if sender_name:
-            session["username"] = sender_name
+    sender_name = session.get("username") or credential.name
 
     sender_display = (sender_name or "").strip() or "Ett standardkonto"
 
@@ -2829,12 +2884,11 @@ def share_pdf() -> tuple[Response, int]:  # pragma: no cover
 @app.route("/view_pdf/<int:pdf_id>")
 def view_pdf(pdf_id: int):
     # Redirect to a direct download of the specified PDF.
-    if not session.get("user_logged_in"):
+    current = _resolve_private_session()
+    if current is None:
         logger.debug("Oautentiserat visningsförsök för %s", pdf_id)
         return redirect("/login")
-    pnr_hash = session.get("personnummer")
-    if not pnr_hash:
-        return redirect("/login")
+    pnr_hash = current[0]
     pdf = functions.get_pdf_metadata(pnr_hash, pdf_id)
     if not pdf:
         logger.warning("PDF %s hittades inte för användare %s", pdf_id, pnr_hash)
@@ -2910,11 +2964,12 @@ def _serialize_application_row(row: dict) -> dict:  # pragma: no cover
             return value.isoformat()
         return None
 
+    email = row.get("email")
     return {
         "id": row.get("id"),
         "account_type": row.get("account_type"),
         "name": row.get("name"),
-        "email": row.get("email"),
+        "email": email if isinstance(email, str) and "@" in email else None,
         "orgnr_normalized": row.get("orgnr_normalized"),
         "company_name": row.get("company_name"),
         "invoice_address": row.get("invoice_address"),
@@ -2969,71 +3024,7 @@ def admin_reject_application(application_id: int):  # pragma: no cover
 
 @app.post("/admin/api/oversikt")
 def admin_user_overview():  # pragma: no cover
-    admin_name = _require_admin()
-    payload = request.get_json(silent=True) or {}
-    personnummer = (payload.get("personnummer") or "").strip()
-    if not personnummer:
-        logger.debug("Admin overview without personnummer", extra={"admin": admin_name})
-        return jsonify({"status": "error", "message": "Ange personnummer."}), 400
-    try:
-        normalized_personnummer = functions.normalize_personnummer(personnummer)
-    except ValueError:
-        personnummer_masked = mask_hash(functions.hash_value(personnummer))
-        logger.debug(
-            "Admin overview with invalid personnummer hash: %s",
-            personnummer_masked,
-            extra={"admin": admin_name},
-        )
-        return jsonify({"status": "error", "message": "Ogiltigt personnummer."}), 400
-
-    pnr_hash = functions.hash_value(normalized_personnummer)
-    pdfs = functions.get_user_pdfs(pnr_hash)
-    overview = []
-    for certificate in pdfs:
-        uploaded_at = certificate.get("uploaded_at")
-        expires_on = certificate.get("expires_on")
-        overview.append(
-            {
-                "id": certificate["id"],
-                "filename": certificate["filename"],
-                "categories": certificate.get("categories") or [],
-                "category_labels": labels_for_slugs(
-                    certificate.get("categories") or []
-                ),
-                "expires_on": expires_on.isoformat()
-                if (expires_on and hasattr(expires_on, "isoformat"))
-                else None,
-                "uploaded_at": uploaded_at.isoformat()
-                if (uploaded_at and hasattr(uploaded_at, "isoformat"))
-                else None,
-            }
-        )
-
-    user_row = functions.get_user_info(normalized_personnummer)
-    pending = functions.check_pending_user(normalized_personnummer)
-    response = {
-        "status": "success",
-        "data": {
-            "personnummer_hash": pnr_hash,
-            "username": user_row.username if user_row else None,
-            "email_hash": user_row.email if user_row else None,
-            "pending": pending,
-            "pdfs": overview,
-            "categories": [{"slug": slug, "label": label} for slug, label in COURSE_CATEGORIES],
-        },
-    }
-    functions.log_admin_action(
-        admin_name,
-        "visade användaröversikt",
-        f"personnummer_hash={pnr_hash}",
-    )
-    logger.debug(
-        "Admin overview for %s with %d pdfs",
-        mask_hash(pnr_hash),
-        len(pdfs),
-        extra={"admin": admin_name},
-    )
-    return jsonify(response)
+    return jsonify(status="error", message="Den här funktionen har tagits bort."), 410
 
 
 @app.post("/admin/api/klientlogg")
@@ -3062,88 +3053,17 @@ def admin_delete_account():  # pragma: no cover
 
 @app.get("/admin/api/konton/lista")
 def admin_list_accounts():  # pragma: no cover
-    _require_admin()
-    accounts = functions.list_admin_accounts()
-    return jsonify({"status": "success", "data": accounts})
+    return jsonify(status="error", message="Den här funktionen har tagits bort."), 410
 
 
 @app.get("/admin/api/epost-hashar/lista")
 def admin_list_legacy_email_hashes():  # pragma: no cover
-    _require_admin()
-    references = functions.list_legacy_email_references()
-    return jsonify({"status": "success", "data": references})
+    return jsonify(status="error", message="Den här funktionen har tagits bort."), 410
 
 
 @app.post("/admin/api/epost-hashar/komplettera")
 def admin_complete_legacy_email_hash():  # pragma: no cover
-    admin_name = _require_admin()
-    payload = request.get_json(silent=True)
-    if payload is None:
-        payload = {}
-    elif not isinstance(payload, dict):
-        return jsonify({"status": "error", "message": "Ogiltig begäran."}), 400
-    if not validate_csrf_token():
-        return jsonify({"status": "error", "message": "Ogiltig CSRF-token."}), 400
-    reference_type = (payload.get("reference_type") or "").strip()
-    email_hash = (payload.get("email_hash") or "").strip()
-    email = (payload.get("email") or "").strip()
-    personnummer_hash = (payload.get("personnummer_hash") or "").strip() or None
-    if not reference_type or not email_hash or not email:
-        return jsonify({"status": "error", "message": "Välj referens och ange e-post."}), 400
-
-    try:
-        success, summary, error = functions.complete_legacy_email_reference(
-            reference_type,
-            email_hash,
-            email,
-            personnummer_hash,
-        )
-    except ValueError:
-        return jsonify({"status": "error", "message": "Ogiltig e-postadress."}), 400
-
-    if not success:
-        messages = {
-            "invalid_hash": "Ogiltig e-postreferens.",
-            "invalid_personnummer": "Ogiltig personnummerreferens.",
-            "invalid_type": "Ogiltig referenstyp.",
-            "hash_mismatch": "E-postadressen matchar inte den valda hashen.",
-            "missing": "Referensen hittades inte.",
-            "email_in_use": "E-postadressen används redan av ett annat konto.",
-            "legacy_access_conflict": (
-                "Granska äldre kopplingar, förfrågningar och återställningar "
-                "innan e-postadressen kompletteras."
-            ),
-            "mail_running": "Ett utskick pågår. Försök igen när det är klart.",
-        }
-        conflict = error in {"email_in_use", "legacy_access_conflict", "mail_running"}
-        status_code = 404 if error == "missing" else 409 if conflict else 400
-        return (
-            jsonify(
-                {
-                    "status": "error",
-                    "message": messages.get(error or "", "Kunde inte komplettera e-post."),
-                }
-            ),
-            status_code,
-        )
-
-    summary = summary or {}
-    summary_details = ", ".join(f"{key}={value}" for key, value in summary.items())
-    functions.log_admin_action(
-        admin_name,
-        "kompletterade e-posthash",
-        (
-            f"typ={reference_type}, email_ref={mask_hash(email_hash)}, "
-            f"epost={mask_email(functions.normalize_email(email))}, {summary_details}"
-        ),
-    )
-    return jsonify(
-        {
-            "status": "success",
-            "message": "E-postadressen har kompletterats.",
-            "data": summary,
-        }
-    )
+    return jsonify(status="error", message="Den här funktionen har tagits bort."), 410
 
 
 @app.post("/admin/api/konton/uppdatera")
@@ -3158,48 +3078,7 @@ def admin_update_pdf():  # pragma: no cover
 
 @app.post("/admin/api/konton/losenord-status")
 def admin_password_status():  # pragma: no cover
-    admin_name = _require_admin()
-    if not validate_csrf_token():
-        return jsonify({"status": "error", "message": "Ogiltig CSRF-token."}), 400
-    payload = request.get_json(silent=True) or {}
-    personnummer = (payload.get("personnummer") or "").strip()
-    email = (payload.get("email") or "").strip()
-
-    if not personnummer:
-        logger.debug(
-            "Admin password_status without personnummer",
-            extra={"admin": admin_name},
-        )
-        return jsonify({"status": "error", "message": "Ange personnummer."}), 400
-
-    try:
-        result = functions.get_admin_password_status(personnummer, email)
-    except ValueError:
-        return jsonify({"status": "error", "message": "Ogiltiga uppgifter."}), 400
-
-    if not result:
-        return (
-            jsonify(
-                {
-                    "status": "error",
-                    "message": "Uppgifterna matchar inget standardkonto eller väntande konto.",
-                }
-            ),
-            404,
-        )
-
-    if result["password_created"]:
-        message = "Lösenord är redan skapat för kontot."
-    else:
-        message = "Lösenord är inte skapat ännu. Skicka en skapa-konto-länk till användaren."
-
-    return jsonify(
-        {
-            "status": "success",
-            "message": message,
-            "data": result,
-        }
-    )
+    return jsonify(status="error", message="Den här funktionen har tagits bort."), 410
 
 
 @app.post("/admin/api/konton/skapa-losenordslank")
@@ -3224,49 +3103,7 @@ def admin_link_supervisor_route():  # pragma: no cover
 
 @app.post("/admin/api/foretagskonto/oversikt")
 def admin_supervisor_overview():  # pragma: no cover
-    admin_name = _require_admin()
-    payload = request.get_json(silent=True) or {}
-    orgnr = (payload.get("orgnr") or "").strip()
-    if not orgnr:
-        logger.debug("Admin supervisor_overview without orgnr", extra={"admin": admin_name})
-        return jsonify({"status": "error", "message": "Ange organisationsnummer."}), 400
-
-    try:
-        details = functions.get_supervisor_login_details_for_orgnr(orgnr)
-    except ValueError:
-        logger.debug(
-            "Admin supervisor_overview with invalid orgnr: %s", orgnr, extra={"admin": admin_name}
-        )
-        return jsonify({"status": "error", "message": "Ogiltigt organisationsnummer."}), 400
-
-    if not details:
-        logger.debug(
-            "Admin supervisor_overview not found for orgnr: %s", orgnr, extra={"admin": admin_name}
-        )
-        return jsonify({"status": "error", "message": "Företagskontot hittades inte."}), 404
-
-    email_hash = details["email_hash"]
-    overview = functions.get_supervisor_overview(email_hash)
-    if not overview:
-        logger.debug(
-            "Admin supervisor_overview not found for email reference: %s",
-            mask_email_reference(email_hash),
-            extra={"admin": admin_name},
-        )
-        return jsonify({"status": "error", "message": "Företagskontot hittades inte."}), 404
-
-    functions.log_admin_action(
-        admin_name,
-        "visade företagskontoöversikt",
-        f"orgnr={details['orgnr']}, email_ref={mask_email_reference(email_hash)}",
-    )
-    logger.debug(
-        "Admin supervisor_overview for %s with %d users",
-        mask_email_reference(email_hash),
-        len(overview.get("users", [])),
-        extra={"admin": admin_name},
-    )
-    return jsonify({"status": "success", "data": overview})
+    return jsonify(status="error", message="Den här funktionen har tagits bort."), 410
 
 
 @app.post("/admin/api/foretagskonto/ta-bort")
@@ -3420,23 +3257,12 @@ def admin_advanced_delete(table_name: str, row_id: int):  # pragma: no cover
 
 @app.get("/verify_certificate/<personnummer>")
 def legacy_verify_certificate(personnummer):  # pragma: no cover
-    return jsonify(status="error", message="Öppna verifieringen via adminpanelen."), 410
+    return jsonify(status="error", message="Den här funktionen har tagits bort."), 410
 
 
 @app.post("/admin/api/intyg/verifiera")
 def verify_certificate_route():  # pragma: no cover
-    data = request.get_json(silent=True) or request.form
-    personnummer = data.get("personnummer", "")
-    if not isinstance(personnummer, str) or not re.fullmatch(r"[0-9+\- ]{10,14}", personnummer):
-        return jsonify(status="error", message="Ange ett giltigt personnummer."), 400
-    if functions.verify_certificate(personnummer):
-        return jsonify({"status": "success", "verified": True})
-    return jsonify(
-        {
-            "status": "error",
-            "message": "Standardkontots certifikat är inte verifierat",
-        }
-    ), 404
+    return jsonify(status="error", message="Den här funktionen har tagits bort."), 410
 
 
 @app.route("/login_admin", methods=["POST", "GET"])
@@ -3448,10 +3274,8 @@ def login_admin():
 def logout():
     # Logga ut både admin och användare.
     logger.info("Loggar ut användare och admin")
-    session.pop("user_logged_in", None)
+    _clear_private_session()
     admin_core.clear_admin_session()
-    session.pop("personnummer", None)
-    session.pop("personnummer_raw", None)
     _clear_supervisor_session()
     return redirect("/")
 

@@ -3,8 +3,6 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from admin_test_helpers import sign_in_admin
-from app import app
 from functions.database import (
     companies_table,
     company_users_table,
@@ -12,11 +10,11 @@ from functions.database import (
     supervisors_table,
 )
 from functions.hashing import hash_value
+from functions.users import complete_legacy_email_reference
 from functions.password_resets import supervisor_reset_is_current
 
 
 _ADDRESS = "historisk-foretagskontakt@example.test"
-_CSRF = "test-token"
 
 
 def _seed_legacy_login(engine, *, created_at, reset_issued_at, reset_used_at, now):
@@ -67,13 +65,8 @@ def _account_state(engine):
 
 
 def _complete(reference):
-    client = app.test_client()
-    sign_in_admin(client, csrf_token=_CSRF)
-    return client.post(
-        "/admin/api/epost-hashar/komplettera",
-        json={"reference_type": "foretagskonto", "email_hash": reference, "email": _ADDRESS},
-        headers={"X-CSRF-Token": _CSRF},
-    )
+    return complete_legacy_email_reference("foretagskonto", reference, _ADDRESS)
+
 
 
 def test_legacy_completion_blocks_dormant_exact_cleartext_reset(empty_db):
@@ -94,12 +87,7 @@ def test_legacy_completion_blocks_dormant_exact_cleartext_reset(empty_db):
 
     response = _complete(reference)
 
-    assert response.status_code == 409
-    assert response.get_json() == {
-        "status": "error",
-        "message": "Granska äldre kopplingar, förfrågningar och återställningar innan "
-        "e-postadressen kompletteras.",
-    }
+    assert response == (False, None, "legacy_access_conflict")
     assert _account_state(empty_db) == before
 
 
@@ -128,10 +116,9 @@ def test_legacy_completion_preserves_historical_cleartext_reset_and_migrates_has
 
     response = _complete(reference)
 
-    assert response.status_code == 200
-    result = response.get_json()
-    assert result["status"] == "success"
-    assert result["data"]["supervisor_password_resets"] == 1
+    success, result, reason = response
+    assert success and reason is None
+    assert result["supervisor_password_resets"] == 1
     (new_account,), (new_membership,), (preserved_reset, migrated_reset) = _account_state(empty_db)
     assert dict(new_account._mapping) == dict(account._mapping, email=_ADDRESS)
     assert dict(new_membership._mapping) == dict(membership._mapping, email=_ADDRESS)

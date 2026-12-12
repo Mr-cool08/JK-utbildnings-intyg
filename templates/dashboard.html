@@ -6,11 +6,11 @@
 {% endblock %}
 {% block content %}
 <section class="dashboard-shell">
-    {% if pending_link_requests %}
+    {% if pending_link_requests or admin_link_proposals %}
     <section class="dashboard-alert" id="kopplingsforfragningar" aria-label="Väntande kopplingsförfrågningar">
         <div class="section-heading">
             <h2>
-                {% if pending_link_requests | length == 1 %}
+                {% if (pending_link_requests | length) + (admin_link_proposals | length) == 1 %}
                     Kopplingsförfrågan
                 {% else %}
                     Kopplingsförfrågningar
@@ -18,12 +18,31 @@
             </h2>
         </div>
         <ul class="connection-list connection-list--priority">
+            {% for proposal in admin_link_proposals %}
+            <li>
+                <div>
+                    <strong>{{ proposal.company_name }} · {{ proposal.orgnr }}</strong>
+                    <span class="connection-meta">
+                        {{ proposal.login_name }} får åtkomst till dina intyg om du godkänner.
+                        {% if proposal.source_company_name %}
+                        Då tas kopplingen till {{ proposal.source_company_name }} bort.
+                        {% endif %}
+                    </span>
+                </div>
+                <form class="connection-actions" method="post" action="{{ url_for('user_decide_admin_link_proposal', proposal_id=proposal.id) }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <button type="submit" class="btn" name="decision" value="approve">Godkänn</button>
+                    <button type="submit" class="btn btn-secondary" name="decision" value="reject">Avböj</button>
+                </form>
+            </li>
+            {% endfor %}
             {% for request in pending_link_requests %}
             <li>
                 <div>
                     <strong>{{ request.supervisor_name }}</strong>
+                    {% if request.orgnr %}<span class="connection-meta">{{ request.orgnr }}</span>{% endif %}
                     {% if request.approval_proof %}
-                    <span class="connection-meta">Vill koppla ditt konto</span>
+                    <span class="connection-meta">Får åtkomst till dina intyg om du godkänner.</span>
                     {% else %}
                     <span class="connection-meta">Företaget för förfrågan kunde inte verifieras.</span>
                     {% endif %}
@@ -63,6 +82,7 @@
             </div>
             <a class="btn" href="{{ url_for('user_upload_page') }}">Ladda upp intyg</a>
         </header>
+        <p><a href="{{ url_for('email_changes.owner_requests') }}">Bekräfta e-postbyte</a></p>
 
         {% if grouped_pdfs %}
         <div class="dashboard-toolbar">

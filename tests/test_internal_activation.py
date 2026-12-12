@@ -16,6 +16,7 @@ from functions import database
 from functions import internal_activation, outbound_mail
 from functions.emails import service as email_service
 from functions import users as private_users
+from services import account_email_changes
 
 
 PERSONNUMMER = "9001011234"
@@ -62,6 +63,43 @@ def _person_detail_fields(client, path, action):
     forms = re.findall(r"<form\b[^>]*>.*?</form>", detail.get_data(as_text=True), re.DOTALL)
     form = next(candidate for candidate in forms if f'name="action" value="{action}"' in candidate)
     return dict(re.findall(r'<input type="hidden" name="(\w+)" value="([^"]*)">', form))
+
+
+@pytest.fixture
+def email_change_mail(monkeypatch):
+    messages = {}
+
+    def fake_send(recipient, subject, body):
+        href = re.search(r"href='([^']+)'", body)
+        assert href
+        path = urlsplit(href[1]).path
+        assert path.startswith("/kontouppgifter/epostbyte/")
+        messages[recipient] = path
+        return True
+
+    monkeypatch.setattr(email_service, "send_email", fake_send)
+    return messages
+
+
+def _request_email_change(admin, person_path, *, email):
+    fields = _person_detail_fields(admin, person_path, "email")
+    assert admin.post(person_path, data={**fields, "email": email}).status_code == 303
+
+
+def _confirm_email_link(path):
+    recipient = app.app.test_client()
+    assert recipient.get(path).status_code == 200
+    with recipient.session_transaction() as browser_session:
+        csrf = browser_session["csrf_token"]
+    assert recipient.post(path, data={"csrf_token": csrf}).status_code == 200
+
+
+def _correct_email(admin, person_path, messages, *, old_email, new_email):
+    messages.clear()
+    _request_email_change(admin, person_path, email=new_email)
+    assert set(messages) == {old_email, new_email}
+    _confirm_email_link(messages[old_email])
+    _confirm_email_link(messages[new_email])
 
 
 def _request_activation_from_person_detail(client, path):
@@ -201,7 +239,9 @@ def test_person_activation_rejects_claimed_or_uncertain_mail(queued_account, mon
     assert attempts == ([EMAIL] if state == "osakert" else [])
 
 
-def test_person_activation_shares_retry_cap_until_address_changes(queued_account, monkeypatch):
+def test_person_activation_shares_retry_cap_until_address_changes(
+    queued_account, monkeypatch, email_change_mail,
+):
     engine, job_id = queued_account
     person_path = _pending_person_path(engine, job_id)
     new_email = "nyadress@example.com"
@@ -240,11 +280,7 @@ def test_person_activation_shares_retry_cap_until_address_changes(queued_account
         assert not candidate.retryable
         assert not internal_activation.dispatch_next_activation(KEY)
 
-        fields = _person_detail_fields(client, person_path, "contact")
-        updated = client.post(
-            person_path, data={**fields, "name": "Testperson", "email": new_email}
-        )
-        assert updated.status_code == 303
+        _correct_email(client, person_path, email_change_mail, old_email=EMAIL, new_email=new_email)
         fresh = _activation_job(engine, job_id)
         assert (fresh["state"], fresh["attempts"], fresh["manual_retries"]) == ("koat", 0, 0)
         assert fresh["last_attempt_at"] == exhausted["last_attempt_at"]
@@ -345,7 +381,7 @@ def test_activation_revalidates_invitation_after_locking_account(queued_account,
     assert functions.check_pending_user(PERSONNUMMER)
 
 
-def test_changed_email_requeues_delivered_invitation(queued_account, monkeypatch):
+def test_changed_email_requeues_delivered_invitation(queued_account, monkeypatch, email_change_mail):
     engine, job_id = queued_account
     new_email = "nyadress@example.com"
     person_path = _pending_person_path(engine, job_id)
@@ -355,11 +391,11 @@ def test_changed_email_requeues_delivered_invitation(queued_account, monkeypatch
     with app.app.test_client() as client:
         assert client.get(original).status_code == 200
         sign_in_admin(client, "test_admin", csrf_token=None)
-        fields = _person_detail_fields(client, person_path, "contact")
-        response = client.post(
-            person_path, data={**fields, "name": "Testperson", "email": new_email}
-        )
-        assert response.status_code == 303
+        _request_email_change(client, person_path, email=new_email)
+        assert client.get(original).status_code == 200
+        _confirm_email_link(email_change_mail[new_email])
+        assert client.get(original).status_code == 200
+        _confirm_email_link(email_change_mail[EMAIL])
         assert client.get(original).status_code == 404
         with engine.connect() as conn:
             assert internal_activation.get_activation_status(conn, job_id) == ("koat", None)
@@ -371,6 +407,31 @@ def test_changed_email_requeues_delivered_invitation(queued_account, monkeypatch
             "accepterat_av_smtp",
             None,
         )
+
+
+def test_internal_activation_cancels_unconfirmed_email_change(queued_account, monkeypatch, email_change_mail):
+    engine, job_id = queued_account
+    messages = _record_mail(monkeypatch)
+    assert internal_activation.dispatch_next_activation(KEY)
+    path = _activation_path(messages[0][1])
+    admin = app.app.test_client()
+    sign_in_admin(admin)
+    new_email = "nyadress@example.com"
+    _request_email_change(admin, _pending_person_path(engine, job_id), email=new_email)
+    _confirm_email_link(email_change_mail[new_email])
+
+    owner = app.app.test_client()
+    assert owner.get(path).status_code == 200
+    with owner.session_transaction() as browser_session:
+        confirm = browser_session["csrf_token"]
+    result = owner.post(path, data={
+        "password": PASSWORD, "confirm": PASSWORD, "csrf_token": confirm,
+    })
+    assert result.location == "/login"
+    assert owner.get(email_change_mail[EMAIL]).status_code == 410
+    with engine.connect() as conn:
+        assert conn.scalar(select(functions.users_table.c.email)) == EMAIL
+        assert conn.execute(select(account_email_changes._CHANGES)).first() is None
 
 
 @pytest.fixture
@@ -408,11 +469,6 @@ def _register_ordinary_private_account(client, engine):
         return conn.execute(select(functions.pending_users_table)).one()
 
 
-def _update_ordinary_contact(admin, person_path, *, name, email):
-    fields = _person_detail_fields(admin, person_path, "contact")
-    return admin.post(person_path, data={**fields, "name": name, "email": email})
-
-
 def _ordinary_signed_activation_path(link):
     parts = urlsplit(link)
     if "activation_token" not in parse_qs(parts.query):
@@ -434,7 +490,7 @@ def _seed_legacy_pending_account(engine):
 @pytest.mark.allow_public_rate_limited
 @pytest.mark.parametrize("send_from_admin", [False, True], ids=["signup", "accepted-job"])
 def test_ordinary_activation_uses_new_generation_after_address_correction(
-    empty_db, ordinary_activation_mail, send_from_admin,
+    empty_db, ordinary_activation_mail, email_change_mail, send_from_admin,
 ):
     messages = ordinary_activation_mail
     new_email = "rattad.mottagare@example.com"
@@ -457,8 +513,7 @@ def test_ordinary_activation_uses_new_generation_after_address_correction(
         assert accepted == ("accepted", 1)
 
     previous_messages = list(messages)
-    corrected = _update_ordinary_contact(admin, person_path, name=original.username, email=new_email)
-    assert corrected.status_code == 303
+    _correct_email(admin, person_path, email_change_mail, old_email=EMAIL, new_email=new_email)
     for recipient, old_link in previous_messages:
         assert recipient == EMAIL
         old_path = _ordinary_signed_activation_path(old_link)
@@ -514,7 +569,8 @@ def test_ordinary_legacy_activation_stays_valid_after_name_change(
                 update(pending).where(pending.c.id == old_account.id).values(email=EMAIL.upper())
             )
 
-    edited = _update_ordinary_contact(admin, person_path, name="Nytt namn", email=EMAIL.upper())
+    fields = _person_detail_fields(admin, person_path, "contact")
+    edited = admin.post(person_path, data={**fields, "name": "Nytt namn"})
     assert edited.status_code == 303
     assert ordinary_activation_mail == [(recipient, link)]
 
@@ -526,13 +582,14 @@ def test_ordinary_legacy_activation_stays_valid_after_name_change(
     with empty_db.connect() as conn:
         active = conn.execute(select(functions.users_table)).one()
         assert (active.personnummer, active.email, active.username) == (
-            old_account.personnummer, EMAIL, "Nytt namn",
+            old_account.personnummer, EMAIL.upper() if stored_email_is_uppercase else EMAIL,
+            "Nytt namn",
         )
 
 
 @pytest.mark.allow_public_rate_limited
 def test_ordinary_activation_rotates_each_time_address_is_corrected(
-    empty_db, ordinary_activation_mail,
+    empty_db, ordinary_activation_mail, email_change_mail,
 ):
     client = app.app.test_client()
     admin = app.app.test_client()
@@ -542,14 +599,12 @@ def test_ordinary_activation_rotates_each_time_address_is_corrected(
     person_path = f"/admin/konton/pending/{original.id}"
 
     other_email = "andra.mottagaren@example.com"
-    edited = _update_ordinary_contact(admin, person_path, name=original.username, email=other_email)
-    assert edited.status_code == 303
+    _correct_email(admin, person_path, email_change_mail, old_email=EMAIL, new_email=other_email)
     assert _request_activation_from_person_detail(admin, person_path).status_code == 303
     first_corrected_path = _ordinary_signed_activation_path(ordinary_activation_mail[-1][1])
     assert client.get(first_corrected_path).status_code == 200
 
-    edited = _update_ordinary_contact(admin, person_path, name=original.username, email=EMAIL)
-    assert edited.status_code == 303
+    _correct_email(admin, person_path, email_change_mail, old_email=other_email, new_email=EMAIL)
     assert _request_activation_from_person_detail(admin, person_path).status_code == 303
     assert [recipient for recipient, _ in ordinary_activation_mail] == [EMAIL, other_email, EMAIL]
     assert client.get(original_path).status_code == 404
@@ -563,7 +618,7 @@ def test_ordinary_activation_rotates_each_time_address_is_corrected(
     "database_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgres"],
 )
 def test_deleted_pending_accounts_links_cannot_activate_a_new_registration(
-    request, database_fixture, ordinary_activation_mail,
+    request, database_fixture, ordinary_activation_mail, email_change_mail,
 ):
     engine = request.getfixturevalue(database_fixture)
     client = app.app.test_client()
@@ -578,10 +633,9 @@ def test_deleted_pending_accounts_links_cannot_activate_a_new_registration(
     assert client.get(legacy_path).status_code == 200
 
     corrected_email = "rattad.mottagare@example.com"
-    correction = _update_ordinary_contact(
-        admin, person_path, name=original.username, email=corrected_email,
+    _correct_email(
+        admin, person_path, email_change_mail, old_email=EMAIL, new_email=corrected_email,
     )
-    assert correction.status_code == 303
     assert _request_activation_from_person_detail(admin, person_path).status_code == 303
     corrected_path = _ordinary_signed_activation_path(ordinary_activation_mail[1][1])
     assert client.get(legacy_path).status_code == 404

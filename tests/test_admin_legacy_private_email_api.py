@@ -1,8 +1,7 @@
 import pytest
 from sqlalchemy import event, select
+from sqlalchemy.exc import IntegrityError
 
-from admin_test_helpers import sign_in_admin
-from app import app
 from functions.database import (
     application_requests_table,
     organization_link_requests_table,
@@ -11,9 +10,9 @@ from functions.database import (
     users_table,
 )
 from functions.hashing import hash_value
+from functions.users import complete_legacy_email_reference
 
 
-_COMPLETE = "/admin/api/epost-hashar/komplettera"
 _ADDRESS = "aldre-privatkonto@example.test"
 _TABLES = (
     users_table,
@@ -73,36 +72,19 @@ def private_legacy_data(empty_db):
     }
 
 
-@pytest.fixture
-def legacy_admin(_empty_db):
-    client = app.test_client()
-    sign_in_admin(client, csrf_token="test-token")
-    return client
-
-
 def _snapshot(engine):
     with engine.connect() as conn:
         return [conn.execute(select(table).order_by(table.c.id)).all() for table in _TABLES]
 
 
 def test_legacy_private_email_completes_only_the_verified_account(
-    empty_db, private_legacy_data, legacy_admin
+    empty_db, private_legacy_data,
 ):
-    response = legacy_admin.post(
-        _COMPLETE, json=private_legacy_data, headers={"X-CSRF-Token": "test-token"}
-    )
-
-    assert response.status_code == 200
-    assert response.get_json() == {
-        "status": "success",
-        "message": "E-postadressen har kompletterats.",
-        "data": {
-            "users": 1,
-            "pending_users": 0,
-            "password_resets": 1,
-            "organization_link_requests": 1,
-            "application_requests": 1,
-        },
+    success, changes, reason = complete_legacy_email_reference(**private_legacy_data)
+    assert success and reason is None
+    assert changes == {
+        "users": 1, "pending_users": 0, "password_resets": 1,
+        "organization_link_requests": 1, "application_requests": 1,
     }
     with empty_db.connect() as conn:
         assert conn.scalars(select(users_table.c.email)).all() == [_ADDRESS]
@@ -117,31 +99,25 @@ def test_legacy_private_email_completes_only_the_verified_account(
 
 
 @pytest.mark.parametrize(
-    ("field", "value", "status", "message"),
+    ("field", "value", "reason"),
     [
-        ("email_hash", "ogiltig", 400, "Ogiltig e-postreferens."),
-        ("personnummer_hash", "ogiltig", 400, "Ogiltig personnummerreferens."),
-        ("email", "annan@example.test", 400, "E-postadressen matchar inte den valda hashen."),
-        ("personnummer_hash", "a" * 64, 404, "Referensen hittades inte."),
+        ("email_hash", "ogiltig", "invalid_hash"),
+        ("personnummer_hash", "ogiltig", "invalid_personnummer"),
+        ("email", "annan@example.test", "hash_mismatch"),
+        ("personnummer_hash", "a" * 64, "missing"),
     ],
 )
-def test_legacy_private_email_keeps_old_validation_status(
-    empty_db, private_legacy_data, legacy_admin, field, value, status, message
+def test_legacy_private_email_rejects_mismatched_address_or_account(
+    empty_db, private_legacy_data, field, value, reason,
 ):
     before = _snapshot(empty_db)
-    response = legacy_admin.post(
-        _COMPLETE,
-        json={**private_legacy_data, field: value},
-        headers={"X-CSRF-Token": "test-token"},
-    )
-
-    assert response.status_code == status
-    assert response.get_json() == {"status": "error", "message": message}
+    result = complete_legacy_email_reference(**{**private_legacy_data, field: value})
+    assert result == (False, None, reason)
     assert _snapshot(empty_db) == before
 
 
 def test_legacy_private_email_conflict_leaves_account_and_references_intact(
-    empty_db, private_legacy_data, legacy_admin
+    empty_db, private_legacy_data,
 ):
     with empty_db.begin() as conn:
         conn.execute(
@@ -150,20 +126,12 @@ def test_legacy_private_email_conflict_leaves_account_and_references_intact(
             )
         )
     before = _snapshot(empty_db)
-    response = legacy_admin.post(
-        _COMPLETE, json=private_legacy_data, headers={"X-CSRF-Token": "test-token"}
-    )
-
-    assert response.status_code == 409
-    assert response.get_json() == {
-        "status": "error",
-        "message": "E-postadressen används redan av ett annat konto.",
-    }
+    assert complete_legacy_email_reference(**private_legacy_data) == (False, None, "email_in_use")
     assert _snapshot(empty_db) == before
 
 
 def test_legacy_private_email_rolls_back_after_writing_account_and_references(
-    empty_db, private_legacy_data, legacy_admin
+    empty_db, private_legacy_data,
 ):
     with empty_db.begin() as conn:
         conn.exec_driver_sql(
@@ -193,13 +161,11 @@ def test_legacy_private_email_rolls_back_after_writing_account_and_references(
 
     event.listen(empty_db, "handle_error", observe_write_error)
     try:
-        response = legacy_admin.post(
-            _COMPLETE, json=private_legacy_data, headers={"X-CSRF-Token": "test-token"}
-        )
+        with pytest.raises(IntegrityError, match="Syntetiskt slutskrivfel"):
+            complete_legacy_email_reference(**private_legacy_data)
     finally:
         event.remove(empty_db, "handle_error", observe_write_error)
 
-    assert response.status_code == 500
     assert write_errors == ["Syntetiskt slutskrivfel"]
     assert _snapshot(empty_db) == before
 

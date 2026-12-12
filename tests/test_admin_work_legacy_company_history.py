@@ -84,7 +84,7 @@ def test_attachment_history_identifies_exact_standalone_login(empty_db, status, 
     assert page.status_code == 200
     html = page.get_data(as_text=True)
     assert f"Fristående inloggning · Internt ID {internal_id} · {label}" in html
-    assert "Verifierad kontakt för Exempelbolag." in html
+    assert "Verifierad kontakt för Exempelbolag." not in html
     with app.test_request_context():
         audit_url = url_for(
             "admin_work.audit",

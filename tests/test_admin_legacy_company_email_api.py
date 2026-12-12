@@ -4,8 +4,6 @@ import pytest
 from sqlalchemy import event, select
 from sqlalchemy.sql import Update
 
-from admin_test_helpers import sign_in_admin
-from app import app
 from functions.database import (
     admin_audit_log_table,
     application_requests_table,
@@ -21,6 +19,7 @@ from functions.database import (
     users_table,
 )
 from functions.hashing import hash_password, hash_value, verify_password
+from functions.users import complete_legacy_email_reference
 from functions.outbound_mail import mail_deliveries_table
 from functions.supervisors import (
     get_company_portal_logins,
@@ -30,7 +29,6 @@ from functions.supervisors import (
 )
 
 
-_ROUTE = "/admin/api/epost-hashar/komplettera"
 _ADDRESS = "kontakt@example.test"
 _FIRST_ORGNR = "5569668337"
 _SECOND_ORGNR = "5566778899"
@@ -38,7 +36,6 @@ _FIRST_PERSON = "1" * 64
 _SECOND_PERSON = "2" * 64
 _PASSWORD = token_urlsafe(24)
 _SECOND_PASSWORD = token_urlsafe(24)
-_CSRF_TOKEN = "test-token"
 _REFERENCE_COLUMNS = {
     supervisors_table: "email",
     application_requests_table: "email",
@@ -136,17 +133,8 @@ def hashed_company(empty_db):
 
 
 def _complete(reference):
-    client = app.test_client()
-    sign_in_admin(client, csrf_token=_CSRF_TOKEN)
-    return client.post(
-        _ROUTE,
-        json={
-            "reference_type": "foretagskonto",
-            "email_hash": reference,
-            "email": _ADDRESS,
-            "csrf_token": _CSRF_TOKEN,
-        },
-    )
+    return complete_legacy_email_reference("foretagskonto", reference, _ADDRESS)
+
 
 
 def _snapshot(engine):
@@ -218,8 +206,8 @@ def test_company_email_completion_preserves_distinct_memberships(
 
     response = _complete(hashed_company)
 
-    assert response.status_code == 409
-    assert response.get_json()["status"] == "error"
+    success, summary, reason = response
+    assert not success and summary is None and reason
     assert _snapshot(empty_db) == before
     with empty_db.connect() as conn:
         assert get_company_portal_logins(conn, company_ids) == selected_before
@@ -233,13 +221,12 @@ def test_company_email_completion_migrates_all_references_for_one_company(empty_
 
     response = _complete(hashed_company)
 
-    assert response.status_code == 200
-    result = response.get_json()
-    assert result["status"] == "success"
+    success, result, reason = response
+    assert success and reason is None
     with empty_db.connect() as conn:
         for table, field in _REFERENCE_COLUMNS.items():
             assert conn.scalars(select(table.c[field])).all() == [_ADDRESS]
-            assert result["data"][table.name] == 1
+            assert result[table.name] == 1
     assert _portal_access(_FIRST_ORGNR, _PASSWORD) == (_ADDRESS, True, False)
 
 
@@ -257,8 +244,7 @@ def test_company_email_completion_does_not_convert_private_reference(empty_db):
 
     response = _complete(reference)
 
-    assert response.status_code == 404
-    assert response.get_json() == {"status": "error", "message": "Referensen hittades inte."}
+    assert response == (False, None, "missing")
     assert _snapshot(empty_db) == before
 
 
@@ -287,8 +273,8 @@ def test_company_email_completion_rolls_back_after_late_integrity_error(empty_db
         event.remove(empty_db, "after_cursor_execute", observe_credential_update)
 
     assert successful_writes == [1]
-    assert response.status_code == 409
-    assert response.get_json()["status"] == "error"
+    success, summary, reason = response
+    assert not success and summary is None and reason
     assert _snapshot(empty_db) == before
     assert _portal_access(_FIRST_ORGNR, _PASSWORD) == (hashed_company, True, False)
 

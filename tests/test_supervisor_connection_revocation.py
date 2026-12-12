@@ -91,6 +91,7 @@ def test_private_portal_revokes_all_aliases_for_its_owned_relation(empty_db, leg
     _company_with_active_login()
     plain, hashed = email_lookup_values(ADDRESS)
     with empty_db.begin() as conn:
+        _insert_private_identity(conn, "active")
         plain_id = _insert_link(conn, PERSON, plain)
         hashed_id = _insert_link(conn, PERSON, hashed)
         _insert_link(conn, PERSON, ADDRESS.upper())
@@ -125,6 +126,7 @@ def test_legacy_private_route_revokes_all_aliases_for_its_owned_relation(empty_d
     _company_with_active_login()
     plain, hashed = email_lookup_values(ADDRESS)
     with empty_db.begin() as conn:
+        _insert_private_identity(conn, "active")
         _insert_link(conn, PERSON, plain)
         _insert_link(conn, PERSON, hashed)
         other_person_id = _insert_link(conn, OTHER_PERSON, hashed)

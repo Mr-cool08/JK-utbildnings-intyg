@@ -14,7 +14,9 @@ from course_categories import COURSE_CATEGORIES  # noqa: E402
 from services import admin_work_companies, admin_work_people  # noqa: E402
 
 
-from admin_test_helpers import activate_private_test_account, sign_in_admin
+from admin_test_helpers import (
+    activate_private_test_account, decide_admin_link_for_test, sign_in_admin, sign_in_private_session,
+)
 from test_e2e_flows import _dashboard_form
 
 
@@ -118,9 +120,8 @@ def _supervisor_client(email_hash, name, orgnr=None, csrf_token=None):
 
 def _user_client(personnummer_hash, username):
     client = app.app.test_client()
+    sign_in_private_session(client, personnummer_hash)
     with client.session_transaction() as sess:
-        sess["user_logged_in"] = True
-        sess["personnummer"] = personnummer_hash
         sess["username"] = username
     return client
 
@@ -1521,21 +1522,21 @@ def test_admin_link_supervisor_from_company_record(supervisor_setup):
     )
     response = client.post(url, data=form)
     assert response.status_code == 303
+    assert not functions.supervisor_has_access(
+        supervisor_setup["email_hash"], supervisor_setup["personnummer_hash"]
+    )
+    decide_admin_link_for_test(person["id"], company["id"])
     assert functions.supervisor_has_access(
         supervisor_setup["email_hash"], supervisor_setup["personnummer_hash"]
     )
 
 
-def test_admin_supervisor_overview_api(supervisor_setup):
+def test_admin_supervisor_overview_api_is_retired(supervisor_setup):
     client = _admin_client()
     response = client.post(
         "/admin/api/foretagskonto/oversikt",
         json={"orgnr": supervisor_setup["orgnr"]},
         headers={"X-CSRF-Token": "test-token"},
     )
-    assert response.status_code == 200
-    payload = response.get_json()
-    assert payload["status"] == "success"
-    data = payload["data"]
-    assert data["name"] == supervisor_setup["name"]
-    assert data["connections"]
+    assert response.status_code == 410
+    assert "data" not in response.get_json()

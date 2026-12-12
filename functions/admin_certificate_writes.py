@@ -4,22 +4,20 @@ import hashlib
 import hmac
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
+from uuid import uuid4
 
 from flask import current_app
-from sqlalchemy import Connection, and_, delete, func, insert, literal, or_, select, union_all, update
+from sqlalchemy import Connection, and_, delete, func, insert, or_, select, update
 from sqlalchemy.sql import ColumnElement
 from werkzeug.datastructures import FileStorage
 
 from course_categories import normalize_category_slugs
-from functions import outbound_mail
 from functions.admin import log_admin_action
 from functions.database import admin_upload_receipts_table as receipts
 from functions.database import pending_users_table, user_pdfs_table as pdfs, users_table
-from functions.emails.service import normalize_valid_email
-from functions.hashing import _hash_personnummer, email_lookup_values
 from functions.logging import _resolve_timezone
 from functions.pdf import service as pdf
 from functions.pdf_storage import (
@@ -39,9 +37,6 @@ UPLOAD_TOKEN_AGE = 24 * 60 * 60
 RECEIPT_RETENTION = timedelta(days=2)
 _LEGACY_RECEIPT_PREFIX = "i:"
 _PROTECTED_RECEIPT_PREFIX = "p:"
-MAX_DUPLICATE_CANDIDATES = 32
-MAX_DUPLICATE_COMPARE_BYTES = 16 * 1024 * 1024
-PERSONNUMMER_PATTERN = re.compile(r"(?:[0-9]{2})?[0-9]{6}[-+]?[0-9]{4}")
 
 
 class CertificateConflict(ValueError):
@@ -60,19 +55,16 @@ class CertificateFieldError(ValueError):
 
 @dataclass(frozen=True)
 class UploadTarget:
-    personnummer: str
-    username: str = ""
-    email: str = ""
-    kind: str = ""
-    account_id: int | None = None
+    personnummer: str = field(repr=False)
+    kind: str
+    account_id: int
+    generation: str | None = field(repr=False)
 
 
 @dataclass(frozen=True)
 class UploadResult:
     pdf_id: int | None
     status: str
-    activation_mail_id: int | None = None
-    duplicate_content: bool = False
 
 
 @dataclass(frozen=True)
@@ -242,24 +234,14 @@ def delete_certificate(pdf_id: int, revision: str, admin: str) -> None:
         _audit(conn, admin, "Intyg raderat", "Filen och dess metadata raderades.", pdf_id)
 
 
-def new_upload_target(name: str, email: str, personnummer: str) -> UploadTarget:
-    name = name.strip()
-    if not name or len(name) > 160 or any(ord(char) < 32 for char in name):
-        raise CertificateFieldError("username", "Ange personens namn, högst 160 tecken.")
-    try:
-        email = normalize_valid_email(email.strip())
-        if len(email) > 254:
-            raise ValueError
-    except ValueError as exc:
-        raise CertificateFieldError("email", "Ange en giltig e-postadress.") from exc
-    personnummer = personnummer.strip()
-    if not PERSONNUMMER_PATTERN.fullmatch(personnummer):
-        raise CertificateFieldError("personnummer", "Ange ett svenskt personnummer.")
-    return UploadTarget(_hash_personnummer(personnummer), name, email, kind="new")
-
-
 def upload_owner_key(personnummer: str) -> str:
     return _signature("intygsmottagare", personnummer)
+
+
+def upload_target_key(target: UploadTarget) -> str:
+    return _signature(
+        "intygskonto", target.personnummer, target.kind, target.account_id, target.generation,
+    )
 
 
 def _batch_receipt_row_keys(batch_id: str) -> dict[str, int]:
@@ -284,67 +266,27 @@ def _receipt_pdf_link(conn: Connection) -> ColumnElement[bool]:
     return match
 
 
-def get_batch_owner(conn: Connection, batch_id: str, owner_key: str) -> str | None:
-    # Ett väntande konto kan ha bytt internt ID när den första filen sparats.
-    candidates = conn.scalars(
-        select(pdfs.c.personnummer)
-        .join(receipts, _receipt_pdf_link(conn))
-        .where(receipts.c.upload_id.in_(_batch_receipt_row_keys(batch_id)))
-        .distinct()
+def _check_upload_target(conn: Connection, target: UploadTarget) -> None:
+    if target.kind == "pending":
+        table, other = pending_users_table, users_table
+        generation = table.c.activation_generation
+    elif target.kind == "active":
+        table, other = users_table, pending_users_table
+        generation = table.c.password
+    else:
+        raise CertificateConflict("Välj ett befintligt privatkonto.")
+    exists = conn.scalar(
+        select(table.c.id).where(
+            table.c.id == target.account_id,
+            table.c.personnummer == target.personnummer,
+            generation == target.generation,
+        )
     )
-    return next(
-        (
-            personnummer
-            for personnummer in candidates
-            if hmac.compare_digest(upload_owner_key(personnummer), owner_key)
-        ),
-        None,
+    conflict = conn.scalar(
+        select(other.c.id).where(other.c.personnummer == target.personnummer)
     )
-
-
-def _pending_account(
-    conn: Connection, target: UploadTarget, existing_batch: bool
-) -> tuple[int | None, bool]:
-    if target.kind != "new":
-        table = pending_users_table if target.kind == "pending" else users_table
-        account = conn.scalar(
-            select(table.c.id).where(
-                table.c.id == target.account_id,
-                table.c.personnummer == target.personnummer,
-            )
-        )
-        if account is None:
-            raise CertificateConflict("Mottagarens konto har ändrats. Välj mottagare på nytt.")
-        return (int(account) if target.kind == "pending" else None), False
-
-    emails = email_lookup_values(target.email)
-    matches = []
-    for table in (users_table, pending_users_table):
-        same_person = table.c.personnummer == target.personnummer
-        same_email = table.c.email.in_(emails)
-        matches.append(
-            select(
-                table.c.id,
-                and_(same_person, same_email).label("exact"),
-                literal(table is pending_users_table).label("pending"),
-            ).where(or_(same_person, same_email))
-        )
-    found = conn.execute(union_all(*matches).limit(2)).all()
-    if found:
-        if existing_batch and len(found) == 1 and found[0].exact:
-            return (int(found[0].id) if found[0].pending else None), False
-        raise CertificateConflict(
-            "Personnumret eller e-postadressen finns redan. "
-            "Kontrollera uppgifterna och välj det befintliga kontot."
-        )
-    if existing_batch:
+    if exists is None or conflict is not None:
         raise CertificateConflict("Mottagarens konto har ändrats. Välj mottagare på nytt.")
-    account_id = conn.execute(
-        insert(pending_users_table).values(
-            username=target.username, email=target.email, personnummer=target.personnummer
-        )
-    ).inserted_primary_key[0]
-    return int(account_id), True
 
 
 def _prior_upload(
@@ -404,22 +346,19 @@ def saved_upload_rows(batch_id: str, personnummer: str) -> list[SavedUploadRow]:
         return saved
 
 
-def _has_identical_pdf(conn: Connection, personnummer: str, pdf_id: int, content: bytes) -> bool:
-    # Läs aldrig ut befintliga PDF:er. Jämför bara ett begränsat antal lika stora filer i databasen.
-    size = len(content)
-    limit = min(MAX_DUPLICATE_CANDIDATES, max(1, MAX_DUPLICATE_COMPARE_BYTES // max(1, size)))
-    candidates = (
-        select(pdfs.c.id)
-        .where(
-            pdfs.c.personnummer == personnummer,
-            pdfs.c.id != pdf_id,
-            func.length(pdfs.c.content) == size,
+def saved_upload_indexes(batch_id: str, personnummer: str) -> list[int]:
+    # Uppladdningskvittot visar att raden accepterades utan att läsa från intygsregistret.
+    row_keys = _batch_receipt_row_keys(batch_id)
+    with pdf_read_connection() as conn:
+        owner = conn.scalar(
+            select(receipts.c.digest).where(receipts.c.upload_id == f"i:{batch_id}ag")
         )
-        .order_by(pdfs.c.id.desc())
-        .limit(limit)
-    )
-    match = select(pdfs.c.id).where(pdfs.c.id.in_(candidates), pdfs.c.content == content).limit(1)
-    return conn.scalar(match) is not None
+        if owner is None or not hmac.compare_digest(owner, upload_owner_key(personnummer)):
+            return []
+        keys = conn.scalars(
+            select(receipts.c.upload_id).where(receipts.c.upload_id.in_(row_keys))
+        )
+        return [row_keys[key] for key in keys]
 
 
 def _upload_fingerprint(
@@ -474,12 +413,17 @@ def save_upload_row(
         previous, existing_batch = _prior_upload(conn, batch_id, index, owner_key, fingerprint)
         if previous is not None:
             return previous
-        lock_private_account_writes(
-            conn, target.personnummer, emails=(target.email,) if target.kind == "new" else ()
-        )
-        pending_id, created = _pending_account(conn, target, existing_batch)
-        pdf_id = store_new_pdf_blobs(target.personnummer, [blob], conn=conn)[0]
-        duplicate_content = _has_identical_pdf(conn, target.personnummer, pdf_id, blob.content)
+        lock_private_account_writes(conn, target.personnummer)
+        _check_upload_target(conn, target)
+        try:
+            pdf_id = store_new_pdf_blobs(target.personnummer, [blob], conn=conn)[0]
+        except pdf.DuplicatePdfFilenameError:
+            suffix = f"_{uuid4().hex}.pdf"
+            stem = blob.filename[:-4]
+            filename = stem[:pdf.EDITABLE_PDF_NAME_MAX_LENGTH - len(suffix) + 4] + suffix
+            pdf_id = store_new_pdf_blobs(
+                target.personnummer, [replace(blob, filename=filename)], conn=conn
+            )[0]
         conn.execute(
             insert(receipts).values(
                 upload_id=f"{_PROTECTED_RECEIPT_PREFIX}{batch_id}{index:02d}",
@@ -489,21 +433,11 @@ def save_upload_row(
         )
         if not existing_batch:
             conn.execute(insert(receipts).values(upload_id=f"i:{batch_id}ag", digest=owner_key))
-        _audit(conn, admin, "Intyg uppladdat", "Filen sparades efter säkerhetsskanning.", pdf_id)
-        activation_mail_id = None
-        if created and pending_id is not None:
-            activation_mail_id = outbound_mail.queue_account_mail(
-                conn, "private_activation", pending_id, request_key=f"certificate-upload:{batch_id}"
-            )
-            log_admin_action(
-                admin,
-                "Väntande privatkonto skapat",
-                "Kontot skapades vid intygsuppladdning och aktiveringsmejlet köades.",
-                conn=conn,
-                object_type="privatkonto_vantande",
-                object_id=pending_id,
-            )
-    return UploadResult(pdf_id, "saved", activation_mail_id, duplicate_content)
+        log_admin_action(
+            admin, "Intyg uppladdat", "Filen sparades efter säkerhetsskanning.",
+            conn=conn, object_type="uppladdning",
+        )
+    return UploadResult(pdf_id, "saved")
 
 
 def prune_upload_receipts() -> None:

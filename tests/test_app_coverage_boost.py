@@ -182,12 +182,23 @@ def test_supervisor_login_requires_csrf(client):
 
 
 def _login_user(session_store):
-    session_store["user_logged_in"] = True
-    session_store["personnummer"] = "hash"
-    session_store["personnummer_raw"] = "9001011234"
+    with app.app.app_context():
+        proof = app._private_session_proof(_TEST_CREDENTIAL)
+    session_store.update(
+        user_logged_in=True, personnummer=functions.hash_value("9001011234"),
+        personnummer_raw="9001011234", private_proof=proof,
+    )
 
 
-def test_user_upload_and_dashboard_actions(monkeypatch, client):
+_TEST_CREDENTIAL = app.PrivateSessionCredential(1, "Testperson", "syntetiskt-lösenordshash")
+
+
+@pytest.fixture
+def private_credential(monkeypatch):
+    monkeypatch.setattr(app, "get_private_session_credential", lambda _identity: _TEST_CREDENTIAL)
+
+
+def test_user_upload_and_dashboard_actions(monkeypatch, client, private_credential):
     monkeypatch.setattr(app, "validate_csrf_token", lambda allow_if_absent=False: True)
     monkeypatch.setattr(app, "save_pdf_for_user", lambda *args, **kwargs: None)
     monkeypatch.setattr(app.functions, "list_user_link_requests", lambda *_, **_options: [])
@@ -223,7 +234,7 @@ def test_user_upload_and_dashboard_actions(monkeypatch, client):
     assert resp_delete.status_code == 302
 
 
-def test_user_upload_error_paths(monkeypatch, client):
+def test_user_upload_error_paths(monkeypatch, client, private_credential):
     monkeypatch.setattr(app, "validate_csrf_token", lambda allow_if_absent=False: False)
     with client.session_transaction() as sess:
         _login_user(sess)
@@ -278,7 +289,7 @@ def test_user_upload_error_paths(monkeypatch, client):
     assert resp_generic_error.status_code == 302
 
 
-def test_dashboard_actions_csrf_failures(monkeypatch, client):
+def test_dashboard_actions_csrf_failures(monkeypatch, client, private_credential):
     monkeypatch.setattr(app, "validate_csrf_token", lambda allow_if_absent=False: False)
     with client.session_transaction() as sess:
         _login_user(sess)

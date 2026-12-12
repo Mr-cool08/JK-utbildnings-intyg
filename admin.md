@@ -2,13 +2,13 @@
 
 ## Översikt och sökning
 
-Översikten länkar till ansökningar, väntande aktiveringar, utgångsdatum,
-fakturauppgifter och utskick som behöver följas upp. Sparade vyer finns på
+Översikten länkar till ansökningar, väntande aktiveringar, fakturauppgifter
+och utskick som behöver följas upp. Sparade vyer finns på
 översikten för ditt eget administratörskonto.
 
-Använd sökrutan för att hitta privatkonton, företag, ansökningar och intyg.
-Ange hela personnumret för att slå upp ett privatkonto. Kontrollera träffens
-kontotyp och status innan du öppnar detaljen.
+Använd sökrutan för att hitta privatkonton, företag och ansökningar. Sök ett
+privatkonto på namn, e-post eller internt ID. Kontrollera namn och kontostatus
+innan du väljer vad du vill göra.
 
 ## Handläggning
 
@@ -16,27 +16,31 @@ Granska kontakt- och fakturauppgifterna i ansökans detalj innan du beslutar.
 Beslut, kontots aktivering och mejlets utfall visas var för sig. Ett
 utskicksfel efter beslut hanteras i Utskick.
 
-Öppna personens eller företagets detalj för att se kopplingar, intyg och
-administrativ historik. Förklara varför åtkomst behöver ändras och kontrollera
-vem som får eller förlorar åtkomst innan du bekräftar.
+Öppna privatkontot för att uppdatera namn, begära adressändring eller skicka
+en lösenordsåterställning. Kontoinnehavaren godkänner adressbytet och bekräftar
+den nya adressen. Återställningen går till den tidigare verifierade adressen
+fram till dess.
 
+Öppna företagskopplingarna från privatkontot eller företagsdetaljen.
 När du anger ett privatkontos interna ID i företagsvyn, välj Visa privatkonto.
-Kontrollera namnet och företagets portalinloggning innan du sparar kopplingen.
-Om uppgifterna har ändrats behöver du öppna valet på nytt.
+Kontrollera namnet och företagets portalinloggning innan du skickar förslaget.
+Nya kopplingar och flyttar väntar på att privatkontots innehavare godkänner
+dem i sin översikt. Vid en flytt har det tidigare företaget åtkomst tills
+innehavaren godkänner flytten. Du kan ta bort en koppling direkt. När
+privatkontot redan har begärt en koppling räcker det att du godkänner
+förfrågan för det företag som valdes. När företagets portalinloggning
+tas bort avslutas väntande förfrågningar från privatkonton till företaget.
 
-Skriv administrativa supportanteckningar i detaljvyn och markera vid behov
-att de ska följas upp. Intygets anteckning hör till intyget och kan visas för
-kontoinnehavaren.
+Läs varningen i privatkontots detaljvy innan du bekräftar att kontot ska
+raderas. Raderingen tar även bort uppgifter och intyg som hör till kontot och
+avslutar företagens åtkomst till intygen.
 
-## Intyg
+## Ladda upp intyg
 
-Kontrollera mottagaren före uppladdning. Sätt kategori och övriga uppgifter
-för varje fil. Efter uppladdning visar resultatet vilka filer som sparades och
-vilka som behöver rättas. Använd samma uppladdning för återförsök.
-
-Intygsvyn visar dokument, uppladdningstid och registrerat utgångsdatum.
-Ett registrerat slutdatum beskriver datumet i systemet. Den som använder
-intyget bedömer dokumentets äkthet och behörighet vid behov.
+Välj ett befintligt privatkonto och kontrollera mottagarens namn och interna
+ID. Sätt kategori och övriga uppgifter för varje fil. Efter uppladdningen
+visas resultat per filrad. Använd samma formulär för att försöka igen med
+filer som behöver rättas.
 
 ## Utskick och påminnelser
 
@@ -44,9 +48,8 @@ Ett accepterat utskick betyder att SMTP-servern kvitterade meddelandet.
 Granska mottagare och aktuell åtgärd före återförsök. Vid okänt utfall behöver
 det tidigare försöket kunna bedömas i driftmiljön.
 
-Påminnelser visar tidigare körningar och aktuellt urval. Förhandsgranskningen
-skickar inget. Kontrollera urvalet i förhandsgranskningen innan du
-bekräftar en manuell körning.
+Påminnelser visar tidigare körningar och totalsiffror för det aktuella
+urvalet. Kontrollera uppgifterna innan du bekräftar en manuell körning.
 
 ## Faktureringsunderlag
 

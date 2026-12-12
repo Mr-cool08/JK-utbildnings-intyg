@@ -14,7 +14,7 @@ from functions import outbound_mail
 from services import admin_work_companies, admin_work_people
 
 
-from admin_test_helpers import activate_private_test_account, sign_in_admin
+from admin_test_helpers import activate_private_test_account, decide_admin_link_for_test, sign_in_admin
 
 
 def _admin_client():
@@ -52,98 +52,25 @@ def _company_connection_form(client, company_id, action, **fields):
     )
 
 
-def _certificate_revision(response):
-    assert response.status_code == 200
-    revision = re.search(
-        r'<input type="hidden" name="revision" value="([a-f0-9]{64})">',
-        response.get_data(as_text=True),
-    )
-    assert revision is not None
-    return revision.group(1)
-
-
-def test_admin_delete_pdf_removes_record(empty_db):
-    engine = empty_db
-    personnummer = "19900101-1234"
-    pnr_norm = functions.normalize_personnummer(personnummer)
-    pnr_hash = functions.hash_value(pnr_norm)
-    first_slug = COURSE_CATEGORIES[0][0]
-    pdf_id = functions.store_pdf_blob(pnr_hash, "test.pdf", b"%PDF", [first_slug])
+def test_admin_cannot_delete_a_saved_certificate(empty_db):
+    pnr_hash = functions.hash_value("9001011234")
+    pdf_id = functions.store_pdf_blob(pnr_hash, "test.pdf", b"%PDF")
     with _admin_client() as client:
-        legacy_response = client.post(
-            "/admin/api/radera-pdf",
-            json={"personnummer": personnummer, "pdf_id": pdf_id},
-            headers={"X-CSRF-Token": "test-token"},
-        )
-        assert legacy_response.status_code == 410
-        assert functions.get_pdf_content(pnr_hash, pdf_id) == ("test.pdf", b"%PDF")
-
-        delete_url = f"/admin/intyg/{pdf_id}/ta-bort"
-        revision = _certificate_revision(client.get(delete_url))
-        response = client.post(
-            delete_url,
-            data={"confirm": "1", "revision": revision, "csrf_token": "test-token"},
-        )
-    assert response.status_code == 303
-
-    with engine.connect() as conn:
-        result = conn.execute(
-            functions.user_pdfs_table.select().where(
-                functions.user_pdfs_table.c.id == pdf_id
-            )
-        ).first()
-        assert result is None
-        log_entry = conn.execute(
-            functions.admin_audit_log_table.select()
-        ).first()
-        assert log_entry is not None
-        assert log_entry.admin == "testadmin"
-        assert (log_entry.object_type, log_entry.object_id) == ("intyg", pdf_id)
+        for path in ("/admin/api/radera-pdf", f"/admin/intyg/{pdf_id}/ta-bort"):
+            response = client.post(path, data={"csrf_token": "test-token", "confirm": "yes"})
+            assert response.status_code == 410
+    assert functions.get_pdf_content(pnr_hash, pdf_id) == ("test.pdf", b"%PDF")
 
 
-def test_admin_update_pdf_categories(empty_db):
-    engine = empty_db
-    personnummer = "19900101-1234"
-    pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
+def test_admin_cannot_edit_a_saved_certificate(empty_db):
+    pnr_hash = functions.hash_value("9001011234")
     first_slug, second_slug = [slug for slug, _ in COURSE_CATEGORIES[:2]]
     pdf_id = functions.store_pdf_blob(pnr_hash, "test.pdf", b"%PDF", [first_slug])
-
     with _admin_client() as client:
-        legacy_response = client.post(
-            "/admin/api/uppdatera-pdf",
-            json={
-                "personnummer": personnummer,
-                "pdf_id": pdf_id,
-                "categories": [first_slug, second_slug],
-            },
-            headers={"X-CSRF-Token": "test-token"},
-        )
-        assert legacy_response.status_code == 410
-        metadata = functions.get_pdf_metadata(pnr_hash, pdf_id)
-        assert metadata is not None
-        assert metadata["categories"] == [first_slug]
-
-        detail_url = f"/admin/intyg/{pdf_id}"
-        revision = _certificate_revision(client.get(detail_url))
-        response = client.post(
-            detail_url,
-            data={
-                "filename": "test",
-                "category": second_slug,
-                "revision": revision,
-                "csrf_token": "test-token",
-            },
-        )
-    assert response.status_code == 303
-
-    with engine.connect() as conn:
-        result = conn.execute(
-            functions.user_pdfs_table.select().where(
-                functions.user_pdfs_table.c.id == pdf_id
-            )
-        ).first()
-        assert result is not None
-        assert result.categories == second_slug
+        for path in ("/admin/api/uppdatera-pdf", f"/admin/intyg/{pdf_id}"):
+            response = client.post(path, data={"category": second_slug, "csrf_token": "test-token"})
+            assert response.status_code == 410
+    assert functions.get_pdf_metadata(pnr_hash, pdf_id)["categories"] == [first_slug]
 
 
 def test_admin_delete_account_removes_records(empty_db, monkeypatch):
@@ -491,30 +418,17 @@ def test_legacy_admin_mail_routes_are_gone(empty_db, monkeypatch, path, activate
         assert conn.execute(outbound_mail.mail_deliveries_table.select()).first() is None
 
 
-def test_admin_list_accounts_returns_active_and_pending(empty_db):
-    _ = empty_db
-    personnummer_active = "19900101-1234"
-    email_active = "aktiv@example.com"
-    assert functions.admin_create_user(email_active, "Aktiv", personnummer_active)
-    pnr_active_hash = functions.hash_value(
-        functions.normalize_personnummer(personnummer_active)
-    )
-    assert activate_private_test_account("StartLosen1!", pnr_active_hash)
-
-    personnummer_pending = "19900202-2345"
-    email_pending = "vantande@example.com"
-    assert functions.admin_create_user(email_pending, "Väntande", personnummer_pending)
-    pnr_pending_hash = functions.hash_value(
-        functions.normalize_personnummer(personnummer_pending)
-    )
-
+def test_admin_account_list_identifies_active_and_pending_without_personnummer(empty_db):
+    first, second = "19900101-1234", "19900202-2345"
+    assert functions.admin_create_user("aktiv@example.com", "Aktiv testperson", first)
+    assert functions.admin_create_user("vantande@example.com", "Väntande testperson", second)
+    identities = [functions.hash_value(functions.normalize_personnummer(value)) for value in (first, second)]
+    assert activate_private_test_account("StartLosen1!", identities[0])
     with _admin_client() as client:
-        response = client.get("/admin/api/konton/lista")
+        response = client.get("/admin/konton")
     assert response.status_code == 200
-    data = response.get_json()
-    hashes = {entry["personnummer_hash"]: entry["status"] for entry in data["data"]}
-    assert hashes[pnr_active_hash] == "active"
-    assert hashes[pnr_pending_hash] == "pending"
+    assert "Aktiv testperson" in response.text and "Väntande testperson" in response.text
+    assert all(value not in response.text for value in (first, second, *identities))
 
 
 def test_admin_update_account_legacy_route_is_retired(empty_db):
@@ -541,11 +455,10 @@ def test_admin_update_account_updates_record(empty_db):
     pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
     assert activate_private_test_account("StartLosen1!", pnr_hash)
 
-    new_email = "ny@example.com"
     new_name = "Nytt Namn"
     with _admin_client() as client:
         response = _person_form(
-            client, personnummer, action="contact", name=new_name, email=new_email,
+            client, personnummer, action="contact", name=new_name,
         )
     assert response.status_code == 303
 
@@ -557,51 +470,7 @@ def test_admin_update_account_updates_record(empty_db):
         ).first()
         assert row is not None
         assert row.username == new_name
-        assert row.email == functions.normalize_email(new_email)
-
-
-def test_admin_legacy_email_hash_list_and_complete_standard(empty_db):
-    personnummer = "19900606-6789"
-    normalized_personnummer = functions.normalize_personnummer(personnummer)
-    personnummer_hash = functions.hash_value(normalized_personnummer)
-    email = "legacy-standard@example.com"
-    email_hash = functions.hash_value(functions.normalize_email(email))
-    with empty_db.begin() as conn:
-        conn.execute(
-            functions.users_table.insert().values(
-                username="Legacy Standard",
-                email=email_hash,
-                password=functions.hash_password("StartLosen1!"),
-                personnummer=personnummer_hash,
-            )
-        )
-
-    with _admin_client() as client:
-        list_response = client.get("/admin/api/epost-hashar/lista")
-        complete_response = client.post(
-            "/admin/api/epost-hashar/komplettera",
-            json={
-                "reference_type": "standardkonto",
-                "email_hash": email_hash,
-                "personnummer_hash": personnummer_hash,
-                "email": email,
-                "csrf_token": "test-token",
-            },
-            headers={"X-CSRF-Token": "test-token"},
-        )
-
-    assert list_response.status_code == 200
-    listed = list_response.get_json()["data"]["standard_accounts"]
-    assert any(entry["email_hash"] == email_hash for entry in listed)
-    assert complete_response.status_code == 200
-
-    with empty_db.connect() as conn:
-        row = conn.execute(
-            functions.users_table.select().where(
-                functions.users_table.c.personnummer == personnummer_hash
-            )
-        ).first()
-    assert row.email == functions.normalize_email(email)
+        assert row.email == email
 
 
 def test_normalize_email_reference_accepts_spaced_uppercase_hash():
@@ -799,19 +668,8 @@ def test_admin_complete_legacy_supervisor_email_updates_references(empty_db):
             )
         )
 
-    with _admin_client() as client:
-        response = client.post(
-            "/admin/api/epost-hashar/komplettera",
-            json={
-                "reference_type": "foretagskonto",
-                "email_hash": email_hash,
-                "email": email,
-                "csrf_token": "test-token",
-            },
-            headers={"X-CSRF-Token": "test-token"},
-        )
-
-    assert response.status_code == 200
+    result, _, reason = functions.complete_legacy_email_reference("foretagskonto", email_hash, email)
+    assert result and reason is None
     with empty_db.connect() as conn:
         supervisor = conn.execute(functions.supervisors_table.select()).first()
         connection = conn.execute(functions.supervisor_connections_table.select()).first()
@@ -826,24 +684,6 @@ def test_admin_complete_legacy_supervisor_email_updates_references(empty_db):
     assert reset.email == normalized_email
     assert application.email == normalized_email
     assert company_user.email == normalized_email
-
-
-def test_admin_complete_legacy_email_rejects_mismatch(empty_db):
-    email_hash = functions.hash_value("original@example.com")
-    with _admin_client() as client:
-        response = client.post(
-            "/admin/api/epost-hashar/komplettera",
-            json={
-                "reference_type": "standardkonto",
-                "email_hash": email_hash,
-                "email": "annan@example.com",
-                "csrf_token": "test-token",
-            },
-            headers={"X-CSRF-Token": "test-token"},
-        )
-
-    assert response.status_code == 400
-    assert response.get_json()["message"] == "E-postadressen matchar inte den valda hashen."
 
 
 def test_admin_complete_legacy_email_rejects_non_object_payload(empty_db):
@@ -1038,6 +878,9 @@ def test_admin_change_supervisor_connection(empty_db):
             client, old_company_id, "move", move_confirmation=confirmation.group(1),
         )
     assert response.status_code == 303
+    assert functions.supervisor_has_access(supervisor_old_hash, pnr_hash, orgnr_old)
+    assert not functions.supervisor_has_access(supervisor_new_hash, pnr_hash, orgnr_new)
+    decide_admin_link_for_test(_person_record(personnummer)["id"], new_company_id)
 
     with empty_db.connect() as conn:
         old_link = conn.execute(
@@ -1454,29 +1297,6 @@ def test_admin_routes_require_login(method, path, expected_status):
     assert response.status_code == expected_status
 
 
-def test_admin_password_status_pending_account(empty_db):
-    personnummer = "19900101-9999"
-    email = "pending@example.com"
-    assert functions.admin_create_user(email, "Väntande", personnummer)
-
-    with _admin_client() as client:
-        response = client.post(
-            "/admin/api/konton/losenord-status",
-            json={
-                "personnummer": personnummer,
-                "email": email,
-                "csrf_token": "test-token",
-            },
-            headers={"X-CSRF-Token": "test-token"},
-        )
-
-    assert response.status_code == 200
-    data = response.get_json()
-    assert data["status"] == "success"
-    assert data["data"]["password_created"] is False
-    assert data["data"]["status"] == "pending"
-
-
 @pytest.mark.parametrize(
     "submitted_email",
     [None, "annan.mottagare@example.com", "inte-en-epostadress"],
@@ -1514,28 +1334,6 @@ def test_admin_pending_person_activation_uses_saved_recipient(
     assert app.app.test_client().get(sent["link"]).status_code == 200
 
 
-def test_admin_password_status_without_email(empty_db):
-    personnummer = "19900707-7777"
-    email = "pending-no-email@example.com"
-    assert functions.admin_create_user(email, "Väntande Utan Epost", personnummer)
-
-    with _admin_client() as client:
-        response = client.post(
-            "/admin/api/konton/losenord-status",
-            json={
-                "personnummer": personnummer,
-                "csrf_token": "test-token",
-            },
-            headers={"X-CSRF-Token": "test-token"},
-        )
-
-    assert response.status_code == 200
-    data = response.get_json()
-    assert data["status"] == "success"
-    assert data["data"]["password_created"] is False
-    assert data["data"]["status"] == "pending"
-
-
 def test_admin_pending_person_activation_requires_valid_saved_email(empty_db, monkeypatch):
     personnummer = "19901010-1010"
     email = "konto-for-ogiltig-epost@example.com"
@@ -1560,31 +1358,6 @@ def test_admin_pending_person_activation_requires_valid_saved_email(empty_db, mo
     assert called["sent"] is False
     with empty_db.connect() as conn:
         assert conn.execute(outbound_mail.mail_deliveries_table.select()).first() is None
-
-
-def test_admin_password_status_active_account(empty_db):
-    personnummer = "19900606-6666"
-    email = "active@example.com"
-    assert functions.admin_create_user(email, "Aktiv Användare", personnummer)
-    pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert activate_private_test_account("AktivtLosen1!", pnr_hash)
-
-    with _admin_client() as client:
-        response = client.post(
-            "/admin/api/konton/losenord-status",
-            json={
-                "personnummer": personnummer,
-                "email": email,
-                "csrf_token": "test-token",
-            },
-            headers={"X-CSRF-Token": "test-token"},
-        )
-
-    assert response.status_code == 200
-    data = response.get_json()
-    assert data["status"] == "success"
-    assert data["data"]["password_created"] is True
-    assert data["data"]["status"] == "active"
 
 
 def test_admin_person_activation_rejects_active_account(empty_db, monkeypatch):

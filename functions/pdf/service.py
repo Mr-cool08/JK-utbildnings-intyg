@@ -21,8 +21,11 @@ from functions.pdf_storage import (
     DuplicatePdfFilenameError as DuplicatePdfFilenameError,
     PdfBlob,
     check_pdf_filenames_available,
+    pdf_write_transaction,
     store_new_pdf_blobs,
 )
+from functions.private_account_lock import lock_private_account_writes
+from functions.users import PrivateSessionCredential, get_private_session_credential
 from services.pdf_scanner import ScanVerdict, scan_pdf_bytes
 
 ALLOWED_MIMES = {"application/pdf", "image/png", "image/jpeg", "image/jpg"}
@@ -35,6 +38,10 @@ LEGACY_PDF_TIMESTAMP_MIN = 946684800
 
 
 class PdfRejected(ValueError):
+    pass
+
+
+class UploadAccountChanged(ValueError):
     pass
 
 
@@ -186,6 +193,8 @@ def save_pdf_for_user(
     note: str = "",
     expires_on: date | None = None,
     logger: logging.Logger | None = None,
+    *,
+    expected_credential: PrivateSessionCredential | None = None,
 ):
     """Validera och spara PDF i databasen för angivet personnummer."""
     return save_pdfs_for_user(
@@ -194,6 +203,7 @@ def save_pdf_for_user(
         note=note,
         expires_on=expires_on,
         logger=logger,
+        expected_credential=expected_credential,
     )[0]
 
 
@@ -204,6 +214,7 @@ def save_pdfs_for_user(
     note: str = "",
     expires_on: date | None = None,
     logger: logging.Logger | None = None,
+    expected_credential: PrivateSessionCredential | None = None,
 ) -> list[dict]:
     """Validera samtliga PDF:er före gemensam lagring."""
     logger = logger or logging.getLogger(__name__)
@@ -226,7 +237,17 @@ def save_pdfs_for_user(
         for (file_storage, categories), (filename, mime) in zip(uploads, names_and_mimes)
     ]
 
-    pdf_ids = store_new_pdf_blobs(pnr_hash, blobs)
+    if expected_credential is None:
+        pdf_ids = store_new_pdf_blobs(pnr_hash, blobs)
+    else:
+        with pdf_write_transaction() as conn:
+            lock_private_account_writes(conn, pnr_hash)
+            credential = get_private_session_credential(pnr_hash, conn=conn)
+            if credential is None or (
+                credential.id, credential.password_hash
+            ) != (expected_credential.id, expected_credential.password_hash):
+                raise UploadAccountChanged("Kontot har ändrats. Logga in och försök igen.")
+            pdf_ids = store_new_pdf_blobs(pnr_hash, blobs, conn=conn)
     for pdf_id in pdf_ids:
         logger.info("Sparade PDF för %s med id %s", masked_pnr, pdf_id)
     return [

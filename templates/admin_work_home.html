@@ -14,7 +14,7 @@
   <section class="panel">
     <h2>Genvägar</h2>
     <ul class="queue">
-      <li><a href="{{ url_for('admin_certificates') }}">Intyg och uppladdning</a></li>
+      <li><a href="{{ url_for('admin_work.certificate_upload') }}">Ladda upp intyg</a></li>
       <li><a href="{{ url_for('admin_work.saved_views') }}">Hantera sparade vyer</a></li>
       {% for key, (label, endpoint, filters) in views.items() if key in saved and admin_has_endpoint(endpoint) %}
         <li><a href="{{ url_for(endpoint, **filters) }}">{{ label }}</a></li>

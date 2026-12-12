@@ -9,7 +9,11 @@ from test_organization_link_decision_locking import (
     _decision_during_deletion,
 )
 
-from admin_test_helpers import activate_private_test_account, sign_in_admin
+from admin_test_helpers import (
+    activate_private_test_account,
+    decide_admin_link_for_test,
+    sign_in_private_session,
+)
 from app import app
 from functions import supervisors
 from functions.database import (
@@ -34,16 +38,11 @@ from functions.users import complete_legacy_email_reference
 from services import admin_work_companies as companies
 
 
-_ENDPOINT = "/admin/api/epost-hashar/komplettera"
 _ADDRESS = "kontakt@example.test"
 _ORGNR = "5569668337"
 _PASSWORD = token_urlsafe(24)
 _PERSON = "1" * 64
 _OTHER_PERSON = "2" * 64
-_CSRF = "test-token"
-_CONFLICT = (
-    "Granska äldre kopplingar, förfrågningar och återställningar innan e-postadressen kompletteras."
-)
 
 
 def _seed_company(engine, *, pending=False, address=_ADDRESS):
@@ -105,17 +104,8 @@ def _seed_company(engine, *, pending=False, address=_ADDRESS):
 
 
 def _complete(reference, address=_ADDRESS):
-    client = app.test_client()
-    sign_in_admin(client, csrf_token=_CSRF)
-    return client.post(
-        _ENDPOINT,
-        json={
-            "reference_type": "foretagskonto",
-            "email_hash": reference,
-            "email": address,
-            "csrf_token": _CSRF,
-        },
-    )
+    return complete_legacy_email_reference("foretagskonto", reference, address)
+
 
 
 def _snapshot(engine):
@@ -192,8 +182,7 @@ def _skip_unusable_uppercase_hash(monkeypatch, raw_reference):
 
 def _private_dashboard(person):
     client = app.test_client()
-    with client.session_transaction() as session:
-        session.update(user_logged_in=True, personnummer=person, username="Privat testperson")
+    sign_in_private_session(client, person)
     response = client.get("/dashboard")
     assert response.status_code == 200
     return response.get_data(as_text=True)
@@ -222,8 +211,7 @@ def test_company_completion_keeps_plaintext_only_certificate_access_dormant(empt
 
     response = _complete(reference)
 
-    assert response.status_code == 409
-    assert response.get_json() == {"status": "error", "message": _CONFLICT}
+    assert response == (False, None, "legacy_access_conflict")
     _assert_unchanged(empty_db, before)
     if pending:
         assert get_supervisor_login_details_for_orgnr(_ORGNR) is None
@@ -263,8 +251,7 @@ def test_company_completion_keeps_request_for_pending_company_unapprovable(empty
 
     response = _complete(reference)
 
-    assert response.status_code == 409
-    assert response.get_json() == {"status": "error", "message": _CONFLICT}
+    assert response == (False, None, "legacy_access_conflict")
     _assert_unchanged(empty_db, before)
     dashboard = _private_dashboard(_PERSON)
     assert reject_url in dashboard
@@ -306,8 +293,7 @@ def test_company_completion_keeps_request_with_unicode_alias_conflict_unapprovab
 
     response = _complete(reference, address=address)
 
-    assert response.status_code == 409
-    assert response.get_json() == {"status": "error", "message": _CONFLICT}
+    assert response == (False, None, "legacy_access_conflict")
     _assert_unchanged(empty_db, before)
     dashboard = _private_dashboard(_PERSON)
     rejection_visible = reject_url in dashboard
@@ -350,8 +336,8 @@ def test_company_completion_preserves_existing_acl_and_approvable_request(
 
     response = _complete(reference)
 
-    assert response.status_code == 200
-    assert response.get_json()["status"] == "success"
+    success, _, reason = response
+    assert success and reason is None
     with empty_db.connect() as conn:
         assert conn.scalars(select(supervisor_connections_table.c.supervisor_email)).all() == [
             _ADDRESS
@@ -390,8 +376,7 @@ def test_company_completion_preserves_dormant_hash_link_for_tabbed_membership(
 
     response = _complete(reference)
 
-    assert response.status_code == 409
-    assert response.get_json() == {"status": "error", "message": _CONFLICT}
+    assert response == (False, None, "legacy_access_conflict")
     _assert_unchanged(empty_db, before)
     if person_pending:
         assert activate_private_test_account("Privat testlösenord", _PERSON)
@@ -406,8 +391,8 @@ def test_company_completion_updates_tabbed_hash_membership_without_links(empty_d
 
     response = _complete(reference)
 
-    assert response.status_code == 200
-    assert response.get_json()["status"] == "success"
+    success, _, reason = response
+    assert success and reason is None
     with empty_db.connect() as conn:
         assert conn.scalar(select(company_users_table.c.email)) == _ADDRESS
         assert conn.scalar(select(supervisors_table.c.email)) == _ADDRESS
@@ -451,12 +436,11 @@ def test_pending_company_completion_preserves_post_activation_access(empty_db, t
 
     expected_email = reference if denied else _ADDRESS
     if denied:
-        assert response.status_code == 409
-        assert response.get_json() == {"status": "error", "message": _CONFLICT}
+        assert response == (False, None, "legacy_access_conflict")
         _assert_unchanged(empty_db, before)
     else:
-        assert response.status_code == 200
-        assert response.get_json()["status"] == "success"
+        success, _, reason = response
+        assert success and reason is None
         with empty_db.connect() as conn:
             current_member = conn.execute(select(company_users_table)).one()
             assert (current_member.id, current_member.created_at, current_member.updated_at) == (
@@ -530,8 +514,7 @@ def test_company_completion_keeps_selected_portal_login(empty_db, monkeypatch):
 
     response = _complete(candidate_reference, address=candidate_address)
 
-    assert response.status_code == 409
-    assert response.get_json() == {"status": "error", "message": _CONFLICT}
+    assert response == (False, None, "legacy_access_conflict")
     _assert_unchanged(empty_db, before)
     with empty_db.connect() as conn:
         portal_after = supervisors.get_company_portal_logins(
@@ -601,12 +584,11 @@ def test_pending_company_completion_preserves_portal_priority(
     response = _complete(candidate_reference, address=candidate_address)
 
     if denied:
-        assert response.status_code == 409
-        assert response.get_json() == {"status": "error", "message": _CONFLICT}
+        assert response == (False, None, "legacy_access_conflict")
         _assert_unchanged(empty_db, before)
     else:
-        assert response.status_code == 200
-        assert response.get_json()["status"] == "success"
+        success, _, reason = response
+        assert success and reason is None
         with empty_db.connect() as conn:
             assert conn.execute(select(pending.email, pending.activation_token)).one() == (
                 candidate_address, activation_token,
@@ -692,6 +674,7 @@ def test_postgres_completion_serializes_with_admin_relation_change(
     links = supervisor_connections_table.c
     with admin_postgres.begin() as conn:
         company_id = conn.scalar(select(memberships.company_id))
+        person_id = conn.scalar(select(users_table.c.id).where(users_table.c.personnummer == _PERSON))
         if tabbed_membership:
             conn.execute(
                 company_users_table.update()
@@ -784,7 +767,7 @@ def test_postgres_completion_serializes_with_admin_relation_change(
 
     source_email = reference if tabbed_membership else _ADDRESS
     stored_membership = f"\t{reference}\t" if tabbed_membership else source_email
-    expected_address = target_address if operation == "move" else None
+    expected_address = source_email if operation == "move" else None
     if stale_after_completion:
         expected_address = source_email
     with admin_postgres.connect() as conn:
@@ -812,10 +795,23 @@ def test_postgres_completion_serializes_with_admin_relation_change(
         fresh = next(row for row in current["connections"] if row["id"] == connection_id)
         assert fresh["version"] != selected["version"]
         companies.change_connection(**dict(action, connection_version=fresh["version"]))
-    else:
+    elif operation == "remove":
         with pytest.raises(companies.CompanyError, match="Kopplingen har ändrats") as error:
             companies.change_connection(**action)
         assert error.value.status == 409
+    elif not tabbed_membership:
+        # E-postkompletteringen ändrade källan medan personen hade ett väntande förslag.
+        with pytest.raises(companies.CompanyError, match="inaktuellt"):
+            decide_admin_link_for_test(person_id, target["id"])
+        proposal, = companies.get_company(target["id"])["link_proposals"]
+        companies.withdraw_link_proposal(target["id"], proposal["id"], actor=1)
+        current = companies.get_company(company_id)
+        fresh = next(row for row in current["connections"] if row["id"] == connection_id)
+        companies.change_connection(**dict(action, connection_version=fresh["version"]))
+
+    if target is not None:
+        assert not supervisor_has_access(target_address, _PERSON, target_orgnr)
+        decide_admin_link_for_test(person_id, target["id"])
 
     assert not supervisor_has_access(source_email, _PERSON, _ORGNR)
     assert supervisor_has_access(source_email, _OTHER_PERSON, _ORGNR) == (not tabbed_membership)

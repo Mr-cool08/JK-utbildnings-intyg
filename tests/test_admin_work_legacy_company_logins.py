@@ -253,9 +253,11 @@ def test_accepts_verified_credential_without_creating_another_account(legacy_db,
     with engine.connect() as conn:
         assert list(conn.scalars(select(company_users_table.c.id))) == [membership]
         assert len(list(conn.scalars(select(supervisors_table.c.id)))) == 1
-    assert companies.get_company(company)["link_history"][0]["reason"] == (
-        "Verifierat tidigare företagskonto"
-    )
+        audit = companies.link_history.c
+        assert conn.scalar(select(audit.reason).where(audit.company_id == company)) == (
+            "Verifierat tidigare företagskonto"
+        )
+    assert "reason" not in companies.get_company(company)["link_history"][0]
 
 
 def _unassigned_membership(engine, email, **values):

@@ -4,11 +4,12 @@ from html.parser import HTMLParser
 import pytest
 from sqlalchemy import select
 
-from admin_test_helpers import sign_in_admin
+from admin_test_helpers import decide_admin_link_for_test, sign_in_admin, sign_in_private_session
 from app import app
 from functions import outbound_mail
 from functions.database import (
     admin_audit_log_table,
+    admin_company_link_proposals_table,
     companies_table,
     company_users_table,
     organization_link_requests_table,
@@ -145,6 +146,7 @@ def _request(conn, source, identity):
 def _snapshot(engine):
     tables = (
         admin_audit_log_table,
+        admin_company_link_proposals_table,
         companies_table,
         link_history,
         mail_deliveries_table,
@@ -231,7 +233,7 @@ def test_stale_decision_does_not_follow_reused_request_id(
 
 
 @pytest.mark.parametrize("entry", ("prefilled", "manual"))
-def test_current_private_account_preview_can_grant_access(empty_db, company_page, entry):
+def test_current_private_account_preview_proposes_access(empty_db, company_page, entry):
     client, company_url = company_page
     with empty_db.begin() as conn:
         person_id = _person(conn, _ORIGINAL)
@@ -263,7 +265,34 @@ def test_current_private_account_preview_can_grant_access(empty_db, company_page
         data={**fields, **_CONFIRMED},
     )
     assert saved.status_code == 303
+    assert not supervisor_has_access(_ADDRESS, _ORIGINAL, _ORGNR)
+    with empty_db.connect() as conn:
+        proposal_id = conn.scalar(select(admin_company_link_proposals_table.c.id))
+        assert proposal_id is not None
+    url = f"/dashboard/kopplingsforslag/{proposal_id}"
+
+    def private_client(identity):
+        private = app.test_client()
+        sign_in_private_session(private, identity)
+        with private.session_transaction() as private_session:
+            private_session["csrf_token"] = "beslut-test"
+        return private
+
+    decision = {"decision": "approve", "csrf_token": "beslut-test"}
+    assert client.post(url, data=decision).location == "/login"
+    with empty_db.begin() as conn:
+        _person(conn, _REPLACEMENT, "annat-privatkonto@example.test")
+    other = private_client(_REPLACEMENT)
+    assert other.post(url, data=decision).status_code == 303
+    assert not supervisor_has_access(_ADDRESS, _ORIGINAL, _ORGNR)
+
+    owner = private_client(_ORIGINAL)
+    assert url in owner.get("/dashboard").get_data(as_text=True)
+    owner.post(url, data={"decision": "approve"})
+    assert not supervisor_has_access(_ADDRESS, _ORIGINAL, _ORGNR)
+    assert owner.post(url, data=decision).status_code == 303
     assert supervisor_has_access(_ADDRESS, _ORIGINAL, _ORGNR)
+    assert owner.post(url, data=decision).status_code == 303
     with empty_db.connect() as conn:
         assert conn.scalars(select(supervisor_connections_table.c.user_personnummer)).all() == [
             _ORIGINAL
@@ -274,7 +303,7 @@ def test_current_private_account_preview_can_grant_access(empty_db, company_page
 def _exercise_current_request_decision(engine, company_page, dispatched_mail, source, action):
     client, company_url = company_page
     with engine.begin() as conn:
-        _person(conn, _ORIGINAL)
+        person_id = _person(conn, _ORIGINAL)
         request_id = _request(conn, source, _ORIGINAL)
     fields = _post_fields(client.get(company_url), source=source, request_id=str(request_id))
     assert fields.get("request_version")
@@ -282,7 +311,9 @@ def _exercise_current_request_decision(engine, company_page, dispatched_mail, so
     response = client.post(company_url, data={**fields, **_CONFIRMED, "action": action})
 
     assert response.status_code == 303
-    assert supervisor_has_access(_ADDRESS, _ORIGINAL, _ORGNR) is (action == "approve")
+    assert supervisor_has_access(_ADDRESS, _ORIGINAL, _ORGNR) is (
+        source == "person" and action == "approve"
+    )
     status = "approved" if action == "approve" else "rejected"
     with engine.connect() as conn:
         event = conn.execute(select(link_history)).one()
@@ -296,6 +327,9 @@ def _exercise_current_request_decision(engine, company_page, dispatched_mail, so
             assert conn.scalar(select(supervisor_link_requests_table.c.id)) is None
             assert conn.scalar(select(mail_deliveries_table.c.id)) is None
             assert dispatched_mail == []
+    if source == "company" and action == "approve":
+        decide_admin_link_for_test(person_id, int(company_url.rsplit("/", 1)[-1]))
+        assert supervisor_has_access(_ADDRESS, _ORIGINAL, _ORGNR)
 
 
 @pytest.mark.parametrize("source", ("person", "company"))

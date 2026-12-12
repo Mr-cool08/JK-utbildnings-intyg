@@ -39,10 +39,8 @@ def _insert_existing_user(engine):
         ).inserted_primary_key[0]
 
 
-def _upload_data(client, files, *, owner_kind, owner_id=None, common_category="", new_account=None):
-    target = {"owner_kind": owner_kind}
-    if owner_id is not None:
-        target["owner_id"] = owner_id
+def _upload_data(client, files, *, owner_kind, owner_id, common_category=""):
+    target = {"owner_kind": owner_kind, "owner_id": owner_id}
     page = client.get(UPLOAD_URL, query_string=target)
     assert page.status_code == 200
     token = re.search(rb'name="upload_token" value="([^"]+)"', page.data)
@@ -50,8 +48,6 @@ def _upload_data(client, files, *, owner_kind, owner_id=None, common_category=""
     data = MultiDict(target)
     data.add("upload_token", token.group(1).decode())
     data.add("common_category", common_category)
-    if new_account:
-        data.update(new_account)
     for index, (filename, content, category) in enumerate(files):
         data.add("row", str(index))
         data.add(f"file_{index}", (io.BytesIO(content), filename))
@@ -123,23 +119,22 @@ def test_admin_upload_existing_user_only_saves_pdf(empty_db):
     _assert_saved_pdf(row, "19900101-1234", "doc.pdf", pdf_bytes, FIRST_CATEGORY)
 
 
-def test_admin_upload_rejects_existing_email_for_a_different_identity(empty_db):
+def test_admin_upload_rejects_account_creation(empty_db):
     owner_id = _insert_existing_user(empty_db)
     with _admin_client() as client:
-        data = _upload_data(
-            client,
-            [("doc.pdf", b"%PDF-1.4 test", SECOND_CATEGORY)],
-            owner_kind="new",
-            new_account={
-                "email": "exist@example.com",
-                "username": "Existing",
-                "personnummer": "20000101-9999",
-            },
-        )
+        data = {
+            "owner_kind": "new",
+            "email": "exist@example.com",
+            "username": "Existing",
+            "personnummer": "20000101-9999",
+            "row": "0",
+            "file_0": (io.BytesIO(b"%PDF-1.4 test"), "doc.pdf"),
+            "category_0": SECOND_CATEGORY,
+        }
         response = client.post(UPLOAD_URL, data=data, headers=CSRF_HEADERS)
 
-    assert response.status_code == 200
-    assert "Personnumret eller e-postadressen finns redan." in response.get_data(as_text=True)
+    assert response.status_code == 400
+    assert "20000101-9999" not in response.text
     (existing,) = _rows(empty_db, functions.users_table)
     assert existing.id == owner_id
     assert existing.personnummer == functions.hash_value("9001011234")
@@ -147,17 +142,18 @@ def test_admin_upload_rejects_existing_email_for_a_different_identity(empty_db):
     assert _rows(empty_db, functions.user_pdfs_table) == []
 
 
-def test_admin_upload_rejects_duplicate_and_saves_other_file(user_db):
+def test_admin_upload_keeps_original_and_saves_both_new_files(user_db):
     (owner,) = _rows(user_db, functions.users_table)
     filename = "Befintligt intyg.pdf"
     original = b"%PDF-1.4 original"
     accepted = b"%PDF-1.4 new"
+    collision = b"%PDF-1.4 duplicate"
     pdf_id = functions.store_pdf_blob(owner.personnummer, filename, original, [FIRST_CATEGORY])
 
     with _admin_client() as client:
         data = _upload_data(
             client,
-            [("annat.pdf", accepted, ""), (filename, b"%PDF-1.4 duplicate", "")],
+            [("annat.pdf", accepted, ""), (filename, collision, "")],
             owner_kind="active",
             owner_id=owner.id,
             common_category=FIRST_CATEGORY,
@@ -166,13 +162,14 @@ def test_admin_upload_rejects_duplicate_and_saves_other_file(user_db):
 
     assert response.status_code == 200
     page = response.get_data(as_text=True)
-    assert "Filen sparades." in page
-    assert "Det finns redan ett intyg med det här filnamnet." in page
-    assert functions.count_user_pdfs(owner.personnummer) == 2
+    assert page.count("Filen sparades.") == 2
+    assert filename not in page
+    assert functions.count_user_pdfs(owner.personnummer) == 3
     assert functions.get_pdf_content(owner.personnummer, pdf_id) == (filename, original)
     rows = {row.filename: row for row in _rows(user_db, functions.user_pdfs_table)}
-    assert set(rows) == {filename, "annat.pdf"}
     _assert_saved_pdf(rows["annat.pdf"], "19900101-1234", "annat.pdf", accepted, FIRST_CATEGORY)
+    (renamed,) = set(rows) - {filename, "annat.pdf"}
+    _assert_saved_pdf(rows[renamed], "19900101-1234", renamed, collision, FIRST_CATEGORY)
 
 
 def test_admin_upload_pending_user(empty_db):
@@ -222,16 +219,13 @@ def test_admin_upload_multiple_pdfs_with_individual_categories(empty_db):
 
 
 def test_admin_upload_requires_category(empty_db):
+    owner_id = _insert_existing_user(empty_db)
     with _admin_client() as client:
         data = _upload_data(
             client,
             [("doc.pdf", b"%PDF-1.4 test", "")],
-            owner_kind="new",
-            new_account={
-                "email": "new@example.com",
-                "username": "Ny",
-                "personnummer": "19900101-5678",
-            },
+            owner_kind="active",
+            owner_id=owner_id,
         )
         response = client.post(UPLOAD_URL, data=data, headers=CSRF_HEADERS)
 

@@ -70,13 +70,22 @@ def test_workspace_search_protects_identifiers_and_scopes_return_link(empty_db, 
 
     assert client.post("/admin/sok", data={"csrf_token": "test-token", "q": "x"}).status_code == 400
     response = client.post("/admin/sok", data={"csrf_token": "test-token", "q": personnummer})
-    assert response.status_code == 200
+    assert response.status_code == 400
     exact = response.get_data(as_text=True)
-    assert "Rima Sökbar" in exact
+    assert "Rima Sökbar" not in exact
     assert "Jamie Sökbar" not in exact
     assert personnummer not in exact
     assert identity not in exact
     assert "Location" not in response.headers
+    account_search = client.post(
+        "/admin/konton/sok", data={"csrf_token": "test-token", "q": personnummer},
+    )
+    assert account_search.status_code == 400 and personnummer not in account_search.text
+    old_lookup = client.post(
+        "/admin/konton/personnummer",
+        data={"csrf_token": "test-token", "personnummer": personnummer},
+    )
+    assert old_lookup.status_code == 410 and personnummer not in old_lookup.text
 
     response = client.post("/admin/sok", data={"csrf_token": "test-token", "q": "Sökbar"})
     assert response.status_code == 303
@@ -84,11 +93,12 @@ def test_workspace_search_protects_identifiers_and_scopes_return_link(empty_db, 
     assert "lista=" in link
     assert "sökbar" not in unquote(link).casefold()
     results = client.get(link).get_data(as_text=True)
-    for label in ("Rima Sökbar", "Jamie Sökbar", "Anna Sökbar", "Sökbar AB", "Sökbar.pdf"):
+    for label in ("Rima Sökbar", "Jamie Sökbar", "Anna Sökbar", "Sökbar AB"):
         assert label in results
+    assert "Sökbar.pdf" not in results
     for path in (
         "/admin/konton/active", "/admin/konton/pending", "/admin/foretag",
-        "/admin/ansokningar", "/admin/intyg",
+        "/admin/ansokningar",
     ):
         assert re.search(rf'href="{path}/[0-9]+\?sokretur=', results)
     another = app.app.test_client()
@@ -136,8 +146,8 @@ def test_workspace_audit_applies_filters_before_pagination(empty_db, operator):
     client, account = operator
     rows = [
         {
-            "admin": "Övningshandläggare", "admin_id": account, "object_type": "intyg",
-            "object_id": 42, "result": "sparad", "action": "Testhändelse",
+            "admin": "Övningshandläggare", "admin_id": account, "object_type": "person",
+            "object_id": 42, "result": "sparad", "action": f"Testhändelse {index:02}.",
             "details": f"Underlag för post {index:02}.",
         }
         for index in range(35)
@@ -145,19 +155,22 @@ def test_workspace_audit_applies_filters_before_pagination(empty_db, operator):
     with empty_db.begin() as conn:
         conn.execute(admin_audit_log_table.insert(), rows)
         conn.execute(admin_audit_log_table.insert(), [
-            {**rows[0], "admin_id": account + 1, "details": "Annan administratör"},
-            {**rows[0], "object_id": 43, "details": "Annan post"},
-            {**rows[0], "object_type": "utskick", "details": "Annan typ"},
+            {**rows[0], "admin_id": account + 1, "action": "Annan administratör"},
+            {**rows[0], "object_id": 43, "action": "Annan post"},
+            {**rows[0], "object_type": "utskick", "action": "Annan typ"},
+            {**rows[0], "object_type": "intyg", "action": "Äldre intygshändelse"},
         ])
-    url = f"/admin/historik?aktor={account}&post=42&typ=intyg"
+    url = f"/admin/historik?aktor={account}&post=42&typ=person"
     first = client.get(url).get_data(as_text=True)
     second = client.get(url + "&sida=2").get_data(as_text=True)
-    assert "Underlag för post 34." in first
-    assert "Underlag för post 05." in first
-    assert "Underlag för post 04." not in first
-    assert "Underlag för post 04." in second
-    assert "Underlag för post 00." in second
-    assert "Underlag för post 05." not in second
+    assert "Testhändelse 34." in first
+    assert "Testhändelse 05." in first
+    assert "Testhändelse 04." not in first
+    assert "Testhändelse 04." in second
+    assert "Testhändelse 00." in second
+    assert "Testhändelse 05." not in second
+    assert "Underlag för post" not in first + second
+    assert "Äldre intygshändelse" not in client.get("/admin/historik?typ=intyg").text
     for label in ("Annan administratör", "Annan post", "Annan typ"):
         assert label not in first and label not in second
 
@@ -174,12 +187,13 @@ def test_workspace_status_and_linked_import(empty_db, operator, monkeypatch):
         conn.execute(certificate_imports_table.insert().values(
             id=import_id, pdf_id=pdf_id, version=1,
         ))
-    imports = client.get(f"/admin/integrationer?intyg={pdf_id}").get_data(as_text=True)
-    assert "Importerat intyg.pdf" in imports
-    assert f"/admin/intyg/{pdf_id}" in imports
-    assert import_id in imports
-    no_result = client.get(f"/admin/integrationer?intyg={pdf_id + 1}").get_data(as_text=True)
-    assert "Inga registrerade importer matchar filtret" in no_result
+    imports = client.get("/admin/integrationer").text
+    assert "Registrerade importer</dt><dd>1" in imports
+    assert "Importerat intyg.pdf" not in imports
+    assert f"/admin/intyg/{pdf_id}" not in imports
+    assert import_id not in imports
+    assert client.get(f"/admin/integrationer?intyg={pdf_id}").status_code == 410
+    assert client.get(f"/admin/integrationer?intyg={pdf_id + 1}").status_code == 410
     normal = client.get("/admin/avancerat").get_data(as_text=True)
     assert "Svarade på kontrollfrågan" in normal
     assert "Senaste resultat är inte tillgängligt för webbappen" in normal

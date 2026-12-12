@@ -6,7 +6,7 @@
   <form method="post" class="admin-filters" role="search" aria-label="Sök bland poster">
     <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
     <label>Namn, e-post, organisationsnummer eller filnamn
-      <input type="search" name="q" minlength="2" maxlength="120" value="{{ term|default('') }}" required autocomplete="off">
+      <input type="search" name="q" minlength="1" maxlength="120" value="{{ term|default('') }}" required autocomplete="off">
     </label>
     <button class="button" type="submit">Sök</button>
     {% if searched %}<a href="{{ url_for('admin_work.search') }}">Rensa</a>{% endif %}

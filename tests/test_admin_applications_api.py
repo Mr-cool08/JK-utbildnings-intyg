@@ -103,6 +103,21 @@ def test_admin_get_application_by_id(admin_client):
     assert "Fakturavägen 1" in body
 
 
+def test_admin_application_api_hides_legacy_account_references(admin_client, empty_db):
+    email_hash = functions.hash_value(COMPANY_EMAIL)
+    identity = functions.hash_value("9001011234")
+    with empty_db.begin() as conn:
+        application_id = conn.execute(functions.application_requests_table.insert().values(
+            account_type="standardkonto", name="Äldre ansökan", email=email_hash,
+            orgnr_normalized="", company_name="", personnummer_hash=identity,
+        )).inserted_primary_key[0]
+
+    for path in ("/admin/api/ansokningar", f"/admin/api/ansokningar/{application_id}"):
+        response = admin_client.get(path)
+        assert response.status_code == 200
+        assert email_hash not in response.text and identity not in response.text
+
+
 @pytest.mark.allow_public_rate_limited
 def test_company_application_approval_sends_usable_link_only_by_email(admin_client, monkeypatch):
     customer = app.app.test_client()

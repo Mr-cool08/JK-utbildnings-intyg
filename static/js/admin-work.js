@@ -1,4 +1,10 @@
 {
+    try {
+        sessionStorage.removeItem("admin_last_personnummer");
+    } catch {
+        // Lagring kan vara avstängd i webbläsaren.
+    }
+
     const menu = document.querySelector(".admin-menu");
     const narrow = matchMedia("(max-width: 760px)");
     const syncMenu = () => {

@@ -316,7 +316,7 @@ def test_dashboard_shows_company_name_in_pending_link_request(user_db):
     assert "Kopplingsf" in body
     assert company_name in body
     assert supervisor_name not in body
-    assert "Vill koppla ditt konto" in body
+    assert "Får åtkomst till dina intyg om du godkänner." in body
 
 
 def test_upload_page_requires_login(empty_db):

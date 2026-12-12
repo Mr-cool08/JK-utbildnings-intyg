@@ -1,39 +1,26 @@
 {% extends 'admin_work_cert_base.html' %}
 {% block title %}Ladda upp intyg{% endblock %}
 
-{% set saved_statuses = ('saved', 'already_saved') %}
-{% set settled_statuses = saved_statuses + ('deleted', 'unverified') %}
-
 {% macro field_alert(key, input_id) %}
     {% if errors.get(key) %}<span class="work-cert-error" id="{{ input_id }}-error">{{ errors[key] }}</span>{% endif %}
 {% endmacro %}
 
-{% macro upload_summary(saved_count, row_count, has_unavailable) -%}
-    {{ saved_count }} av {{ row_count }} intyg {{ 'är bekräftat sparade' if has_unavailable else 'har sparats' }}.
-{%- endmacro %}
-
 {% macro upload_row(index, row, required_file=false) %}
     {% set status = row.status or '' %}
-    {% if status in settled_statuses %}
+    {% if status == 'saved' %}
         <div class="work-cert-file">
-            <strong class="work-cert-title">{{ row.filename }}</strong>
+            <strong class="work-cert-title">Fil {{ index + 1 }}</strong>
             <p class="work-cert-status">{{ row.message }}</p>
-            {% if row.warning %}<p class="work-cert-status work-cert-help">{{ row.warning }}</p>{% endif %}
-            {% if row.pdf_url %}<a href="{{ row.pdf_url }}">Öppna intyget</a>{% endif %}
         </div>
     {% else %}
         <fieldset class="work-cert-file" data-cert-upload-row>
             <legend>Fil <span data-cert-row-number>{{ (index + 1) if index is number else '' }}</span></legend>
             <input type="hidden" name="row" value="{{ index }}">
-            {% if row.filename %}
-                <input type="hidden" name="prior_filename_{{ index }}" value="{{ row.filename }}">
-                <p class="work-cert-status work-cert-title"><strong>{{ row.filename }}</strong></p>
-            {% endif %}
             {% if row.message %}
                 <p class="work-cert-status{% if status == 'error' %} work-cert-error{% endif %}" id="cert-file-status-{{ index }}" {% if status == 'error' %}role="alert"{% endif %}>{{ row.message }}</p>
             {% endif %}
             <label class="work-cert-field" for="cert-file-{{ index }}">
-                {% if row.filename %}Välj fil på nytt{% else %}Välj fil{% endif %}
+                {% if status == 'error' %}Välj fil på nytt{% else %}Välj fil{% endif %}
                 <input id="cert-file-{{ index }}" name="file_{{ index }}" type="file" accept=".pdf,.png,.jpg,.jpeg" {% if required_file %}required{% endif %}
                        {% if row.message %}aria-describedby="cert-file-status-{{ index }}"{% endif %}>
             </label>
@@ -79,27 +66,26 @@
 {% endmacro %}
 
 {% block certificate_content %}
-    {% set saved_count = upload_rows|selectattr('status', 'in', saved_statuses)|list|length %}
-    {% set settled_count = upload_rows|selectattr('status', 'in', settled_statuses)|list|length %}
-    {% set has_unavailable = settled_count > saved_count %}
-    {% set complete = upload_rows and settled_count == upload_rows|length %}
+    {% set saved_count = upload_rows|selectattr('status', 'equalto', 'saved')|list|length %}
+    {% set complete = upload_rows and saved_count == upload_rows|length %}
     <header class="work-cert-head">
         <div>
-            <a href="{{ back_url }}">Tillbaka till intygslistan</a>
+            <a href="{{ url_for('admin_accounts') }}">Tillbaka till privatkonton</a>
             <h1>Ladda upp intyg</h1>
         </div>
     </header>
 
-    {% if not recipient and owner_kind != 'new' %}
+    {% if not recipient %}
         <section class="work-cert-panel" aria-labelledby="cert-recipient-heading">
             <h2 id="cert-recipient-heading">Välj mottagare</h2>
             {% if errors.get('recipient') or errors.get('__all__') %}
                 <p class="work-cert-error" role="alert">{{ errors.get('recipient') or errors.get('__all__') }}</p>
             {% endif %}
-            <form class="work-cert-form" method="get" action="{{ url_for('admin_work.certificate_upload') }}">
-                <input type="hidden" name="return_state" value="{{ return_state }}">
+            <form class="work-cert-form" method="post" action="{{ url_for('admin_work.certificate_upload') }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="action" value="search">
                 <label class="work-cert-field" for="cert-recipient-search">
-                    Mottagarens namn
+                    Namn, e-post eller internt ID
                     <input type="search" id="cert-recipient-search" name="recipient_q" value="{{ recipient_q or '' }}" maxlength="120" autocomplete="off" required>
                 </label>
                 <div class="work-cert-actions">
@@ -112,7 +98,7 @@
                         <li>
                             <div>
                                 <strong>{{ account.username }}</strong>
-                                <p class="work-cert-status">{{ account.email }} · {{ 'Väntar på aktivering' if account.kind == 'pending' else 'Aktivt konto' }}</p>
+                                <p class="work-cert-status">ID {{ account.id }} · {{ account.email }} · {{ 'Väntar på aktivering' if account.kind == 'pending' else 'Aktivt konto' }}</p>
                             </div>
                             <a class="btn btn-secondary" href="{{ account.url }}" aria-label="Välj {{ account.username }} som mottagare">Välj mottagare</a>
                         </li>
@@ -122,79 +108,33 @@
                 <p>Inga privatkonton matchar sökningen.</p>
             {% endif %}
         </section>
-        <section class="work-cert-panel" aria-labelledby="cert-new-heading">
-            <h2 id="cert-new-heading">Mottagaren saknar konto</h2>
-            <p>Skapa ett privatkonto som väntar på aktivering och spara intygen där.</p>
-            <a class="btn btn-secondary" href="{{ url_for('admin_work.certificate_upload', owner_kind='new', return_state=return_state or none) }}">Skapa nytt privatkonto</a>
-        </section>
     {% else %}
-        {% if recipient %}
-            <section class="work-cert-panel work-cert-list-head" aria-labelledby="cert-target-heading">
-                <div>
-                    <h2 id="cert-target-heading">Vald mottagare</h2>
-                    <p><strong>{{ recipient.username }}</strong> · {{ recipient.email }} · {{ 'Väntar på aktivering' if recipient.kind == 'pending' else 'Aktivt konto' }}</p>
-                </div>
-                <a href="{{ url_for('admin_work.certificate_upload', return_state=return_state or none) }}">Välj annan mottagare</a>
-            </section>
-        {% endif %}
-        {% if activation_error or activation_message %}
-            <section class="work-cert-panel" aria-labelledby="cert-activation-result">
-                <h2 id="cert-activation-result">Aktiveringsmejl</h2>
-                {% if activation_message %}<p role="status">{{ activation_message }}</p>{% endif %}
-                {% if activation_error %}<p class="work-cert-error" role="alert">{{ activation_error }}</p>{% endif %}
-                {% if activation_history_url %}
-                    <a href="{{ activation_history_url }}">Visa utskicksstatus</a>
-                {% endif %}
-            </section>
-        {% endif %}
+        <section class="work-cert-panel work-cert-list-head" aria-labelledby="cert-target-heading">
+            <div>
+                <h2 id="cert-target-heading">Vald mottagare</h2>
+                <p><strong>{{ recipient.username }}</strong> · ID {{ recipient.id }} · {{ recipient.email }} · {{ 'Väntar på aktivering' if recipient.kind == 'pending' else 'Aktivt konto' }}</p>
+            </div>
+            <a href="{{ url_for('admin_work.certificate_upload') }}">Välj annan mottagare</a>
+        </section>
 
         {% if complete %}
             <section class="work-cert-panel" aria-labelledby="cert-upload-complete">
                 <h2 id="cert-upload-complete">Resultat per fil</h2>
-                <p>{{ upload_summary(saved_count, upload_rows|length, has_unavailable) }}</p>
+                <p>{{ saved_count }} av {{ upload_rows|length }} filer sparades.</p>
                 <div class="work-cert-files">
                     {% for row in upload_rows %}{{ upload_row(row.index, row) }}{% endfor %}
                 </div>
-                <p><a class="btn btn-secondary" href="{{ url_for('admin_work.certificate_upload', owner_kind=owner_kind, owner_id=owner_id, return_state=return_state or none) }}">Ladda upp fler intyg</a></p>
+                <p><a class="btn btn-secondary" href="{{ recipient.url }}">Ladda upp fler intyg</a></p>
             </section>
         {% else %}
             <form class="work-cert-form" method="post" action="{{ url_for('admin_work.certificate_upload') }}" enctype="multipart/form-data"
                   data-cert-watch data-cert-pending="Laddar upp och kontrollerar intygen …" data-cert-upload data-cert-max-rows="{{ max_rows|default(20) }}">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="upload_token" value="{{ upload_token }}">
-                <input type="hidden" name="return_state" value="{{ return_state }}">
                 <input type="hidden" name="owner_kind" value="{{ owner_kind }}">
                 {% if owner_id %}<input type="hidden" name="owner_id" value="{{ owner_id }}">{% endif %}
                 {% if errors.get('__all__') or errors.get('batch') or errors.get('recipient') %}
                     <p class="work-cert-error" role="alert">{{ errors.get('__all__') or errors.get('batch') or errors.get('recipient') }}</p>
-                {% endif %}
-
-                {% if owner_kind == 'new' %}
-                    <fieldset class="work-cert-panel">
-                        <legend>Nytt privatkonto</legend>
-                        <p>Kontot skapas som väntande när det första intyget kan sparas.</p>
-                        {% if values and (errors or upload_rows) %}<p class="work-cert-help">Ange personnumret igen innan du försöker på nytt.</p>{% endif %}
-                        <div class="work-cert-fields">
-                            <label class="work-cert-field" for="cert-new-name">
-                                För- och efternamn
-                                <input id="cert-new-name" name="username" type="text" autocomplete="off" value="{{ values.username or '' }}" required
-                                       {% if errors.get('username') %}aria-invalid="true" aria-describedby="cert-new-name-error"{% endif %}>
-                                {{ field_alert('username', 'cert-new-name') }}
-                            </label>
-                            <label class="work-cert-field" for="cert-new-email">
-                                E-postadress
-                                <input id="cert-new-email" name="email" type="email" autocomplete="off" value="{{ values.email or '' }}" required
-                                       {% if errors.get('email') %}aria-invalid="true" aria-describedby="cert-new-email-error"{% endif %}>
-                                {{ field_alert('email', 'cert-new-email') }}
-                            </label>
-                            <label class="work-cert-field" for="cert-new-personnummer">
-                                Personnummer
-                                <input id="cert-new-personnummer" name="personnummer" type="text" inputmode="numeric" autocomplete="off" value="{{ values.personnummer or '' }}" required
-                                       {% if errors.get('personnummer') %}aria-invalid="true" aria-describedby="cert-new-personnummer-error"{% endif %}>
-                                {{ field_alert('personnummer', 'cert-new-personnummer') }}
-                            </label>
-                        </div>
-                    </fieldset>
                 {% endif %}
 
                 <fieldset class="work-cert-panel">
@@ -230,7 +170,7 @@
                 <section class="work-cert-panel" aria-labelledby="cert-files-heading">
                     <h2 id="cert-files-heading">{{ 'Resultat per fil' if upload_rows else 'Filer' }}</h2>
                     {% if upload_rows %}
-                        <p>{{ upload_summary(saved_count, upload_rows|length, has_unavailable) }} Välj vilka återstående filer du vill försöka med igen.</p>
+                        <p>{{ saved_count }} av {{ upload_rows|length }} filer sparades. Välj vilka återstående filer du vill försöka med igen.</p>
                     {% else %}
                         <p>PDF, PNG eller JPG. Bilder sparas som PDF. Högst {{ max_upload_mb|default(50) }} MB per uppladdning.</p>
                     {% endif %}

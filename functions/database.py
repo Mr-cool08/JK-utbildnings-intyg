@@ -441,6 +441,28 @@ company_users_table = Table(
     UniqueConstraint("email", "role", name="uq_company_users_email_role"),
 )
 
+admin_company_link_proposals_table = Table(
+    "admin_company_link_proposals",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("person_id", ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("person_version", String(64), nullable=False),
+    Column("company_id", ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("login_id", ForeignKey("company_users.id", ondelete="CASCADE"), nullable=False),
+    Column("target_version", String(64), nullable=False),
+    Column("source_company_id", ForeignKey("companies.id", ondelete="CASCADE"), index=True),
+    Column("source_login_id", ForeignKey("company_users.id", ondelete="CASCADE")),
+    Column(
+        "source_connection_id",
+        ForeignKey("supervisor_connections.id", ondelete="CASCADE"),
+    ),
+    Column("source_version", String(64)),
+    Column("actor_id", Integer, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    UniqueConstraint("person_id", "company_id", name="uq_admin_company_link_proposal"),
+    sqlite_autoincrement=True,
+)
+
 TABLE_REGISTRY: dict[str, Table] = {
     table.name: table
     for table in (
@@ -1819,6 +1841,16 @@ def _migration_0032_admin_upload_receipt_sqlite_unlink(conn: Connection) -> None
         conn.execute(receipts.update().where(later_pdf).values(pdf_id=None))
 
 
+def _migration_0033_admin_company_link_proposals(conn: Connection) -> None:
+    admin_company_link_proposals_table.create(conn, checkfirst=True)
+
+
+def _migration_0034_account_email_changes(conn: Connection) -> None:
+    from services.account_email_changes import migrate
+
+    migrate(conn)
+
+
 MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0001_companies", _migration_0001_companies),
     ("0002_remove_phone_columns", _migration_0002_remove_phone_columns),
@@ -1891,6 +1923,8 @@ MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ),
     ("0031_expiry_reminder_document_keys", _migration_0031_expiry_reminder_document_keys),
     ("0032_admin_upload_receipt_sqlite_unlink", _migration_0032_admin_upload_receipt_sqlite_unlink),
+    ("0033_admin_company_link_proposals", _migration_0033_admin_company_link_proposals),
+    ("0034_account_email_changes", _migration_0034_account_email_changes),
 ]
 
 

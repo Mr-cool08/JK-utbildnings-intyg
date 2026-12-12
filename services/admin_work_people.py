@@ -4,7 +4,7 @@ import logging
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
-from hmac import compare_digest, digest
+from hmac import compare_digest
 from typing import Any, Literal, NamedTuple
 
 from sqlalchemy import (
@@ -30,6 +30,7 @@ from sqlalchemy.sql import ColumnElement
 from functions.admin import log_admin_action
 from functions.database import (
     admin_case_notes_table,
+    admin_company_link_proposals_table,
     application_requests_table,
     companies_table,
     company_users_table,
@@ -54,6 +55,7 @@ from functions.internal_activation import (
     request_pending_activation,
 )
 from functions.private_account_lock import lock_private_account_writes
+from functions.security import admin_record_version
 from functions.supervisors import (
     _email_reference_values,
     find_company_login_addresses,
@@ -66,7 +68,10 @@ from functions.users import (
     admin_update_user_account_by_hash,
     verify_certificate,
 )
-from services.admin_work_companies import verified_company_portal_access_references
+from services.admin_work_companies import (
+    person_link_proposals,
+    verified_company_portal_access_references,
+)
 
 _ACCOUNTS = {"active": users_table, "pending": pending_users_table}
 _DETAIL_LIMIT = 40
@@ -205,7 +210,6 @@ def _account(
     table = _ACCOUNTS.get(status)
     if table is None:
         return None
-    password_created = func.length(table.c.password) > 0 if status == "active" else literal(False)
     query = select(
         table.c.id,
         literal(status).label("status"),
@@ -213,7 +217,6 @@ def _account(
         table.c.email,
         table.c.personnummer.label("identity"),
         table.c.orgnr_normalized,
-        password_created.label("password_created"),
     ).where(table.c.id == person_id)
     if for_deletion:
         # Läs generationen från samma kontorad som uppgifterna i bekräftelsen.
@@ -229,7 +232,7 @@ def _account_conflict(conn: Connection, row: RowMapping) -> bool:
 
 def _version(row: RowMapping) -> str:
     values = (row["status"], str(row["id"]), row["name"], row["email"], row["orgnr_normalized"])
-    return digest(row["identity"].encode(), repr(values).encode(), "sha256").hex()
+    return admin_record_version("privatkonto", row["identity"], values)
 
 
 @contextmanager
@@ -282,6 +285,9 @@ def _counts(conn: Connection, identity: str) -> dict[str, int]:
     subject = select(cast(_people.c.id, String(64))).where(_people.c.identity == identity)
     conditions = {
         "pdfs": user_pdfs_table.c.personnummer == identity,
+        "company_link_proposals": admin_company_link_proposals_table.c.person_id.in_(
+            select(users_table.c.id).where(users_table.c.personnummer == identity),
+        ),
         "supervisor_connections": supervisor_connections_table.c.user_personnummer == identity,
         "supervisor_link_requests": supervisor_link_requests_table.c.user_personnummer == identity,
         "organization_link_requests": organization_link_requests_table.c.user_personnummer
@@ -307,22 +313,9 @@ def _counts(conn: Connection, identity: str) -> dict[str, int]:
 
 def _deletion_version(row: RowMapping, counts: dict[str, int]) -> str:
     # En senare registrering kan återanvända samma SQLite-ID och kontaktuppgifter.
-    return digest(
-        row["identity"].encode(),
-        repr((_version(row), row["deletion_generation"], sorted(counts.items()))).encode(),
-        "sha256",
-    ).hex()
-
-
-def _certificate_rows(conn: Connection, row: RowMapping) -> list[dict[str, Any]]:
-    cert = user_pdfs_table.c
-    rows = conn.execute(
-        select(cert.id, cert.filename, cert.categories, cert.uploaded_at, cert.expires_on)
-        .where(cert.personnummer == row["identity"])
-        .order_by(cert.uploaded_at.desc(), cert.id.desc())
-        .limit(_DETAIL_LIMIT)
-    ).mappings()
-    return [dict(item, person_id=row["id"], status=row["status"]) for item in rows]
+    return admin_record_version(
+        "radera-privatkonto", _version(row), row["deletion_generation"], sorted(counts.items()),
+    )
 
 
 def _supervisor_rows(
@@ -512,7 +505,6 @@ def person_detail(status: str, person_id: int) -> dict[str, Any] | None:
             _read_account(row),
             audit_id=_audit_id(conn, identity),
             orgnr=row["orgnr_normalized"],
-            password_created=row["password_created"],
             activated=status == "active",
             created_at=None,
             last_used_at=None,
@@ -520,11 +512,10 @@ def person_detail(status: str, person_id: int) -> dict[str, Any] | None:
             conflict=conflict,
             version=_version(row) if valid_identity else None,
             deletion_version=_deletion_version(row, counts) if valid_identity else None,
-            deletion_counts=counts,
             deletion_notice_email=None if conflict else _deletion_notice_email(conn, row),
-            certificates=_certificate_rows(conn, row),
             connections=connections,
             supervisor_requests=supervisor_requests,
+            link_proposals=person_link_proposals(conn, person_id) if status == "active" else [],
             requests=_organization_rows(conn, identity),
             messages=_message_rows(conn, row),
         )
@@ -612,6 +603,63 @@ def _normalized_contact_email(email: str) -> str:
     ):
         raise ValueError("Ogiltig e-postadress.")
     return email
+
+
+def update_contact_name(
+    status: str, person_id: int, *, name: str, version: str, admin: int,
+) -> bool:
+    name = name.strip()
+    if not name or len(name) > 200 or not name.isprintable():
+        raise PeopleError("Ange ett giltigt namn på högst 200 tecken.", field="name")
+    with _write() as conn:
+        row = _writable_account(conn, status, person_id, version)
+        if row["name"] == name:
+            return False
+        table = _ACCOUNTS[status]
+        conn.execute(update(table).where(table.c.id == person_id).values(username=name))
+        request = organization_link_requests_table
+        conn.execute(
+            update(request)
+            .where(request.c.user_personnummer == row["identity"], request.c.status == "pending")
+            .values(user_name=name)
+        )
+        log_admin_action(
+            str(admin), "Ändrade kontaktuppgifter", "Ändrade namn.", conn=conn,
+            object_type="person", object_id=_audit_id(conn, row["identity"], create=True),
+            actor_account_id=admin,
+        )
+    return True
+
+
+def apply_verified_email_change(
+    conn: Connection, row: RowMapping, address: str, *, admin: int,
+) -> None:
+    identity = row["identity"]
+    old_address = row["email"]
+    if old_address == email_lookup_values(address)[1]:
+        completed, _, reason = _complete_standard_legacy_email(
+            old_address, address, identity, conn=conn,
+        )
+        if not completed:
+            _raise_contact_conflict(reason)
+        conn.execute(
+            update(password_resets_table)
+            .where(password_resets_table.c.personnummer == identity,
+                   password_resets_table.c.used_at.is_(None))
+            .values(used_at=func.now())
+        )
+        if row["status"] == "pending" and has_internal_activation(conn, identity):
+            queue_activation(conn, row["id"])
+    changed, _, reason = admin_update_user_account_by_hash(
+        identity, address, row["name"], conn=conn,
+    )
+    if not changed:
+        _raise_contact_conflict(reason)
+    log_admin_action(
+        str(admin), "E-postbyte bekräftat", "Kontoinnehavaren bekräftade ändringen.", conn=conn,
+        object_type="person", object_id=_audit_id(conn, identity, create=True),
+        actor_account_id=admin,
+    )
 
 
 def _raise_contact_conflict(reason: str | None) -> None:

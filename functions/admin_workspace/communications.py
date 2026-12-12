@@ -16,9 +16,7 @@ from functions.security import validate_csrf_token
 from scripts.send_expiry_reminders import (
     ReminderConfigurationError,
     ReminderJobResult,
-    ReminderPreview,
     ReminderSelectionChanged,
-    diagnose_expiry_reminder_certificate,
     preview_expiry_reminder_job,
     run_expiry_reminder_job,
 )
@@ -334,36 +332,22 @@ def _render_reminders(
     error: str | None = None,
     status_code: int = 200,
 ):
-    page = min(_positive_id(request.args.get("page")) or 1, 100000)
-    requested_id = request.args.get("certificate_id")
-    certificate_id = _positive_id(requested_id)
-    diagnostic = None
-    if requested_id is not None and certificate_id is None and error is None:
-        error = "Ange ett giltigt intygs-ID."
-        status_code = 400
+    preview: dict[str, Any]
     try:
-        preview = preview_expiry_reminder_job(
-            confirmation_key=_reminder_confirmation_key(),
-            page=page,
-        )
-        if certificate_id is not None:
-            diagnostic = diagnose_expiry_reminder_certificate(certificate_id)
+        selection = preview_expiry_reminder_job(confirmation_key=_reminder_confirmation_key())
+        preview = {
+            "reminder_months": selection.reminder_months,
+            "cutoff_date": selection.cutoff_date,
+            "candidate_certificates": selection.candidate_certificates,
+            "skipped_current_month": selection.skipped_current_month,
+            "skipped_duplicate_guard": selection.skipped_duplicate_guard,
+            "total_recipients": selection.total_recipients,
+            "confirmation": selection.confirmation,
+            "confirmed_recipients": len(selection.confirmation_recipients),
+            "manual_block_reason": selection.manual_block_reason,
+        }
     except ReminderConfigurationError:
-        preview = ReminderPreview(
-            enabled=True,
-            sending_enabled=False,
-            reminder_months=None,
-            cutoff_date=None,
-            candidate_certificates=0,
-            skipped_current_month=0,
-            skipped_duplicate_guard=0,
-            total_recipients=0,
-            recipients=(),
-            confirmation=None,
-            page=page,
-            page_size=30,
-            manual_block_reason="Påminnelsejobbets driftinställningar behöver rättas.",
-        )
+        preview = {"manual_block_reason": "Påminnelsejobbets driftinställningar behöver rättas."}
     return render_template(
         "admin_work_reminder.html",
         latest=latest_expiry_reminder_run(),
@@ -371,8 +355,6 @@ def _render_reminders(
         csrf_token=csrf_token(),
         format_time=local_admin_time,
         admin_section="admin_work.reminders",
-        certificate_id=certificate_id,
-        diagnostic=diagnostic,
         result=result,
         error=error,
     ), status_code
@@ -384,12 +366,20 @@ def _reminder_confirmation_key() -> bytes:
 
 @workspace.get("/admin/paminnelser")
 def reminders():
+    if "certificate_id" in request.args:
+        return render_template(
+            "admin_work_error.html", message="Åtgärden är inte längre tillgänglig."
+        ), 410
     return _render_reminders()
 
 
 @workspace.post("/admin/paminnelser/kor")
 def reminders_run():
     _require_post()
+    if "certificate_id" in request.args:
+        return render_template(
+            "admin_work_error.html", message="Åtgärden är inte längre tillgänglig."
+        ), 410
     try:
         result = run_expiry_reminder_job(
             expected_confirmation=request.form.get("confirmation", ""),

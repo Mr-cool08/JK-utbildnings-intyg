@@ -43,6 +43,7 @@
             <span class="supervisor-section-nav__count">{{ users | length }}</span>
         </a>
         <a href="#koppla-anvandare">Koppla användare</a>
+        <a href="{{ url_for('email_changes.owner_requests') }}">Bekräfta e-postbyte</a>
         {% if organization_link_requests %}
             <a href="#organization-link-requests">
                 <span>Förfrågningar</span>

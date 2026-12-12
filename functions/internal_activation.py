@@ -546,6 +546,8 @@ def has_valid_activation_token(token: str) -> bool:
 
 
 def activate_with_token(token: str, password: str) -> bool:
+    from services.account_email_changes import cancel
+
     password_hash = hash_password(password)
     try:
         with get_engine().begin() as conn:
@@ -559,6 +561,7 @@ def activate_with_token(token: str, password: str) -> bool:
             lock_private_account_writes(conn, emails=(row.email,))
             if not _retire_pending_activation(conn, row.id, invitation_id=row.invitation_id):
                 return False
+            cancel(conn, kind="pending", account_id=row.id)
             conn.execute(delete(pending_users_table).where(pending.id == row.id))
             created = conn.execute(
                 insert(users_table).values(

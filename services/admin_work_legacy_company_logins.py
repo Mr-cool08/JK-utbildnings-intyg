@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
+from contextlib import nullcontext
 from functools import cache
 from typing import Any
 
@@ -280,9 +281,10 @@ def _writable_login(
     conn: Connection,
     status: str,
     login_id: int,
-    version: str,
+    version: str | None,
     *,
     allow_legacy_membership: bool = False,
+    lock: bool = True,
 ) -> tuple[Row[Any], tuple[str, ...], dict[str, Any]]:
     current = _read_account(conn, status, login_id)
     if current is None:
@@ -290,16 +292,16 @@ def _writable_login(
     references = _administrative_login_references(conn, current)
     if not references:
         raise CompanyError("Den äldre e-postreferensen behöver utredas.", 409, "email")
-    matches = _account_rows(conn, references, lock=True)
+    matches = _account_rows(conn, references, lock=lock)
     row = next((candidate for candidate in matches[status] if candidate.id == login_id), None)
     if row is None:
         raise CompanyError("Inloggningen har ändrats. Ladda om sidan.", 409)
-    memberships = _memberships(conn, references, lock=True)
+    memberships = _memberships(conn, references, lock=lock)
     membership = _legacy_membership(memberships) if allow_legacy_membership else None
     if sum(map(len, matches.values())) != 1 or (memberships and membership is None):
         raise CompanyError("Inloggningens företagsidentitet behöver utredas.", 409, "email")
     detail = _detail(conn, status, row, references, conflicting=False, membership=membership)
-    if version != detail["version"]:
+    if version is not None and version != detail["version"]:
         raise CompanyError("Inloggningen eller dess äldre referenser har ändrats.", 409)
     return row, references, detail
 
@@ -323,11 +325,12 @@ def update_login(
     *,
     actor: int,
     version: str,
+    conn: Connection | None = None,
 ) -> None:
     name = _field(data, "name", "Kontaktperson", length=200)
     supplied_email = data.get("email", "").strip()
     address = _email(supplied_email) if supplied_email else None
-    with _write() as conn:
+    with nullcontext(conn) if conn is not None else _write() as conn:
         row, references, detail = _writable_login(
             conn, status, login_id, version, allow_legacy_membership=True
         )
@@ -416,6 +419,8 @@ def attach_login(
     company_version: str,
     reason: str,
 ) -> int:
+    from services.account_email_changes import cancel
+
     reason = _reason(reason)
     with _write() as conn:
         company = _lock_companies(conn, company_id)[company_id]
@@ -460,6 +465,7 @@ def attach_login(
             or selected.email_reference != row.email
         ):
             raise CompanyError("Företagets portalinloggning kunde inte verifieras.", 409)
+        cancel(conn, kind=f"legacy_{status}", account_id=login_id)
         _touch(conn, company_id)
         _event(
             conn,
@@ -476,8 +482,11 @@ def attach_login(
 
 
 def delete_login(status: str, login_id: int, *, actor: int, version: str) -> None:
+    from services.account_email_changes import cancel
+
     with _write() as conn:
         _, references, _ = _writable_login(conn, status, login_id, version)
+        cancel(conn, kind=f"legacy_{status}", account_id=login_id)
         # Utan företagsbindning bevaras organisationernas historiska handläggare.
         for field in _RELATED_FIELDS.values():
             conn.execute(

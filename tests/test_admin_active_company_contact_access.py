@@ -16,6 +16,7 @@ from functions.database import (
     users_table,
 )
 from functions.hashing import hash_password, hash_value
+from services import account_email_changes
 
 
 _ORG = "5569668337"
@@ -28,6 +29,18 @@ _PDF_CONTENT = b"%PDF-1.4 synthetic"
 @pytest.fixture(params=["empty_db", "admin_postgres"], ids=["sqlite", "postgresql"])
 def company_db(request):
     return request.getfixturevalue(request.param)
+
+
+@pytest.fixture
+def change_links(monkeypatch):
+    links = {}
+
+    def send(_address, token, *, owner):
+        links[owner] = token
+        return True
+
+    monkeypatch.setattr(account_email_changes, "_send", send)
+    return links
 
 
 def _seed_active_contact(engine, member, credential, *, relation=None):
@@ -82,10 +95,19 @@ def _company_login_action(company_id, login_id, action, **data):
     })
 
 
-def _company_contact_form(company_id, login_id, new_address):
-    return _company_login_action(
-        company_id, login_id, "login", name="Ny kontakt", email=new_address,
+def _company_contact_form(company_id, login_id, new_address, links):
+    response = _company_login_action(
+        company_id, login_id, "login_email", email=new_address,
     )
+    assert response.status_code == 303
+    recipient = app.test_client()
+    with app.app_context():
+        assert not account_email_changes.confirm_link(links[True])
+    new_path = f"/kontouppgifter/epostbyte/{links[False]}"
+    assert recipient.get(new_path).status_code == 200
+    with recipient.session_transaction() as session:
+        csrf = session["csrf_token"]
+    return recipient.post(new_path, data={"csrf_token": csrf})
 
 
 def _portal_login(password):
@@ -133,17 +155,17 @@ def _snapshot(engine):
 def _assert_updated_contact(engine, *, address, connection):
     with engine.connect() as conn:
         assert conn.execute(select(company_users_table.c.name, company_users_table.c.email)).one() == (
-            "Ny kontakt", address,
+            "Testkontakt", address,
         )
         assert conn.execute(
             select(supervisors_table.c.name, supervisors_table.c.email)
-        ).one() == ("Ny kontakt", address)
+        ).one() == ("Testkontakt", address)
         assert conn.scalars(select(supervisor_connections_table.c.supervisor_email)).all() == (
             [] if connection is None else [connection]
         )
 
 
-def test_active_contact_change_rejects_dormant_certificate_without_writes(company_db):
+def test_active_contact_change_rejects_dormant_certificate_without_writes(company_db, change_links):
     reference = hash_value(_OLD)
     company_id, login_id, password, pdf_url = _seed_active_contact(
         company_db, reference, _OLD, relation=reference,
@@ -151,30 +173,32 @@ def test_active_contact_change_rejects_dormant_certificate_without_writes(compan
     _assert_portal_login_denied(password, pdf_url)
     before = _snapshot(company_db)
 
-    response = _company_contact_form(company_id, login_id, _OLD)
+    response = _company_contact_form(company_id, login_id, _OLD, change_links)
 
     assert response.status_code == 409
-    assert "återaktivera" in response.get_data(as_text=True)
-    assert _snapshot(company_db) == before
+    assert "kunde inte ändras" in response.get_data(as_text=True)
+    assert _snapshot(company_db)[:-1] == before[:-1]
     _assert_portal_login_denied(password, pdf_url)
 
 
-def test_active_contact_repair_without_dormant_connection_keeps_access_unchanged(company_db):
+def test_active_contact_repair_without_dormant_connection_keeps_access_unchanged(
+    company_db, change_links,
+):
     company_id, login_id, password, pdf_url = _seed_active_contact(
         company_db, hash_value(_OLD), _OLD,
     )
     _assert_portal_login_denied(password, pdf_url)
 
-    response = _company_contact_form(company_id, login_id, _OLD)
+    response = _company_contact_form(company_id, login_id, _OLD, change_links)
 
-    assert response.status_code == 303
+    assert response.status_code == 200
     _assert_updated_contact(company_db, address=_OLD, connection=None)
     portal = _open_company_portal(password)
     assert _FILENAME not in _dashboard(portal)
     assert portal.get(pdf_url).status_code == 404
 
 
-def test_active_contact_address_change_preserves_normal_certificate_access(company_db):
+def test_active_contact_address_change_preserves_normal_certificate_access(company_db, change_links):
     company_id, login_id, password, pdf_url = _seed_active_contact(
         company_db, _OLD, _OLD, relation=_OLD,
     )
@@ -183,9 +207,9 @@ def test_active_contact_address_change_preserves_normal_certificate_access(compa
     download = portal.get(pdf_url)
     assert download.status_code == 200 and download.data == _PDF_CONTENT
 
-    response = _company_contact_form(company_id, login_id, _NEW)
+    response = _company_contact_form(company_id, login_id, _NEW, change_links)
 
-    assert response.status_code == 303
+    assert response.status_code == 200
     _assert_updated_contact(company_db, address=_NEW, connection=_NEW)
     portal = _open_company_portal(password)
     assert _FILENAME in _dashboard(portal)
@@ -193,9 +217,33 @@ def test_active_contact_address_change_preserves_normal_certificate_access(compa
     assert download.status_code == 200 and download.data == _PDF_CONTENT
 
 
+def test_company_address_change_accepts_reauthenticated_portal_owner(company_db, change_links):
+    company_id, login_id, password, pdf_url = _seed_active_contact(
+        company_db, _OLD, _OLD, relation=_OLD,
+    )
+    route = "/kontouppgifter/epostbyte"
+    assert _company_login_action(company_id, login_id, "login_email", email=_NEW).status_code == 303
+    portal = _open_company_portal(password)
+    page = portal.get(route)
+    assert page.status_code == 200 and _NEW in page.get_data(as_text=True)
+    operation = re.search(r'name="request_id" value="([0-9]+)"', page.get_data(as_text=True))
+    assert operation
+    with portal.session_transaction() as session:
+        csrf = session["csrf_token"]
+    assert portal.post(route, data={
+        "request_id": operation[1], "password": password, "csrf_token": csrf,
+    }).status_code == 200
+    _assert_updated_contact(company_db, address=_OLD, connection=_OLD)
+
+    with app.app_context():
+        assert account_email_changes.confirm_link(change_links[False])
+    _assert_updated_contact(company_db, address=_NEW, connection=_NEW)
+    assert _open_company_portal(password).get(pdf_url).status_code == 200
+
+
 @pytest.mark.parametrize("hashed_credential", [True, False], ids=["hash", "plaintext"])
 def test_active_contact_change_rejects_dormant_link_before_later_portal_change(
-    company_db, hashed_credential,
+    company_db, hashed_credential, change_links,
 ):
     reference = hash_value(_OLD)
     credential = reference if hashed_credential else _OLD
@@ -218,11 +266,11 @@ def test_active_contact_change_rejects_dormant_link_before_later_portal_change(
     assert _open_company_portal(preferred_password).get(pdf_url).status_code == 404
     before = _snapshot(company_db)
 
-    response = _company_contact_form(company_id, older_login, _OLD)
+    response = _company_contact_form(company_id, older_login, _OLD, change_links)
 
     assert response.status_code == 409
-    assert "återaktivera" in response.get_data(as_text=True)
-    assert _snapshot(company_db) == before
+    assert "kunde inte ändras" in response.get_data(as_text=True)
+    assert _snapshot(company_db)[:-1] == before[:-1]
     assert _open_company_portal(preferred_password).get(pdf_url).status_code == 404
 
     removed = _company_login_action(company_id, preferred_login, "delete_login", confirm="yes")

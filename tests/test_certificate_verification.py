@@ -25,5 +25,5 @@ def test_verify_certificate_caching_and_message(empty_db, monkeypatch):
             "/admin/api/intyg/verifiera",
             json={"personnummer": "19900101-1234", "csrf_token": "test-token"},
         )
-        assert response.status_code == 404
-        assert "inte verifierat" in response.get_data(as_text=True).lower()
+        assert response.status_code == 410
+        assert "verified" not in response.get_json()

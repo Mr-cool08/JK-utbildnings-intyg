@@ -200,6 +200,7 @@ class Recipient:
     username: str
     email: str
     personnummer: str = field(repr=False)
+    generation: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -625,7 +626,10 @@ def find_companies(conn: Connection, q: str, *, limit: int = 20) -> list[RowMapp
 
 
 def _recipient(row: RowMapping) -> Recipient:
-    return Recipient(row.id, row.kind, row.username, mask_email(row.email), row.personnummer)
+    return Recipient(
+        row.id, row.kind, row.username, mask_email(row.email), row.personnummer,
+        row.get("generation"),
+    )
 
 
 def _recipient_query(kind: str) -> Select:
@@ -643,8 +647,12 @@ def get_recipient(conn: Connection, kind: str, recipient_id: int) -> Recipient |
     table = _RECIPIENTS.get(kind)
     if table is None or not 1 <= recipient_id <= MAX_DATABASE_ID:
         return None
+    generation = table.c.password if kind == "active" else table.c.activation_generation
     row = (
-        conn.execute(_recipient_query(kind).where(table.c.id == recipient_id))
+        conn.execute(
+            _recipient_query(kind).add_columns(generation.label("generation"))
+            .where(table.c.id == recipient_id)
+        )
         .mappings()
         .one_or_none()
     )
@@ -663,15 +671,21 @@ def get_recipient_by_personnummer(conn: Connection, personnummer: str) -> Recipi
 
 
 def find_recipients(conn: Connection, q: str, *, limit: int = 20) -> list[Recipient]:
-    q = clean_search(q)
+    q = q.strip()
     if not q:
         return []
-    matches = union_all(
-        *(
-            _recipient_query(kind).where(_contains(conn, table.c.username, q))
-            for kind, table in _RECIPIENTS.items()
-        )
-    ).subquery()
+    if len(q) > 120 or not q.isprintable() or _SENSITIVE_SEARCH.search(q):
+        raise ValueError("Sök efter namn, e-post eller internt ID.")
+    account_id = int(q) if re.fullmatch(r"[1-9][0-9]{0,8}", q) else None
+    statements = []
+    for kind, table in _RECIPIENTS.items():
+        filters = [_contains(conn, table.c.username, q)]
+        if "@" in q:
+            filters.append(_contains(conn, table.c.email, q))
+        if account_id is not None:
+            filters.append(table.c.id == account_id)
+        statements.append(_recipient_query(kind).where(or_(*filters)))
+    matches = union_all(*statements).subquery()
     return [
         _recipient(row)
         for row in conn.execute(

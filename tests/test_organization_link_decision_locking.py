@@ -33,7 +33,7 @@ from functions.supervisors import (
     supervisor_activate_account,
     user_accept_link_request,
 )
-from admin_test_helpers import activate_private_test_account
+from admin_test_helpers import activate_private_test_account, decide_admin_link_for_test
 from services import admin_work_companies as companies
 from services import admin_work_people as people
 
@@ -264,9 +264,7 @@ def test_portal_refuses_stale_supervisor_after_login_removal(empty_db, decide):
     ) == (False, None, "invalid_supervisor")
 
     with empty_db.connect() as conn:
-        request = conn.execute(select(organization_link_requests_table)).one()
-        assert request.status == "pending"
-        assert request.handled_by_supervisor_email is None
+        assert conn.scalar(select(organization_link_requests_table.c.id)) is None
         assert conn.execute(select(supervisor_connections_table.c.id)).first() is None
         assert conn.execute(select(mail_deliveries_table.c.id)).first() is None
 
@@ -476,12 +474,7 @@ def test_postgres_portal_decision_waits_for_company_lock(
         assert conn.execute(select(mail_deliveries_table.c.id)).first() is None
         assert conn.execute(select(supervisors_table.c.id)).first() is None
         assert conn.execute(select(pending_users_table.c.id)).first() is not None
-        request = conn.execute(select(organization_link_requests_table)).first()
-        if remove_company:
-            assert request is None
-        else:
-            assert request is not None and request.status == "pending"
-            assert request.handled_by_supervisor_email is None
+        assert conn.scalar(select(organization_link_requests_table.c.id)) is None
 
 
 @pytest.mark.parametrize("operation", ("add", "move", "approve"))
@@ -502,6 +495,7 @@ def test_postgres_admin_grant_uses_deletion_account_lock_order(admin_postgres, o
         companies.change_connection(
             source["id"], operation="add", person_id=person_id, actor=1, reason="Prov",
         )
+        decide_admin_link_for_test(person_id, source["id"])
         source_connection, = companies.get_company(source["id"])["connections"]
         references.update((source_email, hash_value(source_email)))
 
@@ -540,8 +534,13 @@ def test_postgres_admin_grant_uses_deletion_account_lock_order(admin_postgres, o
 
         current = companies.get_company(company["id"])
         assert current is not None
-        connection, = current["connections"]
-        assert connection["user_id"] == person_id
+        if operation == "approve":
+            connection, = current["connections"]
+            assert connection["user_id"] == person_id
+        else:
+            proposal, = current["link_proposals"]
+            assert proposal["user_id"] == person_id
+            assert current["connections"] == []
         companies.delete_login(
             company["id"], login["id"], actor=1, version=current["logins"][0]["version"],
         )
@@ -587,6 +586,7 @@ def test_postgres_move_serializes_higher_priority_portal_activation(
     companies.change_connection(
         source["id"], operation="add", person_id=person_id, actor=1, reason="Syntetiskt prov",
     )
+    decide_admin_link_for_test(person_id, source["id"])
     source_connection, = companies.get_company(source["id"])["connections"]
     destination = companies.get_connection_destination(target["id"])
     assert destination["login_id"] == target["logins"][0]["id"]
@@ -637,11 +637,14 @@ def test_postgres_move_serializes_higher_priority_portal_activation(
         event.remove(admin_postgres, "after_cursor_execute", pause_after_first_pending_lock)
 
     assert companies.get_connection_destination(target["id"])["login_id"] == higher_login_id
+    if not activation_first:
+        with pytest.raises(companies.CompanyError, match="inloggningen som företaget använder"):
+            decide_admin_link_for_test(person_id, target["id"])
     with admin_postgres.connect() as conn:
         links = supervisor_connections_table.c
         assert conn.scalars(select(links.supervisor_email).where(
             links.user_personnummer == person_hash,
-        )).all() == [source_address if activation_first else ADDRESS]
+        )).all() == [source_address]
 
 
 # Copyright (c) Liam Suorsa and Mika Suorsa

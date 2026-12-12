@@ -2,7 +2,13 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 
-from functions.database import admin_accounts_table, get_engine, pending_users_table
+from functions.database import (
+    admin_accounts_table,
+    admin_company_link_proposals_table,
+    get_engine,
+    pending_users_table,
+    users_table,
+)
 from functions.hashing import hash_password
 from functions.users import user_create_user
 
@@ -44,6 +50,38 @@ def sign_in_admin(client, username="testadmin", csrf_token="test-token"):
         if csrf_token is not None:
             session["csrf_token"] = csrf_token
     return account_id
+
+
+def sign_in_private_session(client, identity, *, personnummer=None):
+    from app import _private_session_proof
+    from functions.users import get_private_session_credential
+
+    credential = get_private_session_credential(identity)
+    assert credential is not None
+    with client.application.app_context():
+        proof = _private_session_proof(credential)
+    with client.session_transaction() as state:
+        state.update(
+            user_logged_in=True, personnummer=identity, username=credential.name,
+            private_proof=proof,
+        )
+        if personnummer is not None:
+            state["personnummer_raw"] = personnummer
+
+
+def decide_admin_link_for_test(person_id, company_id, *, approve=True):
+    from services.admin_work_companies import decide_link_proposal
+
+    proposals = admin_company_link_proposals_table.c
+    with get_engine().connect() as conn:
+        person = conn.execute(select(users_table).where(users_table.c.id == person_id)).one()
+        proposal_id = conn.execute(select(proposals.id).where(
+            proposals.person_id == person_id, proposals.company_id == company_id,
+        )).scalar_one()
+    decide_link_proposal(
+        person.personnummer, proposal_id, approve=approve,
+        expected_account_id=person_id, expected_password_hash=person.password,
+    )
 
 
 # Copyright (c) Liam Suorsa and Mika Suorsa

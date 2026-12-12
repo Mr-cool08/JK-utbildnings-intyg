@@ -103,7 +103,7 @@ def test_admin_upload_logging_masks_sensitive_data(empty_db, caplog):
             lookup = client.post("/admin/konton/personnummer", data={
                 "personnummer": personnummer, "csrf_token": "test-token",
             })
-            assert lookup.status_code == 303
+            assert lookup.status_code == 410
             upload = "/admin/intyg/ladda-upp"
             owner = {"owner_kind": "active", "owner_id": owner_id}
             page = client.get(upload, query_string=owner)

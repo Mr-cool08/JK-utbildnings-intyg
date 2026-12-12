@@ -4,8 +4,9 @@ from urllib.parse import urlsplit
 import pytest
 from sqlalchemy import select, update
 
-from functions import outbound_mail, pending_users_table, user_pdfs_table, users_table
-from functions.admin_workspace import certificates
+import app
+from functions import admin_create_user, outbound_mail, pending_users_table, user_pdfs_table, users_table
+from functions.admin_workspace.communications import public_mail_url
 from functions.emails import service as email_service
 from test_admin_work_certificates import PDF_CONTENT, _FormInputs, _logged_in_admin
 from test_admin_work_certificates import _post_upload, _upload_form
@@ -16,31 +17,26 @@ PERSONNUMMER = "19900101-1239"
 PERSON_NAME = "Väntande testkonto"
 
 
-def _upload_for_new_account(client, db):
-    form = {
-        **_upload_form(client),
-        "username": PERSON_NAME,
-        "email": EMAIL,
-        "personnummer": PERSONNUMMER,
-    }
+def _seed_pending_activation(client, db, *, queued_only=False):
+    assert admin_create_user(EMAIL, PERSON_NAME, PERSONNUMMER)
+    with db.connect() as conn:
+        account = conn.execute(select(pending_users_table)).one()
+    form = _upload_form(client, owner_id=account.id, kind="pending")
     response = _post_upload(client, form, [(PDF_CONTENT, "aktiveringsintyg.pdf")])
     assert response.status_code == 200
     assert "Filen sparades." in response.get_data(as_text=True)
     with db.connect() as conn:
-        account = conn.execute(select(pending_users_table)).one()
         certificate_owner = conn.execute(select(user_pdfs_table.c.personnummer)).scalar_one()
     assert account.email == EMAIL
     assert certificate_owner == account.personnummer
+    with app.app.test_request_context():
+        with db.begin() as conn:
+            job_id = outbound_mail.queue_account_mail(
+                conn, "private_activation", account.id, request_key="aldre-intygsaktivering",
+            )
+        if not queued_only:
+            outbound_mail.dispatch_mail(job_id, public_mail_url)
     return account.id
-
-
-def _upload_with_dispatch_interrupted(client, db, monkeypatch):
-    # Model a process stopping after the upload transaction committed the mail job.
-    with monkeypatch.context() as interrupted:
-        interrupted.setattr(
-            certificates, "_dispatch_activation_mail", lambda _job_id: ("", ""),
-        )
-        return _upload_for_new_account(client, db)
 
 
 def _activation_job(db, account_id):
@@ -86,10 +82,7 @@ def test_person_activation_preserves_existing_certificate_delivery(empty_db, mon
     monkeypatch.setenv("DISABLE_EMAILS", "false")
     monkeypatch.setattr(email_service, "send_creation_email", fake_send)
     client = _logged_in_admin()
-    if outcome == "running":
-        account_id = _upload_with_dispatch_interrupted(client, empty_db, monkeypatch)
-    else:
-        account_id = _upload_for_new_account(client, empty_db)
+    account_id = _seed_pending_activation(client, empty_db, queued_only=outcome == "running")
 
     job = _activation_job(empty_db, account_id)
     if outcome in {"running", "failed-at-cap"}:
@@ -127,7 +120,7 @@ def test_older_uncertain_activation_blocks_a_later_queued_duplicate(empty_db, mo
     monkeypatch.setenv("DISABLE_EMAILS", "false")
     monkeypatch.setattr(email_service, "send_creation_email", fake_send)
     client = _logged_in_admin()
-    account_id = _upload_for_new_account(client, empty_db)
+    account_id = _seed_pending_activation(client, empty_db)
     original = _activation_job(empty_db, account_id)
     assert (original.state, original.attempts) == ("uncertain", 1)
 
@@ -160,7 +153,7 @@ def test_person_activation_sends_existing_queued_certificate_delivery_once(empty
     monkeypatch.setenv("DISABLE_EMAILS", "false")
     monkeypatch.setattr(email_service, "send_creation_email", fake_send)
     client = _logged_in_admin()
-    account_id = _upload_with_dispatch_interrupted(client, empty_db, monkeypatch)
+    account_id = _seed_pending_activation(client, empty_db, queued_only=True)
     queued = _activation_job(empty_db, account_id)
     assert (queued.state, queued.attempts) == ("queued", 0)
     assert sent == []

@@ -17,6 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql import ColumnElement
 
 from functions.database import (
+    admin_company_link_proposals_table,
     companies_table,
     company_users_table,
     pending_supervisors_table,
@@ -351,6 +352,7 @@ def supervisor_activate_account(
 ) -> bool:
     # Flytta den väntande inloggningen efter att länken har kontrollerats under skrivlåset.
     from functions.outbound_mail import sqlite_company_application_mail_running
+    from services.account_email_changes import cancel_pending_supervisor
 
     if not password or len(password) < 8:
         raise ValueError("Lösenordet måste vara minst 8 tecken.")
@@ -397,6 +399,7 @@ def supervisor_activate_account(
             )
             if consumed.rowcount != 1:
                 return False
+            cancel_pending_supervisor(conn, row.id)
             conn.execute(
                 insert(supervisors_table).values(
                     email=row.email,
@@ -845,6 +848,16 @@ def supervisor_has_access(
     )
 
 
+def remove_connection_rows(conn: Connection, *conditions: ColumnElement[bool]) -> bool:
+    links = supervisor_connections_table
+    removed = conn.scalars(delete(links).where(*conditions).returning(links.c.id)).all()
+    if not removed:
+        return False
+    proposals = admin_company_link_proposals_table
+    conn.execute(delete(proposals).where(proposals.c.source_connection_id.in_(removed)))
+    return True
+
+
 def supervisor_remove_connection(
     supervisor_email_hash: str,
     personnummer_hash: str,
@@ -903,12 +916,7 @@ def supervisor_remove_connection(
         )
         if authorized_link is None:
             return False
-        result = conn.execute(
-            delete(supervisor_connections_table).where(
-                linked_person, links.supervisor_email.in_(aliases)
-            )
-        )
-    return result.rowcount > 0
+        return remove_connection_rows(conn, linked_person, links.supervisor_email.in_(aliases))
 
 
 def list_user_supervisor_connections(personnummer_hash: str) -> List[Dict[str, Any]]:
@@ -1091,6 +1099,7 @@ def _list_person_company_links(
             if target is not None and company is not None and approval_scope is not None:
                 item["approval_company_id"], item["approval_login_id"] = target
                 item["supervisor_name"] = company.name
+                item["orgnr"] = company.orgnr
                 if sign_approval is not None:
                     identity = _company_link_approval_identity(approval_scope, company.orgnr)
                     if identity is not None:
@@ -1177,13 +1186,9 @@ def _remove_person_connection(
         )
         aliases = scope[1].references if scope is not None else (reference,)
         links = supervisor_connections_table.c
-        result = conn.execute(
-            delete(supervisor_connections_table).where(
-                links.supervisor_email.in_(aliases),
-                links.user_personnummer == personnummer_hash,
-            )
+        return remove_connection_rows(
+            conn, links.supervisor_email.in_(aliases), links.user_personnummer == personnummer_hash,
         )
-    return result.rowcount > 0
 
 
 def list_user_link_requests(
@@ -1289,6 +1294,11 @@ def create_supervisor_link_request(
             )
         ).first()
         if existing_request:
+            return False, "already_requested"
+        proposals = admin_company_link_proposals_table.c
+        if access.owner and conn.scalar(select(proposals.id).where(
+            proposals.company_id == access.owner[0], proposals.person_id == user_row.id,
+        )) is not None:
             return False, "already_requested"
 
         conn.execute(

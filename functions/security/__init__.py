@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hmac
+import os
 import secrets
 from typing import Any
 
@@ -9,6 +10,15 @@ from flask import request, session
 
 
 CSRF_SESSION_KEY = "csrf_token"
+
+
+def admin_record_version(scope: str, *values: object) -> str:
+    # Versionsvärden får inte kunna användas för att testa gissade personnummer.
+    key = os.environ.get("secret_key")
+    if not key:
+        raise RuntimeError("Sessionsnyckeln saknas.")
+    payload = repr(("admin-record-version", scope, values)).encode()
+    return hmac.digest(key.encode(), payload, "sha256").hex()
 
 
 def ensure_csrf_token() -> str:

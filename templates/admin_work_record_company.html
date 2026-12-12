@@ -52,7 +52,7 @@
     {% endif %}
     {% endif %}
     {% for login in item.logins %}
-    {% set current = failed_action in ['login', 'activation', 'reset', 'delete_login'] and form.get('login_id') == login.id|string %}
+    {% set current = failed_action in ['login', 'login_email', 'activation', 'reset', 'delete_login'] and form.get('login_id') == login.id|string %}
     <details class="record-disclosure"{% if current or item.logins|length == 1 %} open{% endif %}>
         <summary>{{ login.name or 'Kontaktperson saknas' }} · {{ company_statuses.get(login.status, 'Okänd status') }}{% if login.portal_selected %} · {{ 'Portalinloggning' if login.portal_verified else 'Portalinloggning med identitetskonflikt' }}{% elif login.status == 'active' %} · Historisk inloggning{% endif %}</summary>
         <dl class="facts">
@@ -70,9 +70,16 @@
             <input type="hidden" name="login_id" value="{{ login.id }}">
             <input type="hidden" name="version" value="{{ form.get('version') if current and failed_action == 'login' else login.version }}">
             {{ field('name__login' ~ login.id, 'Kontaktperson för inloggningen', form.get('name') if current and failed_action == 'login' else login.name, required=true, maximum=200, invalid=current and error_field == 'name') }}
-            {{ field('email__login' ~ login.id, 'E-postadress för inloggningen', form.get('email') if current and failed_action == 'login' else login.email, type='email', required=true, maximum=254, invalid=current and error_field == 'email') }}
-            {% if login.legacy_email %}<p>Ange adressen som matchar den befintliga referensen. Identiteten kontrolleras när du sparar.</p>{% endif %}
-            <button type="submit" class="button secondary">Spara inloggningsuppgifter</button>
+            <button type="submit" class="button secondary">Spara namn</button>
+        </form>
+        <form class="form-stack" method="post">
+            {{ csrf(record_csrf) }}
+            <input type="hidden" name="action" value="login_email">
+            <input type="hidden" name="login_id" value="{{ login.id }}">
+            <input type="hidden" name="version" value="{{ form.get('version') if current and failed_action == 'login_email' else login.version }}">
+            {{ field('email__login' ~ login.id, 'Ny e-postadress för inloggningen', form.get('email') if current and failed_action == 'login_email' else '', type='email', required=true, maximum=254, invalid=current and error_field == 'email') }}
+            {% if login.legacy_email %}<p>Ange e-postadressen som matchar den äldre referensen.</p>{% else %}<p>Kontoinnehavaren godkänner bytet. Den nya adressen måste också bekräftas.</p>{% endif %}
+            <button type="submit" class="button secondary">Starta e-postbyte</button>
         </form>
         {% if login.email and login.status in ['active', 'pending'] %}
         {% set activate = login.status == 'pending' %}
@@ -88,7 +95,10 @@
         {% endif %}
         <details class="record-disclosure"{% if current and failed_action == 'delete_login' %} open{% endif %}>
             <summary>Ta bort den här inloggningen</summary>
-            <p>Inloggningen och dess kopplingar tas bort. Personernas privatkonton och intyg finns kvar. Andra inloggningar för företaget påverkas enligt sina egna kopplingar.</p>
+            <p>Inloggningen och dess kopplingar, förfrågningar och väntande förslag tas bort. Personernas privatkonton och intyg finns kvar.</p>
+            {% if login.portal_selected or item.login_count == 1 %}
+            <p>Även väntande kopplingsförfrågningar från privatkonton till företaget avslutas. En ny portalinloggning behöver ett nytt godkännande.</p>
+            {% endif %}
             {% if login.portal_selected and item.logins|selectattr('status', 'equalto', 'active')|list|length > 1 %}
             <p>En annan aktiv inloggning kan därefter användas i portalen med åtkomst från sina egna kopplingar.</p>
             {% endif %}
@@ -157,9 +167,9 @@
         {% if people_page * page_size < item.connection_total %}<a href="{{ url_for('admin_work.company_detail', company_id=item.id, people_page=people_page+1, requests_page=requests_page, _anchor='kopplingar', **state) }}">Nästa</a>{% endif %}
     </nav>
     {% endif %}
-    {% if item.portal_verified %}
+    {% if item.portal_verified and state.get('person_kind') != 'pending' %}
     <details class="record-disclosure"{% if failed_action == 'add' or person_lookup_attempted %} open{% endif %}>
-        <summary>Lägg till koppling som administrativ rättning</summary>
+        <summary>Föreslå en ny koppling</summary>
         <form class="form-stack" method="get" action="{{ url_for('admin_work.company_detail', company_id=item.id, _anchor='kopplingar') }}">
             {% for key, value in state.items() if key != 'person' %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}
             {% if people_page > 1 %}<input type="hidden" name="people_page" value="{{ people_page }}">{% endif %}
@@ -172,7 +182,7 @@
         {% endif %}
         {% if link_person %}
         {% set submitted = failed_action == 'add' and form.get('person_id') == link_person.id|string and form.get('person_version') == link_person.version %}
-        <p>Åtkomsten ges direkt. Ange den dokumenterade grunden för rättningen.</p>
+        <p>Privatkontots innehavare får förslaget i sin översikt och godkänner åtkomsten där.</p>
         <form class="form-stack" method="post" data-track-changes>
             {{ csrf(record_csrf) }}
             <input type="hidden" name="action" value="add">
@@ -181,16 +191,44 @@
             <input type="hidden" name="person_version" value="{{ link_person.version }}">
             <input type="hidden" name="target_login_id" value="{{ portal_login.id }}">
             <input type="hidden" name="target_login_version" value="{{ portal_login.version }}">
-            <p>Portalinloggning som får åtkomst <strong>{{ portal_login.name }}</strong> · ID {{ portal_login.id }}</p>
+            <p>Mottagande portalinloggning <strong>{{ portal_login.name }}</strong> · ID {{ portal_login.id }}</p>
             {{ field('reason__add', 'Motivering', form.get('reason') if submitted else '', type='textarea', required=true, maximum=1000) }}
-            {{ confirm('Jag vill ge portalinloggningen åtkomst till alla intyg som hör till privatkontot.') }}
-            <button type="submit" class="button secondary">Lägg till koppling</button>
+            {{ confirm('Jag vill be privatkontots innehavare godkänna kopplingen.') }}
+            <button type="submit" class="button secondary">Skicka kopplingsförslag</button>
         </form>
         {% endif %}
     </details>
+    {% elif state.get('person_kind') == 'pending' %}<p>Nya kopplingar kan föreslås när privatkontot har aktiverats.</p>
     {% elif portal_login %}<p>Utred portalinloggningens identitet innan du lägger till åtkomst.</p>
     {% else %}<p>Aktivera företagets portalinloggning för att kunna lägga till åtkomst.</p>{% endif %}
 </section>
+
+{% if item.link_proposals %}
+<section class="panel" id="kopplingsforslag" aria-labelledby="company-proposals-heading">
+    <h2 id="company-proposals-heading">Kopplingsförslag som väntar på kontoinnehavaren</h2>
+    <ul class="event-list">
+        {% for proposal in item.link_proposals %}
+        <li>
+            <p>
+                <strong>{{ person_link(proposal) }}</strong> · {{ proposal.company_name }}
+                {% if proposal.source_company_name %}· Flytt från {{ proposal.source_company_name }}{% endif %}
+                · {{ record_time(proposal.created_at) }}
+            </p>
+            <details class="record-disclosure">
+                <summary>Återkalla förslaget</summary>
+                <form class="form-stack" method="post">
+                    {{ csrf(record_csrf) }}
+                    <input type="hidden" name="action" value="withdraw_proposal">
+                    <input type="hidden" name="proposal_id" value="{{ proposal.id }}">
+                    {{ confirm('Jag vill återkalla kopplingsförslaget.') }}
+                    <button class="button secondary" type="submit">Återkalla förslag</button>
+                </form>
+            </details>
+        </li>
+        {% endfor %}
+    </ul>
+</section>
+{% endif %}
 
 <section class="panel" id="forfragningar" aria-labelledby="company-requests-heading">
     <h2 id="company-requests-heading">Kopplingsärenden ({{ item.request_total }})</h2>
@@ -209,13 +247,17 @@
                     <input type="hidden" name="request_id" value="{{ link_request.id }}">
                     <input type="hidden" name="request_version" value="{{ link_request.request_version }}">
                     <input type="hidden" name="source" value="{{ link_request.source }}">
-                    {% set can_approve = item.portal_verified and (link_request.source == 'person' or link_request.login_id == portal_login.id) %}
+                    {% set can_approve = item.portal_verified and (link_request.source == 'person' or (link_request.user_id and not link_request.pending_id and link_request.login_id == portal_login.id)) %}
                     {% if can_approve %}
                     <input type="hidden" name="login_id" value="{{ portal_login.id }}">
                     <input type="hidden" name="target_login_version" value="{{ portal_login.version }}">
-                    <p>Vid godkännande får <strong>{{ portal_login.name }}</strong> åtkomst till alla intyg som hör till privatkontot.</p>
+                    {% if link_request.source == 'company' %}
+                    <p>Privatkontots innehavare behöver godkänna åtkomst för <strong>{{ portal_login.name }}</strong>.</p>
                     {% else %}
-                    <p>Godkännande kräver en aktuell portalinloggning som hör till förfrågan.</p>
+                    <p>Kontoinnehavaren har valt företaget. Vid godkännande får <strong>{{ portal_login.name }}</strong> åtkomst till kontots intyg.</p>
+                    {% endif %}
+                    {% else %}
+                    <p>Kontrollera privatkontot och den portalinloggning som hör till förfrågan före godkännande.</p>
                     {% endif %}
                     {{ field('reason__' ~ link_request.source ~ link_request.id, 'Motivering', form.get('reason') if submitted else '', type='textarea', required=true, maximum=1000) }}
                     {{ confirm('Jag har granskat förfrågan och vill spara mitt beslut.') }}
@@ -243,13 +285,12 @@
         <ul class="event-list">
             {% for event in item.link_history %}
             <li>
-                <strong>{{ link_actions.get(event.action, event.action) }}</strong> · Administratör {{ event.actor_id }} · {{ record_time(event.created_at) }}
+                <strong>{{ link_actions.get(event.action, event.action) }}</strong> · {% if event.source == 'proposal' and event.action.startswith('Privatkontot') %}Ärendet startades av administratör{% else %}Administratör{% endif %} {{ event.actor_id }} · {{ record_time(event.created_at) }}
                 {% if event.source in ['standalone_active', 'standalone_pending'] %}
                 {% set was_active = event.source == 'standalone_active' %}
                 {% set source_audit = related_url('admin_work.audit', typ='company_login_active' if was_active else 'company_login_pending', post=event.login_id) %}
                 <p>Fristående inloggning · Internt ID {{ event.login_id }} · {{ 'Aktiv' if was_active else 'Väntar på aktivering' }}{% if source_audit %} · <a href="{{ source_audit }}">Visa inloggningens historik</a>{% endif %}</p>
                 {% endif %}
-                {% if event.reason %}<p class="admin-note-body">{{ event.reason }}</p>{% endif %}
             </li>
             {% endfor %}
         </ul>
@@ -264,7 +305,7 @@
     <h2 id="company-delete-heading">Ta bort företag</h2>
     <details class="record-disclosure"{% if failed_action == 'delete' %} open{% endif %}>
         <summary>Visa vad som tas bort</summary>
-        <p>{{ item.login_count }} inloggningar, {{ item.connection_total }} registrerade kopplingar och företagets väntande kopplingsförfrågningar berörs. Företagets åtkomst upphör. Personernas privatkonton och intyg finns kvar.</p>
+        <p>Företagets inloggningar, kopplingar och väntande förfrågningar tas bort. Företagets åtkomst upphör. Personernas privatkonton och intyg finns kvar.</p>
         <form class="form-stack" method="post">
             {{ csrf(record_csrf) }}
             <input type="hidden" name="action" value="delete">

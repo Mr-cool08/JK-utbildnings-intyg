@@ -2,31 +2,6 @@
     const root = document.querySelector('.work-cert');
     if (!root) return;
 
-    const selection = root.querySelector('[data-cert-selection]');
-    if (selection) {
-        const selectAll = selection.querySelector('[data-cert-select-all]');
-        const entries = Array.from(selection.querySelectorAll('[data-cert-entry]'));
-        const count = selection.querySelector('[data-cert-selection-count]');
-        const actions = selection.querySelectorAll('[data-cert-selection-action]');
-
-        const synchronizeSelection = () => {
-            const selectedCount = entries.filter(entry => entry.checked).length;
-            selectAll.checked = selectedCount === entries.length && selectedCount > 0;
-            selectAll.indeterminate = selectedCount > 0 && selectedCount < entries.length;
-            count.textContent = `${selectedCount} markerade på den här sidan`;
-            actions.forEach(action => { action.disabled = selectedCount === 0; });
-        };
-
-        selectAll.hidden = false;
-        selectAll.addEventListener('change', () => {
-            entries.forEach(entry => { entry.checked = selectAll.checked; });
-            synchronizeSelection();
-        });
-        entries.forEach(entry => entry.addEventListener('change', synchronizeSelection));
-        window.addEventListener('pageshow', synchronizeSelection);
-        synchronizeSelection();
-    }
-
     const upload = root.querySelector('[data-cert-upload]');
     if (upload) {
         const rows = upload.querySelector('[data-cert-upload-rows]');

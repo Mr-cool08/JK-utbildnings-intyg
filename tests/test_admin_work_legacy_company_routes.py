@@ -9,6 +9,7 @@ from app import app
 from functions.database import companies_table, company_users_table, supervisors_table
 from functions.hashing import hash_password, hash_value
 from functions.supervisors import get_supervisor_login_details_for_orgnr, verify_supervisor_credentials
+from services import account_email_changes
 
 
 _LIST = "/admin/foretag/aldre-inloggningar"
@@ -27,7 +28,17 @@ def _hidden(response, name):
 
 
 @pytest.mark.parametrize("stale_target", [False, True])
-def test_admin_legacy_login_requires_verified_address_and_confirmed_company(empty_db, stale_target):
+def test_admin_legacy_login_requires_verified_address_and_confirmed_company(
+    empty_db, stale_target, monkeypatch,
+):
+    links = {}
+
+    def send(address, token, *, owner):
+        assert address == _ADDRESS
+        links[owner] = token
+        return True
+
+    monkeypatch.setattr(account_email_changes, "_send", send)
     with empty_db.begin() as conn:
         company_id = conn.execute(companies_table.insert().values(
             name="Exempelföretaget", orgnr=_ORGNR,
@@ -43,14 +54,18 @@ def test_admin_legacy_login_requires_verified_address_and_confirmed_company(empt
     assert f'href="{url}"' in client.get(_LIST).get_data(as_text=True)
     initial = client.get(url)
     assert initial.status_code == 200
-    assert "Komplettera verifierad e-postadress" in initial.get_data(as_text=True)
+    assert "Komplettera e-postadress" in initial.get_data(as_text=True)
     assert hash_value(_ADDRESS) not in initial.get_data(as_text=True)
     contact = {
-        **_CSRF, "action": "contact", "version": _hidden(initial, "version"),
-        "name": "Äldre kontaktperson", "email": _ADDRESS,
+        **_CSRF, "action": "email", "version": _hidden(initial, "version"),
+        "email": _ADDRESS,
     }
     assert client.post(url, data={**contact, "email": "annan@example.test"}).status_code == 409
     assert client.post(url, data=contact).status_code == 303
+    assert get_supervisor_login_details_for_orgnr(_ORGNR) is None
+    with app.app_context():
+        assert not account_email_changes.confirm_link(links[True])
+        assert account_email_changes.confirm_link(links[False])
 
     version = _hidden(client.get(url), "version")
     assert client.post(url, data={

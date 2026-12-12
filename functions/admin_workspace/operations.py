@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 from base64 import urlsafe_b64encode
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import hmac
-import re
 import shutil
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -14,23 +13,22 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from functions.database import (
     admin_audit_log_table, admin_saved_views_table, application_requests_table,
     certificate_imports_table, certificate_import_operations_table, companies_table,
-    get_engine, pending_users_table, user_pdfs_table, users_table,
+    get_engine, pending_users_table, users_table,
 )
-from functions.hashing import _hash_personnummer
+from functions.hashing import _is_valid_hash
 from functions.internal_activation import internal_activations_table
 from functions.outbound_mail import mail_problem_count_query
 from functions.reminder_tracking import latest_expiry_reminder_run
 from services.admin_work_companies import missing_billing_count_query
+from services.admin_work_people import query_is_personnummer
 
-from .core import actor_id, admin_timezone, csrf_token, current_admin, workspace
+from .core import actor_id, csrf_token, current_admin, workspace
 
 
 _PAGE_SIZE = 30
-_PERSON_SEARCH = re.compile(r"(?:[0-9]{6}|[0-9]{8})[+\- ]?[0-9]{4}\Z")
 VIEWS = {
     "ansokningar": ("Obehandlade företagsansökningar", "admin_applications", {"status": "pending", "account_type": "foretagskonto"}),
     "aktivering": ("Konton som väntar på aktivering", "admin_accounts", {"status": "pending"}),
-    "utgang": ("Intyg som går ut inom 30 dagar", "admin_certificates", {"status": "snart"}),
     "epost": ("Misslyckade utskick", "admin_work.mail_history", {"failed": "1"}),
     "faktura": ("Saknade fakturauppgifter", "admin_invoicing", {"missing": "yes"}),
 }
@@ -39,19 +37,23 @@ VIEWS = {
 def _saved() -> set[str]:
     views = admin_saved_views_table.c
     with get_engine().connect() as conn:
-        return set(conn.scalars(select(views.preset).where(views.account_id == actor_id())))
+        return set(conn.scalars(select(views.preset).where(
+            views.account_id == actor_id(), views.preset.in_(VIEWS)
+        )))
+
+
+def _visible_audit_entry():
+    log = admin_audit_log_table.c
+    return or_(log.object_type.is_(None), log.object_type != "intyg")
 
 
 def home():
     pending = application_requests_table.c
-    docs = user_pdfs_table.c
-    today = datetime.now(admin_timezone()).date()
     counts = {
         "ansokningar": select(func.count()).where(
             pending.status == "pending", pending.account_type == "foretagskonto",
         ),
         "aktivering": select(func.count()).select_from(pending_users_table),
-        "utgang": select(func.count()).where(docs.expires_on.between(today, today + timedelta(days=30))),
         "epost": mail_problem_count_query(),
         "faktura": missing_billing_count_query(),
     }
@@ -61,6 +63,7 @@ def home():
             query.scalar_subquery().label(key) for key, query in counts.items()
         ))).mappings().one()
         recent = conn.execute(select(audit.admin, audit.action, audit.result, audit.created_at)
+                              .where(_visible_audit_entry())
                               .order_by(audit.created_at.desc(), audit.id.desc()).limit(8)).mappings().all()
     return render_template(
         "admin_work_home.html", counts=summary, recent=recent, views=VIEWS, saved=_saved(),
@@ -104,8 +107,10 @@ def _search_cipher() -> Fernet:
 
 
 def _search_objects(term: str, reference: str):
-    exact = bool(_PERSON_SEARCH.fullmatch(term))
-    identity = _hash_personnummer(term) if exact else None
+    if query_is_personnummer(term) or _is_valid_hash(term):
+        return render_template(
+            "admin_work_search.html", error="Sök efter namn, e-post eller internt ID.",
+        ), 400
     return_reference = reference or None
 
     def person_link(person_id: int, status: str) -> str:
@@ -123,19 +128,20 @@ def _search_objects(term: str, reference: str):
         ),
     ):
         person = table.c
-        account_filter = person.personnummer == identity if exact else or_(
+        account_filters = [
             person.username.icontains(term, autoescape=True),
-            person.email.icontains(term, autoescape=True),
-        )
+            person.email.contains("@") & person.email.icontains(term, autoescape=True),
+        ]
+        if term.isascii() and term.isdecimal() and len(term) <= 9:
+            account_filters.append(person.id == int(term))
         accts.append((
             label,
-            select(person.id, person.username.label("label")).where(account_filter)
+            select(person.id, person.username.label("label")).where(or_(*account_filters))
             .order_by(person.username, person.id),
             build_link,
         ))
     company = companies_table.c
     application = application_requests_table.c
-    pdf = user_pdfs_table.c
     orgnr = term.replace("-", "").replace(" ", "")
     queries = [
         *accts,
@@ -154,21 +160,11 @@ def _search_objects(term: str, reference: str):
             select(application.id, application.name.label("label")).where(or_(
                 application.orgnr_normalized == orgnr,
                 application.name.icontains(term, autoescape=True),
-                application.email.icontains(term, autoescape=True),
+                application.email.contains("@") & application.email.icontains(term, autoescape=True),
                 application.company_name.icontains(term, autoescape=True),
             )).order_by(application.id.desc()),
             lambda application_id: url_for(
                 "admin_work.application_detail", application_id=application_id,
-                sokretur=return_reference, _external=False,
-            ),
-        ),
-        (
-            "Intyg",
-            select(pdf.id, pdf.filename.label("label")).where(
-                pdf.filename.icontains(term, autoescape=True),
-            ).order_by(pdf.id.desc()),
-            lambda pdf_id: url_for(
-                "admin_work.certificate_detail", pdf_id=pdf_id,
                 sokretur=return_reference, _external=False,
             ),
         ),
@@ -182,7 +178,7 @@ def _search_objects(term: str, reference: str):
                     (matched["label"], build_link(matched["id"])) for matched in matches
                 ]))
     return render_template(
-        "admin_work_search.html", groups=groups, term="" if exact else term, searched=True,
+        "admin_work_search.html", groups=groups, term=term, searched=True,
     )
 
 
@@ -190,11 +186,12 @@ def _search_objects(term: str, reference: str):
 def search():
     if request.method == "POST":
         term = request.form.get("q", "").strip()
-        if not 2 <= len(term) <= 120 or not term.isprintable():
+        is_id = term.isascii() and term.isdecimal()
+        if not (len(term) >= 2 or is_id) or len(term) > 120 or not term.isprintable():
             return render_template(
                 "admin_work_search.html", error="Ange en söktext på mellan 2 och 120 tecken.",
             ), 400
-        if _PERSON_SEARCH.fullmatch(term):
+        if query_is_personnummer(term) or _is_valid_hash(term):
             return _search_objects(term, "")
         reference = _search_cipher().encrypt(term.encode()).decode("ascii")
         return redirect(url_for("admin_work.search", lista=reference), code=303)
@@ -217,9 +214,9 @@ def audit():
     object_id = request.args.get("post", type=int)
     kind = request.args.get("typ", "")[:40]
     query = select(
-        log.id, log.admin_id, log.admin, log.action, log.details, log.created_at,
+        log.id, log.admin_id, log.admin, log.action, log.created_at,
         log.object_type, log.object_id, log.result,
-    )
+    ).where(_visible_audit_entry())
     if actor is not None:
         query = query.where(log.admin_id == actor)
     if object_id is not None:
@@ -254,34 +251,16 @@ def system_status():
 
 @workspace.get("/admin/integrationer")
 def integration():
-    imports = certificate_imports_table.c
-    active = users_table.c
-    pending = pending_users_table.c
-    pdf = user_pdfs_table.c
-    page = max(1, min(10_000, request.args.get("sida", default=1, type=int)))
-    conditions = []
-    pdf_id = request.args.get("intyg", type=int)
-    if pdf_id:
-        conditions.append(imports.pdf_id == pdf_id)
-    query = (
-        select(imports.id, pdf.id.label("pdf_id"), pdf.filename, pdf.uploaded_at,
-               func.coalesce(active.username, pending.username).label("owner"))
-        .select_from(certificate_imports_table)
-        .outerjoin(user_pdfs_table, (pdf.id == imports.pdf_id) & (pdf.internal_import_id == imports.id))
-        .outerjoin(users_table, active.personnummer == pdf.personnummer)
-        .outerjoin(pending_users_table, pending.personnummer == pdf.personnummer)
-        .where(*conditions)
-        .order_by(imports.id.desc())
-        .offset((page - 1) * _PAGE_SIZE)
-        .limit(_PAGE_SIZE + 1)
-    )
+    if "intyg" in request.args:
+        return render_template(
+            "admin_work_error.html", message="Åtgärden är inte längre tillgänglig."
+        ), 410
     jobs = internal_activations_table.c
     with get_engine().connect() as conn:
-        rows = conn.execute(query).mappings().all()
+        imports = conn.scalar(select(func.count()).select_from(certificate_imports_table))
         failures = conn.scalar(select(func.count()).where(jobs.state == "misslyckat"))
     return render_template(
-        "admin_work_integration.html", rows=rows[:_PAGE_SIZE], page=page,
-        has_more=len(rows) > _PAGE_SIZE, pdf_id=pdf_id, failed_activations=failures,
+        "admin_work_integration.html", imports=imports, failed_activations=failures,
     )
 
 

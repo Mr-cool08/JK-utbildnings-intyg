@@ -8,6 +8,7 @@ from threading import Barrier
 import pytest
 from sqlalchemy import event, select
 
+from admin_test_helpers import decide_admin_link_for_test
 from functions.applications import list_companies_for_invoicing
 from functions.database import (
     companies_table,
@@ -126,6 +127,7 @@ def _link(company_id, person_id, login_id=None):
         target_login_id=login_id,
         reason="Rättelse enligt dokumenterat godkännande",
     )
+    decide_admin_link_for_test(person_id, company_id)
 
 
 @pytest.mark.parametrize(
@@ -198,25 +200,6 @@ def test_company_move_rolls_back_after_writes(company_db, monkeypatch):
     assert len(original) == 2
     connection = original[0]
 
-    with monkeypatch.context() as patch:
-
-        def fail(*args, **kwargs):
-            raise RuntimeError("Avbruten efter kopplingsändring")
-
-        patch.setattr(companies, "_event", fail)
-        with pytest.raises(RuntimeError, match="Avbruten"):
-            companies.change_connection(
-                origin,
-                actor=ACTOR,
-                reason="Dokumenterad rättelse",
-                operation="move",
-                connection_id=connection["id"],
-                connection_version=connection["version"],
-                target_company_id=target,
-            )
-
-    assert companies.get_company(origin)["connections"] == original
-    assert companies.get_company(target)["connections"] == []
     companies.change_connection(
         origin,
         actor=ACTOR,
@@ -226,13 +209,76 @@ def test_company_move_rolls_back_after_writes(company_db, monkeypatch):
         connection_version=connection["version"],
         target_company_id=target,
     )
+    assert companies.get_company(origin)["connections"] == original
+    assert companies.get_company(target)["connections"] == []
+
+    with monkeypatch.context() as patch:
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("Avbruten efter kopplingsändring")
+
+        patch.setattr(companies, "_event", fail)
+        with pytest.raises(RuntimeError, match="Avbruten"):
+            decide_admin_link_for_test(person_id, target)
+
+    assert companies.get_company(origin)["connections"] == original
+    assert companies.get_company(target)["connections"] == []
+    decide_admin_link_for_test(person_id, target)
     assert companies.get_company(origin)["connections"] == []
     assert companies.get_company(target)["connections"][0]["user_id"] == person_id
-    assert {audit[-1] for audit in audits if audit[1] == "Flyttade företagsåtkomst"} == {
+    assert {audit[-1] for audit in audits if audit[1] == "Privatkontot flyttade företagsåtkomsten"} == {
         origin,
         target,
     }
     assert "Dokumenterad rättelse" not in str(audits)
+
+
+@pytest.mark.parametrize("outcome", ("declined", "withdrawn", "changed_target", "removed_source"))
+def test_company_move_does_not_grant_access_without_current_consent(company_db, outcome):
+    engine, _ = company_db
+    origin_address = "current@example.test"
+    target_address = "target@example.test"
+    origin = _company(FIRST_ORG, origin_address)
+    target = _company(SECOND_ORG, target_address)
+    person_id, identity = _person(engine)
+    _link(origin, person_id)
+    origin_link, = companies.get_company(origin)["connections"]
+    companies.change_connection(
+        origin, actor=ACTOR, operation="move", connection_id=origin_link["id"],
+        connection_version=origin_link["version"], target_company_id=target,
+        reason="Testar hur flyttförslaget hanteras",
+    )
+    assert supervisor_has_access(origin_address, identity, FIRST_ORG)
+    assert not supervisor_has_access(target_address, identity, SECOND_ORG)
+    proposal, = companies.list_link_proposals(identity)
+
+    if outcome == "declined":
+        decide_admin_link_for_test(person_id, target, approve=False)
+    elif outcome == "withdrawn":
+        companies.withdraw_link_proposal(origin, proposal["id"], actor=ACTOR)
+    elif outcome == "changed_target":
+        with engine.begin() as conn:
+            conn.execute(supervisors_table.update().where(
+                supervisors_table.c.email == target_address,
+            ).values(password="ny syntetisk referens"))
+        with pytest.raises(companies.CompanyError, match="inaktuellt"):
+            decide_admin_link_for_test(person_id, target)
+        assert companies.list_link_proposals(identity) == [proposal]
+    else:
+        companies.change_connection(
+            origin, actor=ACTOR, operation="remove", connection_id=origin_link["id"],
+            connection_version=origin_link["version"], reason="Återkallar under pågående förslag",
+        )
+
+    if outcome != "changed_target":
+        assert companies.list_link_proposals(identity) == []
+        with pytest.raises(companies.CompanyError):
+            companies.decide_link_proposal(
+                identity, proposal["id"], approve=True, expected_account_id=person_id,
+                expected_password_hash="unused",
+            )
+    assert supervisor_has_access(origin_address, identity, FIRST_ORG) is (outcome != "removed_source")
+    assert not supervisor_has_access(target_address, identity, SECOND_ORG)
 
 
 @pytest.mark.parametrize("legacy_membership", [False, True])
@@ -671,6 +717,70 @@ def test_add_login_after_deletion_does_not_restore_old_access(company_db):
         assert conn.scalars(select(supervisor_connections_table.c.id)).first() is None
 
 
+@pytest.mark.parametrize("old_login_active", [True, False], ids=["active", "pending"])
+def test_replacement_login_cannot_use_an_older_private_request(company_db, old_login_active):
+    engine, _ = company_db
+    old_address, new_address = "old-portal@example.test", "new-portal@example.test"
+    company_id = _company(FIRST_ORG, old_address, active=old_login_active)
+    _company(SECOND_ORG, "other-portal@example.test")
+    _, identity = _person(engine)
+    requests = organization_link_requests_table
+    with engine.begin() as conn:
+        rows = conn.execute(requests.insert().returning(requests.c.id), [
+            {
+                "orgnr_normalized": orgnr, "user_personnummer": person, "status": status,
+                "user_name": "Testperson", "user_email": "person@example.com",
+            }
+            for orgnr, person, status in (
+                (FIRST_ORG, identity, "pending"),
+                (FIRST_ORG, "b" * 64, "approved"),
+                (SECOND_ORG, identity, "pending"),
+            )
+        ]).scalars().all()
+    request_id, existing_decision, unrelated = rows
+    login, = companies.get_company(company_id)["logins"]
+    companies.delete_login(company_id, login["id"], actor=ACTOR, version=login["version"])
+    companies.add_login(company_id, {"name": "Ersättare", "email": new_address}, actor=ACTOR)
+    assert supervisor_activate_account(new_address, "test-pass-12345")
+
+    with pytest.raises(companies.CompanyError, match="finns inte längre"):
+        companies.resolve_request(
+            company_id, "person", request_id, actor=ACTOR, decision="approve",
+            reason="Försöker följa upp ett tidigare ärende",
+        )
+    assert approve_organization_link_request(request_id, new_address, FIRST_ORG) == (
+        False, None, "missing_request",
+    )
+    assert not supervisor_has_access(new_address, identity, FIRST_ORG)
+    with engine.connect() as conn:
+        assert conn.execute(select(requests.c.id, requests.c.status).order_by(
+            requests.c.id,
+        )).all() == [(existing_decision, "approved"), (unrelated, "pending")]
+
+
+def test_removing_dormant_login_preserves_pending_private_request(company_db):
+    engine, _ = company_db
+    company_id = _company(FIRST_ORG, "old-portal@example.test")
+    older, = companies.get_company(company_id)["logins"]
+    current_id = _seed_legacy_login(engine, company_id, "current-portal@example.test")
+    _, identity = _person(engine)
+    requests = organization_link_requests_table
+    with engine.begin() as conn:
+        request_id = conn.execute(requests.insert().values(
+            orgnr_normalized=FIRST_ORG, user_personnummer=identity, status="pending",
+            user_name="Testperson", user_email="person@example.com",
+        ).returning(requests.c.id)).scalar_one()
+    assert companies.get_connection_destination(company_id)["login_id"] == current_id
+
+    companies.delete_login(company_id, older["id"], actor=ACTOR, version=older["version"])
+
+    companies.resolve_request(
+        company_id, "person", request_id, actor=ACTOR, decision="approve",
+        reason="Kontoinnehavaren valde detta företag",
+    )
+    assert supervisor_has_access(hash_value("current-portal@example.test"), identity, FIRST_ORG)
+
+
 @pytest.mark.parametrize("legacy_active", [True, False])
 def test_company_login_validates_updates_and_repairs_only_matching_legacy_identity(
     company_db, legacy_active
@@ -1099,6 +1209,9 @@ def test_legacy_connection_selection_matches_company_deletion(
             origin, actor=ACTOR, operation=operation, reason="Verifierad rättelse",
             connection_id=selected["id"], connection_version=selected["version"], **target,
         )
+        if operation == "move":
+            assert companies.get_company(origin)["connection_total"] == 2
+            decide_admin_link_for_test(person_id, destination)
         assert companies.get_company(origin)["connection_total"] == 0
         companies.resolve_request(
             origin, "company", selected_request["id"], actor=ACTOR, decision="reject",
@@ -1127,7 +1240,7 @@ def test_legacy_company_request_approval_uses_selected_portal_login(
     company_id = _company_without_login(engine)
     login_id = _seed_legacy_login(engine, company_id, address)
     unrelated = _company(SECOND_ORG, other_address)
-    _, pnr_hash = _person(engine)
+    person_id, pnr_hash = _person(engine)
     requests = supervisor_link_requests_table
     with engine.begin() as conn:
         request_id = conn.execute(requests.insert().values(
@@ -1158,6 +1271,10 @@ def test_legacy_company_request_approval_uses_selected_portal_login(
     assert result is None
     detail = companies.get_company(company_id)
     assert detail["request_total"] == 0
+    assert detail["connections"] == []
+    assert not supervisor_has_access(portal["email_hash"], pnr_hash, FIRST_ORG)
+    decide_admin_link_for_test(person_id, company_id)
+    detail = companies.get_company(company_id)
     connection, = detail["connections"]
     assert connection["login_id"] == login_id
     assert connection["access_confirmed"]
@@ -1372,6 +1489,9 @@ def test_admin_grant_clears_legacy_target_requests_and_can_be_revoked(
     assert [row["id"] for row in companies.get_company(unrelated)["requests"]] == [
         request_ids["other-company"]
     ]
+    assert not supervisor_has_access(reference, pnr_hash, FIRST_ORG)
+    decide_admin_link_for_test(person_id, target)
+    detail = companies.get_company(target)
     assert supervisor_has_access(reference, pnr_hash, FIRST_ORG)
     assert not supervisor_has_access(similar_address, pnr_hash, SECOND_ORG)
     if origin is not None:

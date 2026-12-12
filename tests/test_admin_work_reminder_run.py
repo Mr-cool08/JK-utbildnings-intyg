@@ -387,7 +387,7 @@ def _reminder_http_client(monkeypatch):
     return client
 
 
-def test_manual_reminder_http_preview_shows_all_31_certificates_and_does_not_write(
+def test_manual_reminder_http_preview_shows_aggregate_only_and_does_not_write(
     empty_db, configured_reminders, monkeypatch,
 ):
     first = _insert_certificate(empty_db)
@@ -415,7 +415,8 @@ def test_manual_reminder_http_preview_shows_all_31_certificates_and_does_not_wri
     response = client.get("/admin/paminnelser")
 
     assert response.status_code == 200
-    assert all(filename in response.text for filename in filenames)
+    assert all(filename not in response.text for filename in filenames)
+    assert "<dd>31</dd>" in response.text
     assert sent_certificate_names == []
     with empty_db.connect() as conn:
         assert conn.execute(select(reminder_runs_table)).first() is None
@@ -470,7 +471,7 @@ def test_run_separates_new_definite_new_uncertain_and_previous_uncertain(
 
 
 @pytest.mark.parametrize("at_cutoff", [False, True], ids=["utan-datum", "vid-gransen"])
-def test_scoped_reminder_diagnostic_shows_exclusion_without_writing(
+def test_scoped_reminder_diagnostic_is_retired_without_writing(
     empty_db, configured_reminders, monkeypatch, at_cutoff,
 ):
     target_id = _insert_certificate(empty_db)
@@ -489,15 +490,9 @@ def test_scoped_reminder_diagnostic_shows_exclusion_without_writing(
     client = _reminder_http_client(monkeypatch)
     response = client.get("/admin/paminnelser", query_string={"certificate_id": target_id})
 
-    assert response.status_code == 200
-    assert target_name in response.text
+    assert response.status_code == 410
+    assert target_name not in response.text
     assert other_name not in response.text
-    assert "Utgångsdatum före" in response.text
-    reason = (
-        "Intyget går ut på eller efter gränsdatumet."
-        if at_cutoff else "Intyget saknar utgångsdatum."
-    )
-    assert reason in response.text
     assert not configured_reminders
     with empty_db.connect() as conn:
         assert conn.execute(select(reminder_runs_table)).first() is None

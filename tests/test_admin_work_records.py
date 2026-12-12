@@ -3,7 +3,7 @@ import re
 import pytest
 from sqlalchemy import func, select
 
-from admin_test_helpers import sign_in_admin
+from admin_test_helpers import decide_admin_link_for_test, sign_in_admin
 from app import app
 from functions import outbound_mail
 from functions.applications import create_application_request
@@ -96,7 +96,7 @@ def test_application_failure_and_retry_keep_one_decision_and_account(records_db,
         )).all() == [actor]
 
 
-def test_exact_person_lookup_and_validated_contact_update(records_db):
+def test_account_search_and_name_update_keep_personal_details_private(records_db):
     number = "199001011234"
     with records_db.begin() as conn:
         conn.execute(users_table.insert().values(
@@ -104,34 +104,39 @@ def test_exact_person_lookup_and_validated_contact_update(records_db):
             password="befintlig-testhash", personnummer=hash_value("9001011234"),
         ))
     client = app.test_client()
-    actor = sign_in_admin(client)
-    response = client.post("/admin/konton/sok", data={
+    sign_in_admin(client)
+    blocked = client.post("/admin/konton/sok", data={
         "q": number, "csrf_token": "test-token",
+    })
+    assert blocked.status_code == 400
+    assert number not in blocked.get_data(as_text=True)
+    response = client.post("/admin/konton/sok", data={
+        "q": "Testperson", "csrf_token": "test-token",
     })
     assert response.status_code == 303 and number not in response.location
     assert response.headers["Cache-Control"] == "no-store"
-    detail = response.location
+    detail = "/admin/konton/active/1"
+    assert detail in client.get(response.location).get_data(as_text=True)
     current = admin_work_people.person_detail("active", 1)
     assert current is not None
     form = {
         "action": "contact", "csrf_token": "test-token", "version": current["version"],
-        "name": "Korrigerat namn", "email": "felaktig-adress",
+        "name": "",
     }
     assert client.post(detail, data=form).status_code == 400
-    form["email"] = "korrekt@example.com"
+    form["name"] = "Korrigerat namn"
     assert client.post(detail, data=form).status_code == 303
     assert client.post(detail, data={**form, "name": "Inaktuell ändring"}).status_code == 409
     result = client.get(detail).get_data(as_text=True)
-    assert "korrekt@example.com" in result and number not in result
+    assert "Korrigerat namn" in result and number not in result
     assert client.post(detail, data={
         "action": "note", "csrf_token": "test-token", "body": "<b>Syntetisk anteckning</b>",
         "follow_up": "yes",
-    }).status_code == 303
-    assert "&lt;b&gt;Syntetisk anteckning&lt;/b&gt;" in client.get(detail).get_data(as_text=True)
+    }).status_code == 400
     with records_db.connect() as conn:
-        assert conn.scalar(select(admin_case_notes_table.c.author_id)) == actor
+        assert conn.scalar(select(admin_case_notes_table.c.author_id)) is None
         audit_details = conn.scalars(select(admin_audit_log_table.c.details)).all()
-        assert all("korrekt@example.com" not in text and number not in text for text in audit_details)
+        assert all("testperson@example.com" not in text and number not in text for text in audit_details)
 
 
 def test_company_detail_offers_login_creation_only_without_login(records_db):
@@ -154,7 +159,8 @@ def test_company_detail_offers_login_creation_only_without_login(records_db):
 
     existing_detail = client.get(detail_url).get_data(as_text=True)
     assert 'value="add_login"' not in existing_detail
-    assert "Spara inloggningsuppgifter" in existing_detail
+    assert "Spara namn" in existing_detail
+    assert "Starta e-postbyte" in existing_detail
     stale_form = client.post(detail_url, data={**form, "email": "annan@example.com"})
     assert stale_form.status_code == 409
     assert "Företaget har redan en inloggning." in stale_form.get_data(as_text=True)
@@ -214,12 +220,15 @@ def test_company_move_confirms_current_portal_recipient(records_db, recipient_ch
     admin_work_companies.change_connection(
         source_id, actor=actor, operation="add", person_id=person_id, reason="Testkoppling",
     )
+    decide_admin_link_for_test(person_id, source_id)
     source = admin_work_companies.get_company(source_id)
     connection = source["connections"][0]
     detail_url = f"/admin/foretag/{source_id}"
     person = client.get(f"/admin/konton/active/{person_id}")
     assert person.status_code == 200
-    assert f'href="{detail_url}#kopplingar"' in person.get_data(as_text=True)
+    assert f'href="{detail_url}?person={person_id}&amp;person_kind=active#kopplingar"' in person.get_data(
+        as_text=True,
+    )
     assert "Aktiv åtkomst i företagsportalen" in person.get_data(as_text=True)
     form = {
         "action": "preview_move", "csrf_token": "test-token", "connection_id": connection["id"],
@@ -236,7 +245,7 @@ def test_company_move_confirms_current_portal_recipient(records_db, recipient_ch
     assert "Målbolaget" in body
     assert "5569668337" in body
     assert "Portalkontakt Målbolaget" in body
-    assert "alla intyg" in body
+    assert "godkänner flytten" in body
     assert supervisor_has_access(addresses[0], identity)
     assert not supervisor_has_access(addresses[1], identity)
     move = re.search(r'name="move_confirmation"\s+value="([^"]+)"', body)
@@ -254,8 +263,12 @@ def test_company_move_confirms_current_portal_recipient(records_db, recipient_ch
     })
 
     assert saved.status_code == (409 if recipient_changes else 303)
-    assert supervisor_has_access(addresses[0], identity) == recipient_changes
-    assert supervisor_has_access(addresses[1], identity) != recipient_changes
+    assert supervisor_has_access(addresses[0], identity)
+    assert not supervisor_has_access(addresses[1], identity)
+    if not recipient_changes:
+        decide_admin_link_for_test(person_id, target_id)
+        assert not supervisor_has_access(addresses[0], identity)
+        assert supervisor_has_access(addresses[1], identity)
     assert not supervisor_has_access("nytt-mal@example.test", identity)
 
 

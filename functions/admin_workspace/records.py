@@ -22,7 +22,9 @@ from sqlalchemy import select
 from functions import outbound_mail
 from functions.applications import ApplicationAlreadyDecided, ApplicationNotFound
 from functions.database import admin_audit_log_table, get_engine
+from functions.hashing import _is_valid_hash
 from services import (
+    account_email_changes as email_changes,
     admin_work_applications as applications,
     admin_work_companies as companies,
     admin_work_legacy_company_logins as legacy_logins,
@@ -37,7 +39,7 @@ PAGE_SIZE = 25
 _LISTS = {
     "applications": ("q", "status", "account_type", "sort"),
     "people": ("q", "status", "sort"),
-    "companies": ("q", "status", "sort", "person"),
+    "companies": ("q", "status", "sort", "person", "person_kind"),
     "billing": ("q", "missing", "sort"),
 }
 _APPLICATION_STATUSES = {
@@ -96,7 +98,6 @@ _NAVIGATION = {
     "application": "admin_applications",
     "people": "admin_accounts",
     "person": "admin_accounts",
-    "person_lookup": "admin_accounts",
     "companies": "admin_company_accounts",
     "company": "admin_company_accounts",
     "company_move": "admin_company_accounts",
@@ -148,11 +149,15 @@ def _filters(list_name: str) -> dict[str, str]:
         key: request.args.get(key, "").strip()[:160]
         for key in _LISTS[list_name]
     }
-    if list_name == "people" and people.query_is_personnummer(filters["q"]):
+    if list_name == "people" and (
+        people.query_is_personnummer(filters["q"]) or _is_valid_hash(filters["q"])
+    ):
         filters["q"] = ""
     if list_name == "companies":
         person_id = request.args.get("person", type=int)
         filters["person"] = str(person_id) if person_id and 0 < person_id <= 2_147_483_647 else ""
+        if not filters["person"] or filters["person_kind"] != "pending":
+            filters["person_kind"] = ""
     return filters
 
 
@@ -181,7 +186,7 @@ def _history(object_type: str, object_id: int | None) -> list[dict[str, Any]]:
     if object_type_col is None or object_id_col is None:
         return []
     statement = (
-        select(table.c.admin, table.c.action, table.c.details, table.c.created_at, table.c.result)
+        select(table.c.admin, table.c.action, table.c.created_at, table.c.result)
         .where(object_type_col == object_type, object_id_col == object_id)
         .order_by(table.c.created_at.desc(), table.c.id.desc())
         .limit(10)
@@ -365,8 +370,11 @@ def people_list() -> str:
 @workspace.post("/admin/konton/sok")
 def people_search() -> Any:
     query = request.form.get("q", "").strip()[:160]
-    if people.query_is_personnummer(query):
-        return _person_lookup_response(query)
+    if people.query_is_personnummer(query) or _is_valid_hash(query):
+        return render_template(
+            "admin_work_error.html", message="Sök efter namn, e-post eller internt ID.",
+            destination=url_for("admin_work.people_list"),
+        ), 400
     state = {
         key: request.form.get(key, "").strip()[:160]
         for key in ("status", "sort")
@@ -376,24 +384,10 @@ def people_search() -> Any:
 
 @workspace.post("/admin/konton/personnummer")
 def person_lookup() -> Any:
-    return _person_lookup_response(request.form.get("personnummer", ""))
-
-
-def _person_lookup_response(personnummer: str) -> Any:
-    error: str | None = None
-    try:
-        match = people.lookup_person(personnummer)
-    except people.PeopleError as exc:
-        match, error = None, str(exc)
-    if match is not None:
-        response = redirect(url_for(
-            "admin_work.person_detail", account_status=match["status"], person_id=match["id"],
-        ), code=303)
-        response.headers["Cache-Control"] = "no-store"
-        return response
-    return _render(
-        "person_lookup", error=error or "Inget konto matchar personnumret.",
-    ), 400 if error else 404, {"Cache-Control": "no-store"}
+    return render_template(
+        "admin_work_error.html", message="Sök efter namn, e-post eller internt ID.",
+        destination=url_for("admin_work.people_list"),
+    ), 410
 
 
 def _person_detail(status: str, person_id: int, **context: Any) -> str:
@@ -404,7 +398,6 @@ def _person_detail(status: str, person_id: int, **context: Any) -> str:
     latest, _ = outbound_mail.list_mail_history(kind=kind, account_id=person_id)
     return _render(
         "person", item=item, history=_history("person", item.get("audit_id")),
-        notes=people.list_notes("person", person_id, status=status),
         tracked_messages=latest,
         state=_list_state("people"), **context,
     )
@@ -441,13 +434,16 @@ def person_detail(account_status: str, person_id: int) -> Any:
         action = request.form.get("action", "")
         try:
             if action == "contact":
-                people.update_contact(
+                people.update_contact_name(
                     status, person_id, name=request.form.get("name", ""),
-                    email=request.form.get("email", ""),
-                    personnummer=request.form.get("personnummer", ""),
                     version=request.form.get("version", ""), admin=actor_id(),
                 )
-                flash("Kontaktuppgifterna har sparats.", "status")
+                flash("Namnet har sparats.", "status")
+            elif action == "email":
+                flash(email_changes.request_change(
+                    status, person_id, request.form.get("email", ""),
+                    actor=actor_id(), version=request.form.get("version", ""),
+                ), "status")
             elif action == "delete":
                 _require_confirmation()
                 result = people.delete_person_with_notice(
@@ -468,11 +464,9 @@ def person_detail(account_status: str, person_id: int) -> Any:
                 )
                 job_id = mail.get("mail_id")
                 flash(_mail_feedback(_dispatch(job_id) if isinstance(job_id, int) else mail), "status")
-            elif action in {"note", "close_note"}:
-                _change_note("person", person_id, action, status=status)
             else:
                 abort(400)
-        except (people.PeopleError, _FormError) as error:
+        except (people.PeopleError, email_changes.EmailChangeError, _FormError) as error:
             return _person_detail(status, person_id, **_error_fields(error)), error.status
         return redirect(url_for(
             "admin_work.person_detail", account_status=status, person_id=person_id,
@@ -593,12 +587,18 @@ def legacy_company_login(account_status: str, login_id: int) -> Any:
                 return redirect(url_for(
                     "admin_work.company_detail", company_id=company_id, _anchor="inloggningar",
                 ), code=303)
-            if action == "contact":
-                legacy_logins.update_login(
-                    account_status, login_id, _company_form_values("name", "email"),
-                    actor=actor_id(), version=version,
-                )
-                flash("Kontaktuppgifterna har sparats.", "status")
+            if action in {"contact", "email"}:
+                if action == "contact":
+                    legacy_logins.update_login(
+                        account_status, login_id, _company_form_values("name"),
+                        actor=actor_id(), version=version,
+                    )
+                    flash("Namnet har sparats.", "status")
+                else:
+                    flash(email_changes.request_change(
+                        f"legacy_{account_status}", login_id, request.form.get("email", ""),
+                        actor=actor_id(), version=version,
+                    ), "status")
                 return redirect(url_for(
                     "admin_work.legacy_company_login", account_status=account_status,
                     login_id=login_id,
@@ -611,7 +611,7 @@ def legacy_company_login(account_status: str, login_id: int) -> Any:
                 flash("Den fristående företagsinloggningen har raderats.", "status")
                 return redirect(url_for("admin_work.legacy_company_logins"), code=303)
             abort(400)
-        except (companies.CompanyError, _FormError) as error:
+        except (companies.CompanyError, email_changes.EmailChangeError, _FormError) as error:
             context = _error_fields(error)
             status = error.status
     item = legacy_logins.get_login(account_status, login_id)
@@ -632,7 +632,7 @@ _COMPANY_FIELDS = ("name", "invoice_address", "invoice_contact", "invoice_refere
 
 
 def _link_person(state: Mapping[str, int | str]) -> dict[str, Any] | None:
-    if person := state.get("person"):
+    if (person := state.get("person")) and state.get("person_kind") != "pending":
         return companies.get_link_person(int(person))
     return None
 
@@ -654,13 +654,15 @@ def company_create() -> Any:
 
 def _company_detail(company_id: int, **context: Any) -> str:
     people_page, requests_page = _page("people_page"), _page("requests_page")
+    state = _list_state("companies")
+    person = state.get("person")
     item = companies.get_company(
         company_id, people_page=people_page, requests_page=requests_page,
         per_page=PAGE_SIZE,
+        person_id=int(person) if person else None, pending_person=state.get("person_kind") == "pending",
     )
     if item is None:
         abort(404)
-    state = _list_state("companies")
     return _render(
         "company", item=item, company_statuses=_COMPANY_STATUSES,
         history=_history("company", company_id),
@@ -681,8 +683,11 @@ def _preview_company_move(company_id: int) -> str:
     connection_id = _form_id("connection_id")
     target_id = _form_id("target_company_id")
     people_page, requests_page = _page("people_page"), _page("requests_page")
+    state = _list_state("companies")
+    person = state.get("person")
     company = companies.get_company(
         company_id, people_page=people_page, requests_page=requests_page, per_page=PAGE_SIZE,
+        person_id=int(person) if person else None, pending_person=state.get("person_kind") == "pending",
     )
     if company is None:
         abort(404)
@@ -706,7 +711,7 @@ def _preview_company_move(company_id: int) -> str:
     })
     return _render(
         "company_move", item=company, connection=connection, destination=destination,
-        confirmation=confirmation, state=_list_state("companies"),
+        confirmation=confirmation, state=state,
         people_page=people_page, requests_page=requests_page,
     )
 
@@ -751,11 +756,16 @@ def _company_action(company_id: int, action: str) -> None:
         )
         flash("Företagets uppgifter har sparats.", "status")
     elif action == "login":
-        companies.update_login(
-            company_id, _form_id("login_id"), _company_form_values("name", "email"),
+        companies.update_login_name(
+            company_id, _form_id("login_id"), request.form.get("name", ""),
             actor=actor, version=version,
         )
-        flash("Företagsinloggningen har uppdaterats.", "status")
+        flash("Namnet har sparats.", "status")
+    elif action == "login_email":
+        flash(email_changes.request_change(
+            "company", _form_id("login_id"), request.form.get("email", ""),
+            company_id=company_id, actor=actor, version=version,
+        ), "status")
     elif action == "add_login":
         companies.add_login(
             company_id, _company_form_values("name", "email"), actor=actor,
@@ -775,7 +785,7 @@ def _company_action(company_id: int, action: str) -> None:
             target_company_id=move["target_company_id"], target_login_id=move["target_login_id"],
             target_login_version=move["target_login_version"],
         )
-        flash("Kopplingen har flyttats till den bekräftade portalinloggningen.", "status")
+        flash("Flyttförslaget väntar på privatkontots godkännande.", "status")
     elif action in {"add", "remove"}:
         _require_confirmation()
         companies.change_connection(
@@ -790,11 +800,16 @@ def _company_action(company_id: int, action: str) -> None:
             ),
             connection_version=request.form.get("connection_version", ""),
         )
-        flash("Kopplingen har uppdaterats.", "status")
+        flash(
+            "Kopplingsförslaget väntar på privatkontots godkännande." if action == "add"
+            else "Kopplingen och företagets åtkomst har tagits bort.",
+            "status",
+        )
     elif action in {"approve", "reject"}:
         _require_confirmation()
+        source = request.form.get("source", "")
         job_id = companies.resolve_request(
-            company_id, request.form.get("source", ""), _form_id("request_id"),
+            company_id, source, _form_id("request_id"),
             actor=actor, decision=action, reason=request.form.get("reason", ""),
             request_version=request.form.get("request_version", ""),
             login_id=_form_id("login_id", optional=action != "approve"),
@@ -804,10 +819,18 @@ def _company_action(company_id: int, action: str) -> None:
             queue_mail=outbound_mail.queue_organization_link_mail,
         )
         flash(
-            "Kopplingsärendet har handlagts."
+            (
+                "Kopplingsförslaget väntar på privatkontots godkännande."
+                if source == "company" and action == "approve"
+                else "Kopplingsärendet har handlagts."
+            )
             + (f" {_mail_feedback(_dispatch(job_id))}" if job_id is not None else ""),
             "status",
         )
+    elif action == "withdraw_proposal":
+        _require_confirmation()
+        companies.withdraw_link_proposal(company_id, _form_id("proposal_id"), actor=actor)
+        flash("Kopplingsförslaget har återkallats.", "status")
     elif action in {"activation", "reset"}:
         _require_confirmation()
         result = _send_company_message(company_id, _form_id("login_id"), action)
@@ -835,7 +858,7 @@ def company_detail(company_id: int) -> Any:
                     "admin_work.companies_list", **_list_state("companies"),
                 ), code=303)
             _company_action(company_id, action)
-        except (companies.CompanyError, people.PeopleError, _FormError) as error:
+        except (companies.CompanyError, people.PeopleError, email_changes.EmailChangeError, _FormError) as error:
             if error.status == 404:
                 abort(404)
             return _company_detail(company_id, **_error_fields(error)), error.status

@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import hashlib
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from hmac import compare_digest, digest
+from hmac import compare_digest
 from itertools import takewhile
 from typing import Any
 
@@ -20,8 +19,10 @@ from sqlalchemy import (
     Select,
     String,
     Table,
+    and_,
     delete,
     distinct,
+    false,
     func,
     insert,
     literal,
@@ -37,6 +38,7 @@ from sqlalchemy.sql import ColumnElement
 from functions.admin import log_admin_action
 from functions.outbound_mail import sqlite_company_application_mail_running
 from functions.database import (
+    admin_company_link_proposals_table,
     companies_table,
     company_users_table,
     get_engine,
@@ -52,6 +54,7 @@ from functions.database import (
 from functions.emails.service import normalize_valid_email
 from functions.hashing import _is_valid_hash, validate_orgnr
 from functions.private_account_lock import lock_private_account_writes
+from functions.security import admin_record_version
 from functions.supervisors import (
     SupervisorPortalLogin,
     _email_reference_values,
@@ -66,6 +69,7 @@ from functions.supervisors import (
     find_company_login_addresses,
     get_company_portal_logins,
     portal_access_references,
+    remove_connection_rows,
 )
 
 
@@ -94,6 +98,8 @@ _INVOICE_FIELDS = {
 _BATCH = 50
 _LINK_APPROVED = "Godkände kopplingsförfrågan"
 _LINK_REJECTED = "Avslog kopplingsförfrågan"
+_PROPOSAL_PENDING = "Begärde privatkontots godkännande"
+_STALE_PROPOSAL = "Förslaget är inaktuellt. Be om ett nytt kopplingsförslag."
 
 
 class CompanyError(ValueError):
@@ -169,7 +175,7 @@ def _company_values(data: Mapping[str, str], *, require_invoice: bool) -> dict[s
 
 def _version(row: Row[Any], *columns: str) -> str:
     values = (row.id, *(row._mapping[column] for column in columns))
-    return hashlib.sha256(repr(values).encode()).hexdigest()
+    return admin_record_version("foretag", values)
 
 
 def _check_version(row: Row[Any], version: str, *columns: str) -> None:
@@ -836,11 +842,12 @@ def _move_contact_references(conn: Connection, table, refs: tuple[str, ...], add
 
 
 def update_login(
-    company_id: int, login_id: int, data: Mapping[str, str], *, actor: int, version: str
+    company_id: int, login_id: int, data: Mapping[str, str], *, actor: int,
+    version: str, conn: Connection | None = None,
 ) -> None:
     name = _field(data, "name", "Kontaktperson", length=200)
     address = _email(data.get("email", ""))
-    with _write() as conn:
+    with nullcontext(conn) if conn is not None else _write() as conn:
         _lock_companies(conn, company_id)
         login = _login_row(conn, company_id, login_id)
         _check_version(login, version, *_LOGIN_VERSION_FIELDS)
@@ -949,6 +956,25 @@ def update_login(
             "Ändrade företagsinloggning",
             f"{changed} för inloggning {login_id}.",
         )
+
+
+def update_login_name(company_id: int, login_id: int, name: str, *, actor: int, version: str) -> None:
+    name = _field({"name": name}, "name", "Kontaktperson", length=200)
+    with _write() as conn:
+        _lock_companies(conn, company_id)
+        login = _login_row(conn, company_id, login_id)
+        _check_version(login, version, *_LOGIN_VERSION_FIELDS)
+        if name == login.name:
+            return
+        _, active, pending = _confirmed_login_email(conn, login, lock=True)
+        for table, rows in ((supervisors_table, active), (pending_supervisors_table, pending)):
+            if rows:
+                conn.execute(update(table).where(table.c.email.in_(rows)).values(name=name))
+        conn.execute(update(company_users_table).where(company_users_table.c.id == login_id)
+                     .values(name=name, updated_at=login.updated_at))
+        _touch(conn, company_id)
+        _audit(conn, actor, company_id, "Ändrade företagsinloggning",
+               f"Ändrade kontaktperson för inloggning {login_id}.")
 
 
 def _references_for_logins(logins: list[Row[Any]]) -> dict[str, Row[Any]]:
@@ -1078,6 +1104,7 @@ def _connection_details(
     access_references: tuple[str, ...],
     page: int,
     per_page: int,
+    person_filter: ColumnElement[bool] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     offset, limit = _window(page, per_page)
     table = supervisor_connections_table
@@ -1092,10 +1119,10 @@ def _connection_details(
         .where(conditions)
         .order_by(table.c.created_at.desc(), table.c.id.desc())
     )
+    if person_filter is not None:
+        query = query.where(person_filter)
     rows = conn.execute(query.offset(offset).limit(limit))
-    return [_profile_connection(row, logins, access_references) for row in rows], _count(
-        conn, select(table.c.id).where(conditions)
-    )
+    return [_profile_connection(row, logins, access_references) for row in rows], _count(conn, query)
 
 
 def _request_selection(source: str):
@@ -1152,6 +1179,7 @@ def _request_details(
     logins: _CompanyRelationLogins,
     page: int,
     per_page: int,
+    person_filter: ColumnElement[bool] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     offset, limit = _window(page, per_page)
     person = organization_link_requests_table
@@ -1162,6 +1190,9 @@ def _request_details(
     requested_by_company = _related_people(
         _request_selection("company"), company.c.user_personnummer
     ).where(logins.matches(conn, company.c.supervisor_email))
+    if person_filter is not None:
+        requested_by_person = requested_by_person.where(person_filter)
+        requested_by_company = requested_by_company.where(person_filter)
     combined = union_all(requested_by_person, requested_by_company).subquery()
     query = select(combined).order_by(
         (combined.c.status == "pending").desc(),
@@ -1250,7 +1281,8 @@ def _connection_target_access_references(
 
 
 def get_company(
-    company_id: int, *, people_page: int = 1, requests_page: int = 1, per_page: int = 25
+    company_id: int, *, people_page: int = 1, requests_page: int = 1, per_page: int = 25,
+    person_id: int | None = None, pending_person: bool = False,
 ) -> dict[str, Any] | None:
     with get_engine().connect() as conn:
         row = _find_company_rows(conn, (company_id,)).get(company_id)
@@ -1267,15 +1299,28 @@ def get_company(
         for login in logins:
             login["portal_selected"] = selected is not None and login["id"] == selected.login_id
             login["portal_verified"] = login["portal_selected"] and bool(target_refs)
+        person_account = pending_users_table if pending_person else users_table
+        person_filter = person_account.c.id == person_id if person_id is not None else None
         connections, connection_total = _connection_details(
-            conn, relation_logins, access_references, people_page, per_page
+            conn, relation_logins, access_references, people_page, per_page, person_filter,
         )
         requests, request_total = _request_details(
-            conn, company_id, row.orgnr, relation_logins, requests_page, per_page
+            conn, company_id, row.orgnr, relation_logins, requests_page, per_page, person_filter,
         )
+        proposals = admin_company_link_proposals_table.c
+        pending_filter = or_(
+            proposals.company_id == company_id, proposals.source_company_id == company_id,
+        )
+        if person_filter is not None:
+            pending_filter = and_(pending_filter, false() if pending_person else person_filter)
         history = (
             conn.execute(
-                select(link_history, link_history.c.actor_id.label("actor"))
+                select(
+                    link_history.c.company_id, link_history.c.other_company_id,
+                    link_history.c.actor_id, link_history.c.action, link_history.c.source,
+                    link_history.c.request_id, link_history.c.login_id,
+                    link_history.c.target_login_id, link_history.c.created_at,
+                )
                 .where(
                     or_(
                         link_history.c.company_id == company_id,
@@ -1296,6 +1341,7 @@ def get_company(
             "connection_total": connection_total,
             "requests": requests,
             "request_total": request_total,
+            "link_proposals": _link_proposal_list(conn, pending_filter),
             "link_history": history,
         }
 
@@ -1409,7 +1455,7 @@ def get_connection_destination(company_id: int, login_id: int | None = None) -> 
 
 
 def _identity_version(personnummer: str, values: tuple[Any, ...]) -> str:
-    return digest(personnummer.encode(), repr(values).encode(), "sha256").hex()
+    return admin_record_version("foretagskoppling", personnummer, values)
 
 
 def _link_person_version(person: Row[Any]) -> str:
@@ -1478,25 +1524,251 @@ def _create_connection(
     *,
     allow_existing: bool = False,
 ) -> None:
-    table = supervisor_connections_table
-    exists = conn.execute(
-        select(table.c.id)
-        .where(table.c.supervisor_email.in_(references), table.c.user_personnummer == personnummer)
-        .limit(1)
-    ).first()
-    if exists:
+    if _connection_exists(conn, references, personnummer):
         if not allow_existing:
             raise CompanyError(
                 "Det finns redan en koppling till den valda företagsinloggningen.", 409
             )
         return
     conn.execute(
-        insert(table).values(
+        insert(supervisor_connections_table).values(
             supervisor_email=reference,
             user_personnummer=personnummer,
             created_at=datetime.now(timezone.utc),
         )
     )
+
+
+def _connection_exists(
+    conn: Connection, references: tuple[str, ...], personnummer: str,
+) -> bool:
+    link = supervisor_connections_table.c
+    matches = select(link.id).where(
+        link.supervisor_email.in_(references), link.user_personnummer == personnummer,
+    )
+    return bool(conn.scalar(select(matches.exists())))
+
+
+def _remove_connection(
+    conn: Connection, personnummer: str, references: tuple[str, ...],
+) -> None:
+    links = supervisor_connections_table.c
+    if not remove_connection_rows(
+        conn, links.user_personnummer == personnummer,
+        company_email_reference_matches(
+            conn, links.supervisor_email, references, include_legacy_spellings=True,
+        ),
+    ):
+        raise CompanyError("Kopplingen har redan ändrats. Ladda om sidan.", 409)
+
+
+def _remove_matching_requests(
+    conn: Connection, personnummer: str, references: tuple[str, ...],
+) -> None:
+    requests = supervisor_link_requests_table
+    conn.execute(delete(requests).where(
+        requests.c.user_personnummer == personnummer,
+        company_email_reference_matches(
+            conn, requests.c.supervisor_email, references, include_legacy_spellings=True,
+        ),
+    ))
+
+
+def _proposal_target_version(
+    conn: Connection, company: Row[Any], login: Row[Any],
+    selected: SupervisorPortalLogin, personnummer: str,
+) -> str:
+    credential = conn.execute(select(
+        supervisors_table.c.id, supervisors_table.c.password,
+    ).where(supervisors_table.c.email == selected.email_reference)).one()
+    return _identity_version(personnummer, (
+        "proposal", company.id, company.orgnr, company.name,
+        _version(login, *_LOGIN_VERSION_FIELDS), selected.name,
+        selected.email_reference, credential.id, credential.password,
+    ))
+
+
+def _store_link_proposal(
+    conn: Connection, person: Row[Any], company: Row[Any], login: Row[Any],
+    selected: SupervisorPortalLogin, portal_refs: tuple[str, ...], *,
+    actor: int, reason: str, origin: Row[Any] | None = None,
+    connection: Row[Any] | None = None, company_request_id: int | None = None,
+) -> None:
+    if person.status != "active" or not _is_valid_hash(person.personnummer):
+        raise CompanyError("Välj ett entydigt aktivt privatkonto.", 409)
+    if _connection_exists(conn, portal_refs, person.personnummer):
+        raise CompanyError("Det finns redan en koppling till den valda portalinloggningen.", 409)
+    proposals = admin_company_link_proposals_table
+    pending = conn.scalar(select(proposals.c.id).where(
+        proposals.c.person_id == person.id, proposals.c.company_id == company.id,
+    ))
+    if pending is not None:
+        raise CompanyError("Kontot har redan ett väntande förslag för företaget.", 409)
+    proposal_id = conn.execute(insert(proposals).values(
+        person_id=person.id,
+        person_version=_link_person_version(person),
+        company_id=company.id,
+        login_id=login.id,
+        target_version=_proposal_target_version(conn, company, login, selected, person.personnummer),
+        source_company_id=origin.company_id if origin is not None else None,
+        source_login_id=origin.id if origin is not None else None,
+        source_connection_id=connection.id if connection is not None else None,
+        source_version=(
+            _version(connection, "created_at", "user_personnummer", "supervisor_email")
+            if connection is not None else None
+        ),
+        actor_id=actor,
+    ).returning(proposals.c.id)).scalar_one()
+    _event(
+        conn, actor, company.id, _PROPOSAL_PENDING, reason,
+        other_company_id=origin.company_id if origin is not None else None,
+        login_id=login.id, source="company" if company_request_id is not None else "proposal",
+        request_id=company_request_id if company_request_id is not None else proposal_id,
+    )
+
+
+def _link_proposal_list(
+    conn: Connection, condition: ColumnElement[bool],
+) -> list[dict[str, Any]]:
+    proposals = admin_company_link_proposals_table
+    target = companies_table.alias("proposal_target")
+    origin = companies_table.alias("proposal_origin")
+    login = company_users_table.c
+    person = users_table.c
+    query = select(
+        proposals.c.id, proposals.c.person_id.label("user_id"),
+        person.username.label("user_name"), proposals.c.created_at,
+        target.c.id.label("company_id"), target.c.name.label("company_name"), target.c.orgnr,
+        login.name.label("login_name"), origin.c.name.label("source_company_name"),
+    ).select_from(
+        proposals.join(target, target.c.id == proposals.c.company_id)
+        .join(company_users_table, login.id == proposals.c.login_id)
+        .join(users_table, person.id == proposals.c.person_id)
+        .outerjoin(origin, origin.c.id == proposals.c.source_company_id)
+    ).where(condition).order_by(proposals.c.id.desc()).limit(_BATCH)
+    return [dict(row) for row in conn.execute(query).mappings()]
+
+
+def person_link_proposals(
+    conn: Connection, person_id: int,
+) -> list[dict[str, Any]]:
+    return _link_proposal_list(conn, admin_company_link_proposals_table.c.person_id == person_id)
+
+
+def list_link_proposals(personnummer_hash: str) -> list[dict[str, Any]]:
+    if not _is_valid_hash(personnummer_hash):
+        return []
+    with get_engine().connect() as conn:
+        return _link_proposal_list(conn, users_table.c.personnummer == personnummer_hash)
+
+
+def decide_link_proposal(
+    personnummer_hash: str, proposal_id: int, *, approve: bool,
+    expected_account_id: int, expected_password_hash: str,
+) -> None:
+    proposals = admin_company_link_proposals_table
+    selection = select(proposals).where(
+        proposals.c.id == proposal_id, proposals.c.person_id == expected_account_id,
+    )
+    with _write() as conn:
+        preview = conn.execute(selection).first()
+        if preview is None:
+            raise CompanyError(_STALE_PROPOSAL, 404)
+        sources = (preview.source_company_id,) if preview.source_company_id is not None else ()
+        companies = _lock_companies(conn, preview.company_id, *sources)
+        person = _person_by_hash(conn, personnummer_hash)
+        if (
+            person is None or person.status != "active" or person.id != expected_account_id
+            or not compare_digest(person.generation, expected_password_hash)
+        ):
+            raise CompanyError(_STALE_PROPOSAL, 404)
+        current = conn.execute(selection.with_for_update()).first()
+        if current is None or current != preview:
+            raise CompanyError(_STALE_PROPOSAL, 409)
+
+        conn.execute(delete(proposals).where(proposals.c.id == current.id))
+        if approve:
+            _activate_link_proposal(conn, current, companies[current.company_id], person)
+        if not approve:
+            action = "Privatkontot avböjde kopplingsförslaget"
+        elif sources:
+            action = "Privatkontot flyttade företagsåtkomsten"
+        else:
+            action = "Privatkontot godkände företagskopplingen"
+        _event(
+            conn, current.actor_id, current.company_id, action, "",
+            other_company_id=current.source_company_id, login_id=current.login_id,
+            source="proposal", request_id=current.id,
+        )
+        _touch(conn, current.company_id, *sources)
+
+
+def _activate_link_proposal(
+    conn: Connection, proposal: Row[Any], company: Row[Any], person: Row[Any],
+) -> None:
+    if not compare_digest(proposal.person_version, _link_person_version(person)):
+        raise CompanyError(_STALE_PROPOSAL, 409)
+    source_login = None
+    source_refs: tuple[str, ...] = ()
+    source_logins = None
+    if proposal.source_company_id is not None:
+        source_id = proposal.source_company_id
+        source_logins = _company_relation_logins(conn, _logins(conn, (source_id,))[source_id])
+        source_login = source_logins.by_id.get(proposal.source_login_id)
+        if source_login is None:
+            raise CompanyError(_STALE_PROPOSAL, 409)
+        source_refs = source_logins.references[source_login.id]
+    login, selected, refs, relation_refs = _connection_target(
+        conn, company.id, proposal.login_id, lock=True,
+        source=(source_login, source_refs) if source_login is not None else None,
+    )
+    if not compare_digest(
+        proposal.target_version,
+        _proposal_target_version(conn, company, login, selected, person.personnummer),
+    ):
+        raise CompanyError(_STALE_PROPOSAL, 409)
+    if source_logins is not None:
+        links = supervisor_connections_table
+        previous = conn.execute(select(links).where(
+            links.c.id == proposal.source_connection_id,
+            links.c.user_personnummer == person.personnummer,
+            source_logins.matches(conn, links.c.supervisor_email),
+        ).with_for_update()).first()
+        if (
+            previous is None or source_logins.login_for(previous.supervisor_email) != source_login
+            or not compare_digest(
+                proposal.source_version,
+                _version(previous, "created_at", "user_personnummer", "supervisor_email"),
+            )
+        ):
+            raise CompanyError(_STALE_PROPOSAL, 409)
+    _create_connection(conn, selected.email_reference, refs, person.personnummer)
+    if source_login is not None:
+        _remove_connection(conn, person.personnummer, source_refs)
+    _remove_matching_requests(conn, person.personnummer, relation_refs)
+
+
+def withdraw_link_proposal(company_id: int, proposal_id: int, *, actor: int) -> None:
+    proposals = admin_company_link_proposals_table
+    query = select(proposals).where(
+        proposals.c.id == proposal_id,
+        or_(proposals.c.company_id == company_id, proposals.c.source_company_id == company_id),
+    )
+    with _write() as conn:
+        preview = conn.execute(query).first()
+        if preview is None:
+            raise CompanyError("Kopplingsförslaget finns inte längre.", 404)
+        sources = (preview.source_company_id,) if preview.source_company_id is not None else ()
+        _lock_companies(conn, preview.company_id, *sources)
+        current = conn.execute(query.with_for_update()).first()
+        if current is None:
+            raise CompanyError("Kopplingsförslaget finns inte längre.", 404)
+        conn.execute(delete(proposals).where(proposals.c.id == current.id))
+        _event(
+            conn, actor, current.company_id, "Återkallade kopplingsförslaget", "",
+            other_company_id=current.source_company_id, login_id=current.login_id,
+            source="proposal", request_id=current.id,
+        )
 
 
 def change_connection(
@@ -1522,7 +1794,7 @@ def change_connection(
         target_company_id if operation == "move" and target_company_id is not None else company_id
     )
     with _write() as conn:
-        _lock_companies(conn, company_id, target)
+        companies = _lock_companies(conn, company_id, target)
         stored_connection = None
         origin_login = None
         source_refs: tuple[str, ...] = ()
@@ -1600,44 +1872,19 @@ def change_connection(
                     "supervisor_email",
                 )
 
-        if operation != "remove":
-            requests = supervisor_link_requests_table
-            conn.execute(
-                delete(requests).where(
-                    requests.c.user_personnummer == personnummer,
-                    company_email_reference_matches(
-                        conn, requests.c.supervisor_email, relation_refs,
-                        include_legacy_spellings=True,
-                    ),
-                )
+        if operation == "remove":
+            _remove_connection(conn, personnummer, source_refs)
+            _event(
+                conn, actor, company_id, "Tog bort företagsåtkomst", reason,
+                login_id=origin_login.id if origin_login is not None else None,
             )
-            _create_connection(conn, selected.email_reference, portal_refs, personnummer)
-        if stored_connection is not None:
-            deleted = conn.execute(
-                delete(table).where(
-                    table.c.user_personnummer == personnummer,
-                    company_email_reference_matches(
-                        conn, table.c.supervisor_email, source_refs, include_legacy_spellings=True
-                    ),
-                )
+        else:
+            assert person is not None and login is not None
+            _store_link_proposal(
+                conn, person, companies[target], login, selected, portal_refs,
+                actor=actor, reason=reason, origin=origin_login, connection=stored_connection,
             )
-            if deleted.rowcount < 1:
-                raise CompanyError("Kopplingen har redan ändrats. Ladda om sidan.", 409)
-        action = {
-            "add": "Gav företaget åtkomst",
-            "move": "Flyttade företagsåtkomst",
-            "remove": "Tog bort företagsåtkomst",
-        }[operation]
-        _event(
-            conn,
-            actor,
-            company_id,
-            action,
-            reason,
-            other_company_id=target if operation == "move" else None,
-            login_id=origin_login.id if origin_login else None,
-            target_login_id=login.id if login else None,
-        )
+            _remove_matching_requests(conn, personnummer, relation_refs)
         _touch(conn, company_id, target)
 
 
@@ -1733,22 +1980,23 @@ def resolve_request(
             result = conn.execute(delete(table).where(table.c.id == request_id, request_conditions))
         if result.rowcount != 1:
             raise CompanyError("Förfrågan har redan handlagts. Ladda om sidan.", 409)
-        if decision == "approve":
-            _create_connection(
-                conn, login_reference, refs, row.user_personnummer, allow_existing=True
+        if decision == "approve" and source == "company":
+            assert person is not None
+            _store_link_proposal(
+                conn, person, company, login, selected, refs,
+                actor=actor, reason=reason, company_request_id=request_id,
             )
-        action = _LINK_APPROVED if decision == "approve" else _LINK_REJECTED
-        _event(
-            conn,
-            actor,
-            company_id,
-            action,
-            reason,
-            login_id=login_id,
-            source=source,
-            request_id=request_id,
-            created_at=handled_at,
-        )
+        else:
+            if decision == "approve":
+                _create_connection(
+                    conn, login_reference, refs, row.user_personnummer, allow_existing=True,
+                )
+            _event(
+                conn, actor, company_id,
+                _LINK_APPROVED if decision == "approve" else _LINK_REJECTED,
+                reason, login_id=login_id, source=source, request_id=request_id,
+                created_at=handled_at,
+            )
         _touch(conn, company_id)
         if source == "person" and queue_mail is not None:
             return queue_mail(conn, request_id, approved=decision == "approve")
@@ -1756,6 +2004,8 @@ def resolve_request(
 
 
 def _delete_login_data(conn: Connection, logins: list[Row[Any]]) -> tuple[str, ...]:
+    from services.account_email_changes import cancel
+
     if not logins:
         return ()
     by_login = _administrative_membership_references(conn, logins)
@@ -1791,6 +2041,12 @@ def _delete_login_data(conn: Connection, logins: list[Row[Any]]) -> tuple[str, .
         if account_ids:
             conn.execute(delete(table).where(table.c.id.in_(account_ids)))
     login_ids = [login.id for login in logins]
+    for login in logins:
+        cancel(conn, kind="company", account_id=login.id, company_id=login.company_id)
+    proposals = admin_company_link_proposals_table
+    conn.execute(delete(proposals).where(or_(
+        proposals.c.login_id.in_(login_ids), proposals.c.source_login_id.in_(login_ids),
+    )))
     conn.execute(delete(company_users_table).where(company_users_table.c.id.in_(login_ids)))
     return references
 
@@ -1800,8 +2056,19 @@ def delete_login(company_id: int, login_id: int, *, actor: int, version: str) ->
         company = _lock_companies(conn, company_id)[company_id]
         login = _login_row(conn, company_id, login_id)
         _check_version(login, version, *_LOGIN_VERSION_FIELDS)
+        portal = get_company_portal_logins(conn, (company_id,)).get(company_id)
+        retires_portal = (
+            portal.login_id == login_id if portal is not None
+            else len(_logins(conn, (company_id,))[company_id]) == 1
+        )
         references = _delete_login_data(conn, [login])
         requests = organization_link_requests_table
+        if retires_portal:
+            # Ett tidigare önskemål får inte bli ett godkännande för ersättarens inloggning.
+            conn.execute(delete(requests).where(
+                requests.c.orgnr_normalized == company.orgnr,
+                requests.c.status == "pending",
+            ))
         conn.execute(
             update(requests)
             .where(
@@ -1833,6 +2100,10 @@ def delete_company(company_id: int, *, actor: int, version: str) -> None:
         requests = organization_link_requests_table
         conn.execute(delete(requests).where(requests.c.orgnr_normalized == row.orgnr))
         delete_company_notes(conn, company_id)
+        proposals = admin_company_link_proposals_table
+        conn.execute(delete(proposals).where(or_(
+            proposals.c.company_id == company_id, proposals.c.source_company_id == company_id,
+        )))
         conn.execute(
             delete(link_history).where(
                 or_(

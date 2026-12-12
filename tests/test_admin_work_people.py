@@ -348,7 +348,7 @@ def test_pending_person_page_does_not_confirm_portal_access(people_db):
     response = client.get(f"/admin/konton/pending/{person_id}")
     assert response.status_code == 200
     body = response.get_data(as_text=True)
-    assert f'href="/admin/foretag/{company_id}#kopplingar"' in body
+    assert f'href="/admin/foretag/{company_id}?person={person_id}&amp;person_kind=pending#kopplingar"' in body
     assert "Portalåtkomst kan inte bekräftas" in body
     assert "Aktiv åtkomst i företagsportalen" not in body
 
@@ -395,8 +395,7 @@ def test_contact_updates_coupled_data_and_retires_old_reset(people_db):
     )
     saved = people.person_detail("active", person_id)
     assert (saved["name"], saved["email"]) == ("Nytt namn", NEW_EMAIL)
-    assert saved["certificates"][0]["person_id"] == person_id
-    assert saved["certificates"][0]["filename"] == "Underlag.pdf"
+    assert "certificates" not in saved
     assert len(saved["connections"]) == 1
     assert _audit_rows(engine) == [
         (

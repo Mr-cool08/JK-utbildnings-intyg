@@ -4,8 +4,6 @@ from secrets import token_urlsafe
 import pytest
 from sqlalchemy import select
 
-from admin_test_helpers import sign_in_admin
-from app import app
 from functions.database import (
     application_requests_table,
     companies_table,
@@ -13,6 +11,7 @@ from functions.database import (
     supervisors_table,
 )
 from functions.hashing import hash_password, hash_value
+from functions.users import complete_legacy_email_reference
 from functions.outbound_mail import COMPANY_APPLICATION_RESET, mail_deliveries_table
 from functions.supervisors import get_supervisor_login_details_for_orgnr
 
@@ -20,21 +19,11 @@ from functions.supervisors import get_supervisor_login_details_for_orgnr
 _ADDRESS = "aldre@example.test"
 _PREFERRED = "portal@example.test"
 _ORGNR = "5569668337"
-_ENDPOINT = "/admin/api/epost-hashar/komplettera"
 
 
 def _request_completion():
-    client = app.test_client()
-    sign_in_admin(client)
-    return client.post(
-        _ENDPOINT,
-        json={
-            "reference_type": "foretagskonto",
-            "email_hash": hash_value(_ADDRESS),
-            "email": _ADDRESS,
-            "csrf_token": "test-token",
-        },
-    )
+    return complete_legacy_email_reference("foretagskonto", hash_value(_ADDRESS), _ADDRESS)
+
 
 
 def test_legacy_company_completion_keeps_running_mail_conflict(empty_db):
@@ -69,8 +58,7 @@ def test_legacy_company_completion_keeps_running_mail_conflict(empty_db):
         )
 
     response = _request_completion()
-    assert response.status_code == 409
-    assert "Ett utskick pågår" in response.get_json()["message"]
+    assert response == (False, None, "mail_running")
     with empty_db.connect() as conn:
         credential = supervisors_table.c
         application = application_requests_table.c
@@ -126,8 +114,9 @@ def test_legacy_company_completion_preserves_portal_login_priority(request, data
         )
 
     response = _request_completion()
-    assert response.status_code == 200
-    assert response.get_json()["data"]["company_users"] == 1
+    success, summary, reason = response
+    assert success and reason is None
+    assert summary["company_users"] == 1
     assert get_supervisor_login_details_for_orgnr(_ORGNR) == before
     with engine.connect() as conn:
         assert (

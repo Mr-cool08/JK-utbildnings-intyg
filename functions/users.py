@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from datetime import datetime, timezone
 from functools import lru_cache
 import os
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 from uuid import uuid4
 
 from sqlalchemy import delete, func, insert, select, update
@@ -14,6 +14,7 @@ from sqlalchemy.engine import Connection, Row
 from sqlalchemy.exc import IntegrityError
 
 from functions.database import (
+    admin_company_link_proposals_table,
     application_requests_table,
     companies_table,
     company_users_table,
@@ -66,14 +67,29 @@ def check_password_user(email: str, password: str) -> bool:
     return bool(row and verify_password(row.password, password))
 
 
+class PrivateSessionCredential(NamedTuple):
+    id: int
+    name: str
+    password_hash: str
+
+
+def get_private_session_credential(
+    personnummer_hash: str, *, conn: Connection | None = None,
+) -> PrivateSessionCredential | None:
+    if not _is_valid_hash(personnummer_hash):
+        return None
+    accounts = users_table.c
+    query = select(accounts.id, accounts.username, accounts.password).where(
+        accounts.personnummer == personnummer_hash,
+    )
+    with (get_engine().connect() if conn is None else nullcontext(conn)) as connection:
+        row = connection.execute(query).one_or_none()
+    return PrivateSessionCredential(row.id, row.username, row.password) if row else None
+
+
 def check_personnummer_password(personnummer: str, password: str) -> bool:
-    # Return True if the hashed personnummer and password match a user.
-    personnummer_hash = _hash_personnummer(personnummer)
-    with get_engine().connect() as conn:
-        row = conn.execute(
-            select(users_table.c.password).where(users_table.c.personnummer == personnummer_hash)
-        ).first()
-    return bool(row and verify_password(row.password, password))
+    credential = get_private_session_credential(_hash_personnummer(personnummer))
+    return bool(credential and verify_password(credential.password_hash, password))
 
 
 def check_user_exists(email: str) -> bool:
@@ -193,6 +209,7 @@ def user_create_user(
 ) -> bool:
     # Move a pending user identified by ``personnummer_hash`` into users.
     from functions.internal_activation import has_internal_activation
+    from services.account_email_changes import cancel
 
     try:
         with get_engine().begin() as conn:
@@ -209,6 +226,7 @@ def user_create_user(
                 return False
             row = conn.execute(
                 select(
+                    pending_users_table.c.id,
                     pending_users_table.c.email,
                     pending_users_table.c.orgnr_normalized,
                     pending_users_table.c.username,
@@ -222,6 +240,7 @@ def user_create_user(
                 logger.warning("Pending user %s not found", mask_hash(personnummer_hash))
                 return False
             lock_private_account_writes(conn, emails=(row.email,))
+            cancel(conn, kind="pending", account_id=row.id)
             conn.execute(
                 delete(pending_users_table).where(
                     pending_users_table.c.personnummer == personnummer_hash
@@ -299,6 +318,7 @@ def _admin_delete_user_account_by_hash(
     conn: Connection | None = None,
 ) -> tuple[bool, dict[str, int], Optional[str]]:
     from functions.internal_activation import discard_internal_activation
+    from services import account_email_changes
 
     username = None
     own_transaction = conn is None
@@ -322,6 +342,13 @@ def _admin_delete_user_account_by_hash(
             username = pending_row.username
 
         summary: dict[str, int] = {}
+        if user_row:
+            account_email_changes.cancel(conn, kind="active", account_id=user_row.id)
+            conn.execute(delete(admin_company_link_proposals_table).where(
+                admin_company_link_proposals_table.c.person_id == user_row.id,
+            ))
+        if pending_row:
+            account_email_changes.cancel(conn, kind="pending", account_id=pending_row.id)
         summary["pdfs"] = (
             conn.execute(
                 delete(user_pdfs_table).where(user_pdfs_table.c.personnummer == personnummer_hash)

@@ -19,7 +19,7 @@
         <summary>Meny</summary>
         <nav aria-label="Administration">
           {% for label, links in [
-            ('Handläggning', [('admin', 'Översikt'), ('admin_applications', 'Ansökningar'), ('admin_accounts', 'Konton'), ('admin_company_accounts', 'Företag'), ('admin_certificates', 'Intyg')]),
+            ('Handläggning', [('admin', 'Översikt'), ('admin_applications', 'Ansökningar'), ('admin_accounts', 'Konton'), ('admin_company_accounts', 'Företag'), ('admin_work.certificate_upload', 'Ladda upp intyg')]),
             ('Uppföljning', [('admin_work.mail_history', 'Utskick'), ('admin_work.reminders', 'Påminnelser'), ('admin_invoicing', 'Faktureringsunderlag'), ('admin_work.saved_views', 'Sparade vyer')]),
             ('Administration', [('admin_work.administrators', 'Administratörer'), ('admin_work.audit', 'Historik'), ('admin_advanced', 'Avancerat'), ('admin_guide', 'Guide')])
           ] %}
@@ -46,7 +46,7 @@
       <form class="admin-searchbar" method="post" action="{{ url_for('admin_work.search') }}" role="search" aria-label="Sök i adminpanelen">
         <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
         <label for="admin-quick-search">Sök i adminpanelen</label>
-        <div><input id="admin-quick-search" name="q" type="search" required minlength="2" maxlength="120" autocomplete="off" placeholder="Namn, e-post eller filnamn"><button class="button secondary" type="submit">Sök</button></div>
+        <div><input id="admin-quick-search" name="q" type="search" required minlength="1" maxlength="120" autocomplete="off" placeholder="Namn, e-post eller internt ID"><button class="button secondary" type="submit">Sök</button></div>
       </form>
     {% endif %}
     {% for category, message in get_flashed_messages(with_categories=true) %}

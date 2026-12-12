@@ -1,12 +1,12 @@
 {% extends 'admin_work_base.html' %}
 {% from 'admin_work_record_components.html' import csrf, confirm, field %}
-{% block title %}Bekräfta flytt av företagsåtkomst{% endblock %}
+{% block title %}Granska flytt av företagsåtkomst{% endblock %}
 {% block content %}
 {% set back = url_for('admin_work.company_detail', company_id=item.id, people_page=people_page, requests_page=requests_page, _anchor='kopplingar', **state) %}
 <header class="admin-heading">
     <div>
         <a href="{{ back }}">Tillbaka till företagets kopplingar</a>
-        <h1>Bekräfta flytt av företagsåtkomst</h1>
+        <h1>Granska flytt av företagsåtkomst</h1>
     </div>
 </header>
 <section class="panel" aria-labelledby="move-scope">
@@ -17,15 +17,15 @@
         <div><dt>Åtkomst ges till</dt><dd>{{ destination.company_name }} · {{ destination.orgnr }}</dd></div>
         <div><dt>Mottagande portalinloggning</dt><dd>{{ destination.login_name }} · ID {{ destination.login_id }}</dd></div>
     </dl>
-    <p>Den mottagande portalinloggningen får åtkomst till alla intyg som hör till privatkontot.</p>
+    <p>Den nuvarande åtkomsten finns kvar tills privatkontots innehavare godkänner flytten. Då får den mottagande portalinloggningen åtkomst till privatkontots intyg.</p>
     <form class="form-stack" method="post" data-track-changes>
         {{ csrf(record_csrf) }}
         <input type="hidden" name="action" value="move">
         <input type="hidden" name="move_confirmation" value="{{ confirmation }}">
         {{ field('reason', 'Motivering', type='textarea', required=true, maximum=1000) }}
-        {{ confirm('Jag har granskat mottagaren och vill flytta åtkomsten.') }}
+        {{ confirm('Jag har granskat mottagaren och vill skicka flyttförslaget.') }}
         <div class="admin-actions">
-            <button type="submit" class="button">Bekräfta flytt</button>
+            <button type="submit" class="button">Skicka flyttförslag</button>
             <a href="{{ back }}">Avbryt</a>
         </div>
     </form>

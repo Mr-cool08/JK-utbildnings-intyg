@@ -7,7 +7,7 @@
   <label>Objekttyp
     <select name="typ">
       <option value="">Alla</option>
-      {% for option in ['administratör', 'ansökan', 'person', 'företag', 'intyg', 'utskick', 'raderingsbesked'] %}
+      {% for option in ['administratör', 'ansökan', 'person', 'företag', 'utskick', 'raderingsbesked'] %}
       <option value="{{ option }}"{% if option == kind %} selected{% endif %}>{{ option|capitalize }}</option>
       {% endfor %}
     </select>
@@ -28,7 +28,6 @@
       <td>{{ row.admin }}{% if row.admin_id %} · ID {{ row.admin_id }}{% endif %}</td>
       <td>
         {{ row.object_type|default('Uppgift saknas', true) }}{% if row.object_id %} · {{ row.object_id }}{% endif %}{% if row.result %} · {{ row.result }}{% endif %}
-        {% if row.details and row.object_type %}<small>{{ row.details }}</small>{% endif %}
         {% if row.object_type == 'person' and row.result == 'besked begärt' %}
         <small><a href="{{ url_for('admin_work.audit', typ='raderingsbesked', post=row.id) }}">Visa beskedets utfall</a></small>
         {% endif %}

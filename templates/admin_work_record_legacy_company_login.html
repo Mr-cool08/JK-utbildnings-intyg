@@ -32,20 +32,29 @@
             {% endif %}
         </dl>
         {% if not item.needs_review %}
-        <details class="record-disclosure"{% if failed_action == 'contact' or item.legacy_email %} open{% endif %}>
-            <summary>{{ 'Komplettera verifierad e-postadress' if item.legacy_email else 'Redigera kontaktperson' }}</summary>
+        <details class="record-disclosure"{% if failed_action == 'contact' %} open{% endif %}>
+            <summary>Redigera kontaktperson</summary>
             <form method="post" class="form-stack" data-track-changes>
                 {{ csrf(record_csrf) }}
                 <input type="hidden" name="action" value="contact">
                 <input type="hidden" name="version" value="{{ form.get('version', '') if failed_action == 'contact' else item.version }}">
                 {{ field('name', 'Kontaktperson', form.get('name') if failed_action == 'contact' else item.name, required=true, maximum=200, invalid=error_field == 'name') }}
-                {% if item.legacy_email %}
-                {{ field('email', 'Inloggningens e-postadress', form.get('email') if failed_action == 'contact' else item.email, type='email', maximum=254, invalid=error_field == 'email') }}
-                <p>Den angivna adressen måste matcha den lagrade äldre referensen.</p>
-                {% endif %}
-                <button class="button secondary" type="submit">Spara kontaktuppgifter</button>
+                <button class="button secondary" type="submit">Spara namn</button>
             </form>
         </details>
+        {% if item.legacy_email %}
+        <details class="record-disclosure"{% if failed_action == 'email' %} open{% endif %}>
+            <summary>Komplettera e-postadress</summary>
+            <p>Adressen måste matcha den äldre referensen och bekräftas av kontoinnehavaren.</p>
+            <form method="post" class="form-stack">
+                {{ csrf(record_csrf) }}
+                <input type="hidden" name="action" value="email">
+                <input type="hidden" name="version" value="{{ form.get('version', '') if failed_action == 'email' else item.version }}">
+                {{ field('email', 'Inloggningens e-postadress', form.get('email') if failed_action == 'email' else '', type='email', required=true, maximum=254, invalid=error_field == 'email') }}
+                <button class="button secondary" type="submit">Begär bekräftelse</button>
+            </form>
+        </details>
+        {% endif %}
         {% endif %}
     </section>
     <section class="panel" aria-labelledby="legacy-company-assignment">

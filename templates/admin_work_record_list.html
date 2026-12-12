@@ -30,7 +30,7 @@
     <form class="admin-filters" method="{{ 'post' if listing == 'people' else 'get' }}" action="{{ url_for('admin_work.people_search' if listing == 'people' else endpoint) }}">
         {% if listing == 'people' %}{{ csrf(record_csrf) }}{% endif %}
         {% if listing == 'companies' and link_person %}<input type="hidden" name="person" value="{{ link_person.id }}">{% endif %}
-        {{ field('q', {'applications': 'Sök namn, e-post eller organisation', 'people': 'Sök namn eller e-postadress', 'companies': 'Sök företag eller organisationsnummer', 'billing': 'Sök företag eller organisationsnummer'}[listing], filters.q, type='search', maximum=160) }}
+        {{ field('q', {'applications': 'Sök namn, e-post eller organisation', 'people': 'Sök namn, e-post eller internt ID', 'companies': 'Sök företag eller organisationsnummer', 'billing': 'Sök företag eller organisationsnummer'}[listing], filters.q, type='search', maximum=160) }}
         {% if listing != 'billing' %}
         {% set statuses = application_statuses if listing == 'applications' else ({'active': person_statuses.active, 'pending': person_statuses.pending, 'aldre-epost': 'Äldre e-postreferenser'} if listing == 'people' else company_statuses) %}
         <label class="field" for="status">
@@ -69,16 +69,6 @@
             <a href="{{ url_for(endpoint) }}">Återställ filter</a>
         </div>
     </form>
-    {% if listing == 'people' %}
-    <details class="record-disclosure">
-        <summary>Slå upp exakt personnummer</summary>
-        <form class="form-stack" action="{{ url_for('admin_work.person_lookup') }}" method="post" autocomplete="off">
-            {{ csrf(record_csrf) }}
-            {{ field('personnummer', 'Personnummer', required=true, maximum=32) }}
-            <button type="submit" class="button secondary">Slå upp konto</button>
-        </form>
-    </details>
-    {% endif %}
 </section>
 
 <section class="panel" aria-label="Sökresultat">
