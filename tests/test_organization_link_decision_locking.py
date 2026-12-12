@@ -638,8 +638,10 @@ def test_postgres_move_serializes_higher_priority_portal_activation(
 
     assert companies.get_connection_destination(target["id"])["login_id"] == higher_login_id
     if not activation_first:
-        with pytest.raises(companies.CompanyError, match="inloggningen som företaget använder"):
+        with pytest.raises(companies.CompanyError) as error:
             decide_admin_link_for_test(person_id, target["id"])
+        assert error.value.status == 409
+        assert str(error.value) == "Välj den inloggning som företaget använder i portalen."
     with admin_postgres.connect() as conn:
         links = supervisor_connections_table.c
         assert conn.scalars(select(links.supervisor_email).where(
