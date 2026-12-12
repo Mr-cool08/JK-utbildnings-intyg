@@ -108,6 +108,7 @@ def test_import_creates_pending_account_pdf_and_mail_job(api, empty_db):
         "Test Mottagare",
         _person_hash(),
     )
+    assert pending.activation_generation is not None
     assert (pdf.id, pdf.personnummer, pdf.categories) == (
         result["intyg_id"],
         _person_hash(),

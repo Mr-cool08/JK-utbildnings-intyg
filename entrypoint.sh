@@ -32,8 +32,8 @@ if [ -z "${DATABASE_URL:-}" ]; then
   enable_local_db="${DEV_MODE:-false}"
   enable_local_db="$(printf '%s' "${enable_local_db}" | tr '[:upper:]' '[:lower:]')"
 
-  case "${enable_local_db}:${enable_demo_mode}" in
-    true:*|*:1|*:true|*:on|*:yes|*:ja|*:sant)
+  case "${enable_local_db}" in
+    true)
       local_db_path="${LOCAL_TEST_DB_PATH:-instance/test.db}"
       if [ "${local_db_path}" = ":memory:" ]; then
         export DATABASE_URL="sqlite:///:memory:"
@@ -96,7 +96,7 @@ THREADS="${THREADS:-8}"
 GUNICORN_CMD="gunicorn --bind 0.0.0.0:${APP_PORT} \
     --workers ${WEB_CONCURRENCY} --threads ${THREADS} \
     --access-logfile ${LOG_DIR}/gunicorn-access.log \
-    --access-logformat '%(h)s %(t)s %(m)s %(U)s %(H)s %(s)s %(b)s' \
+    --access-logformat '%(h)s %(t)s %(m)s %(H)s %(s)s %(b)s' \
     --error-logfile ${LOG_DIR}/gunicorn-error.log \
     --timeout 60 \
     --user app --group app \

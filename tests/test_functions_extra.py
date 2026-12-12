@@ -5,6 +5,7 @@ import sys
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 
 import pytest
+from sqlalchemy import select
 
 import functions  # noqa: E402
 
@@ -36,7 +37,14 @@ def test_check_pending_user_and_hash(empty_db):
     functions.admin_create_user("e@example.com", "User", "19900101-1234")
     assert functions.check_pending_user("19900101-1234")
     pnr_hash = functions.hash_value("9001011234")
-    assert functions.check_pending_user_hash(pnr_hash)
+    pending = functions.pending_users_table.c
+    with empty_db.connect() as conn:
+        generation = conn.scalar(select(pending.activation_generation).where(
+            pending.personnummer == pnr_hash,
+        ))
+    assert generation is not None
+    assert functions.check_pending_user_hash(pnr_hash, activation_generation=generation)
+    assert not functions.check_pending_user_hash(pnr_hash)
     assert not functions.check_pending_user("20000101-1234")
 
 

@@ -14,11 +14,19 @@ from pathlib import Path
 from typing import Iterable, Mapping, Sequence, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from werkzeug.serving import WSGIRequestHandler
+
 MASK_PLACEHOLDER = "***"
 _MAX_EMAIL_MATCH_LENGTH = 256
 _EMAIL_PATTERN = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 
 _TZ_WARNING_STATE = threading.local()
+
+
+class AccessLogRequestHandler(WSGIRequestHandler):
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        # Länkar med hemliga värden hör inte hemma i den lokala åtkomstloggen.
+        self.log("info", '"%s %s" %s %s', self.command or "-", self.request_version, code, size)
 
 
 class AppTimezoneFormatter(logging.Formatter):
@@ -141,6 +149,7 @@ _SENSITIVE_KEYS = {
     "apikey",
     "key",
 }
+_SENSITIVE_HEADERS = _SENSITIVE_KEYS | {"referer", "referrer", "location", "x-csrf-token"}
 
 
 def _looks_like_email(value: str) -> bool:
@@ -202,7 +211,7 @@ def mask_headers(headers: Mapping[str, str]) -> dict[str, str]:
     # Mask sensitive headers for logging.
     masked: dict[str, str] = {}
     for key, value in headers.items():
-        if key.lower() in _SENSITIVE_KEYS:
+        if key.lower() in _SENSITIVE_HEADERS:
             masked[key] = "***"
         else:
             masked[key] = value

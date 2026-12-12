@@ -1,81 +1,122 @@
-<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->
 # Adminpanelen
 
-Det här dokumentet beskriver adminpanelen utifrån dagens routes, mallar och API:er.
+Adminpanelen använder egna mallar, stilmallar och JavaScript. Publika
+registreringssidor, privatkontots flöden och företagsportalens ordinarie flöden
+använder sina befintliga gränssnitt.
 
-## Översikt
+## Arbetsytor
 
-Adminpanelen består i huvudsak av följande sidor:
+- **Översikt** visar arbetskö, sparade vyer och senaste administrativa händelser.
+  Sökning öppnar arbetsobjekt via interna ID:n. Exakta personnummeruppslag
+  skickas i formulärkroppen.
+- **Ansökningar, Konton och Företag** samlar uppgifter, beslut och beroenden i
+  detaljvyer. Administrativa åtkomständringar bekräftas och revisionsloggas.
+- **Intyg** har skyddad filvisning, redigering, valda batchåtgärder och
+  radindelade uppladdningsresultat. Verksamhetens skanning och filvalidering
+  körs även vid administrativ uppladdning.
+- **Utskick och påminnelser** visar försök och resultat. Bekräftat återförsök
+  arbetar med det sparade verksamhetsobjektet. Påminnelseförhandsgranskningen
+  använder jobbets urval utan att skicka meddelanden. Om ett raderingsbesked
+  begärs kan resultatet följas i den administrativa historiken efter raderingen.
+- **Faktureringsunderlag** visar aktuella personkopplingar, fakturauppgifter
+  och CSV. Underlaget avser ögonblicksbilden vid rapporttillfället.
+- **Avancerat** visar driftobservationer och interna intygsimporter. Äldre
+  generella skriv-API:er har spärrats. Rätta poster i respektive arbetsvy.
 
-- `/admin` - startsida för admin
-- `/admin/guide` - renderar innehållet från `admin.md`
-- `/admin/konton` - kontohantering
-- `/admin/intyg` - uppladdade och kopplade intyg
-- `/admin/foretagskonto` - företagskonton och användarkopplingar
-- `/admin/ansokningar` - inkomna ansökningar
-- `/admin/fakturering` - översikt för faktureringsunderlag
-- `/admin/avancerat` - avancerad CRUD mot utvalda tabeller
+Använd de aktuella arbetsvyerna för ansökningsbeslut, intygsändringar,
+kontoåtgärder och företagskopplingar. De ersatta skrivvägarna svarar med
+HTTP 410 och hänvisar till arbetsvyn.
 
-## Ansökningar
+## Administratörskonton
 
-Admin-API för ansökningar inkluderar bland annat:
+Första lyckade inloggningen med den befintliga driftens `admin_username` och
+`admin_password` skapar det första databaskontot. Lösenordet lagras hashat.
+När ett administratörskonto finns autentiseras alla administratörer mot
+databasen. Efter verifierad övergång kan de äldre bootstrapuppgifterna tas
+bort från driftskonfigurationen.
 
-- `GET /admin/api/ansokningar`
-- `GET /admin/api/ansokningar/<id>`
-- `POST /admin/api/ansokningar/<id>/godkann`
-- `POST /admin/api/ansokningar/<id>/avslag`
+Aktiva administratörer kan hantera administratörskonton. Administratörstabellen
+är skild från företagskonton och ett stabilt konto-ID följer varje åtgärd.
+En separat framtida rolltabell kan bindas till samma ID. Alla aktiva
+administratörer har samma behörighet i denna version.
 
-Godkännande kan skapa aktiveringslänk både för standardkonto och företagskonto.
+Adminsessionen har en absolut giltighetstid på åtta timmar och kontroll av
+aktiv status och kontoversion vid varje administrativt anrop. Ändringsanrop
+kräver sessionens CSRF-token från formulär, JSON eller HTTP-header.
 
-## Konton
+Lösenordsåterställningen använder en 30 minuter lång engångslänk med
+lagrad digest och kontoversion. Standardursprunget är
+`https://utbildningsintyg.se`. Använd `ADMIN_RECOVERY_ORIGIN` för en
+alternativ HTTPS-adress. Lokal testkörning får använda en loopback-adress.
+Skydda återställningsadressen med samma interna rutiner som andra administrativa
+kontaktvägar.
 
-Kontohanteringen stödjer bland annat:
+## Lokal körning
 
-- listning av aktiva och väntande konton
-- uppdatering av kontouppgifter
-- lösenordsstatus
-- skapande av länk för att skapa lösenord
-- återställning av lösenord
-- borttagning av konto
+`python app.py` lyssnar på loopback som standard. Vid prov från en annan
+enhet kan utvecklingsservern bindas till en uttryckligt vald lokal
+nätverksadress med `DEV_MODE=true` och `APP_DEV_HOST`.
+På Render startar samma kommando Gunicorn på den port tjänsten anger. En
+worker initierar databasen i sin egen process. Antalet trådar och serverns
+tidsgräns följer produktionsbildens standardvärden.
+Flask-felsökaren och automatisk omladdning aktiveras bara vid lokal
+loopbackbindning med `DEV_MODE=true`. Produktionsbilden använder också Gunicorn.
+Varje Gunicorn-process i produktionsbilden använder en egen PostgreSQL-pool.
 
-Det finns även stöd för komplettering av äldre e-posthashar i admin-API:t.
+## Införande och återställning
 
-## Intyg
+1. Verifiera aktuell PostgreSQL-backup och anteckna den körande Git-revisionen.
+2. Låt pågående körningar av det schemalagda påminnelsejobbet och jobbet för
+   interna aktiveringsmejl slutföras och pausa nya körningar. Uppdatera appen
+   och jobben tillsammans i befintligt Compose-projekt. Behåll datavolymer,
+   normala proxyvägar och driftens övriga inställningar. Låt `DEV_MODE` vara avstängt.
+3. Databasen migreras vid uppstart. Logga in med det befintliga
+   administratörskontot, registrera återställningsadressen och prova en extra
+   administratör innan bootstrapuppgifter tas bort.
+4. Prova kontostatus, ansökningsbeslut, en intygsuppladdning, en
+   påminnelseförhandsgranskning och ett kontrollerat utskick. Kontrollera
+   det ordinarie backupjobbet separat. Starta sedan de schemalagda jobben
+   med den nya revisionen.
 
-Admin kan:
+Migrationerna 0026–0029 lägger till administrativ historik och separata
+tabeller för identiteter, stödanteckningar, uppladdningskvitton, utskick och
+påminnelsekörningar. Ett äldre aktiveringsärende som var reserverat vid
+migreringen får status Osäkert. Kontrollera utskicket före ett nytt försök.
 
-- ladda upp flera PDF:er samtidigt
-- kräva kategori per uppladdning
-- uppdatera kategorier
-- ta bort felaktiga dokument
+Migration 0030 gör att ett väntande privatkonto kan få en ny giltig
+aktiveringslänk när administratören rättar adressen. Administratören kan
+därefter skicka aktiveringen från personvyn. Länken till den gamla adressen
+spärras i samma transaktion som adressen rättas.
 
-## Företagskonton
+Nya väntande privatkonton får en unik aktiveringsgeneration. En nyregistrering
+efter radering får en ny generation, så tidigare utskickade länkar förblir
+spärrade. En befintlig äldre länk kan fortsätta fungera för sin ursprungliga
+kontorad när adressen inte har ändrats. Kör samma nya revision i alla processer
+som skapar privatkonton, även den interna intygsintegrationen.
 
-Admin-API:t för företagskonton stödjer:
+Migration 0031 knyter påminnelseförsök till en beständig intygsidentitet.
+Verifierbara leveransspärrar följer intyget. Tidigare leveransrader utan
+säker intygskoppling ligger kvar i den äldre historiken. Migration 0032
+skyddar uppladdningskvitton i SQLite när ett intyg raderas. I PostgreSQL
+bryter den befintliga främmande nyckeln länken från kvittot vid radering.
 
-- skapande av företagskonto
-- koppling mellan organisationsnummer och användare
-- översikt per organisationsnummer
-- borttagning eller byte av koppling
-- radering av företagskonto
+Vid återgång till äldre kod behöver appen och utskicksjobben hanteras
+tillsammans. En gammal revision använder sin tidigare inloggningsmodell
+och behöver de tidigare bootstrapuppgifterna. Den kan även godta äldre
+aktiveringslänkar som har spärrats genom en adressrättning. Håll då den
+äldre aktiveringsvägen stängd tills berörda väntande konton har hanterats.
+Pausa det äldre påminnelsejobbet tills utfallet i den nya
+leveranshistoriken har kontrollerats, eftersom det gamla jobbet använder
+den tidigare historiktabellen. Om databasåterställning behövs används en
+kontrollerad backup med plan för verksamhetsdata som har tillkommit sedan
+backupen skapades.
 
-## Avancerat läge
-
-`/admin/avancerat` använder tabelladministration för utvalda tabeller och har endpoints för:
-
-- schema
-- listning av rader
-- skapande av rad
-- uppdatering av rad
-- radering av rad
-
-Det här läget är till för felsökning och kontrollerad administration, inte för vardaglig handläggning.
-
-## Säkerhet
-
-- Adminsidor kräver inloggning.
-- Flera POST- och PUT-anrop kräver CSRF-token.
-- Felaktiga eller obehöriga anrop loggas.
-- Guiden i `/admin/guide` läser från `admin.md`, så den filen är en del av det faktiska gränssnittet.
+Personer med aktiva företagssessioner behöver logga in igen efter införandet.
+Inloggningen knyts då till kontots aktuella lösenordsversion. Ett redan öppet
+kundformulär för att godkänna en företagskoppling behöver också öppnas igen.
+Godkännandet bekräftar den organisation och inloggning som visas i formuläret. Ett borttaget företagskonto förlorar åtkomst även om
+samma adress senare används i en ny inloggning. Åtkomstloggarna i Gunicorn
+och vid lokal serverstart innehåller metod, status och tid. Flask utelämnar aktiverings- och
+återställningslänkarnas hemliga värden även vid fel.
 
 <!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

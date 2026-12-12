@@ -3,11 +3,8 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
-import atexit
-from functools import partial
-import importlib
-import importlib.util
+from datetime import date, datetime, timedelta
+import hmac
 import io
 import logging
 import mimetypes
@@ -17,8 +14,7 @@ import secrets
 import sys
 from pathlib import Path
 import time
-from typing import Any, Callable, Sequence
-import json
+from typing import Any, Callable
 
 from flask import (
     Flask,
@@ -37,13 +33,13 @@ from flask import (
     url_for,
 )
 from flask.typing import ResponseReturnValue
-from markupsafe import Markup
 from sqlalchemy.exc import SQLAlchemyError
-from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
+from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from config_loader import load_environment
 from functions.logging import (
+    AccessLogRequestHandler,
     configure_module_logger,
     configure_root_logging,
     mask_email,
@@ -56,15 +52,20 @@ from functions.logging import (
 from course_categories import (
     COURSE_CATEGORIES,
     labels_for_slugs,
-    normalize_category_slugs,
 )
 
 from functions.emails import service as email_service
 from functions.pdf import service as pdf
+from functions.pdf_storage import DUPLICATE_PDF_FILENAME_MESSAGE
 from functions.notifications import critical_events
 from functions import security as sec
 from functions.dates import add_months_to_date as _add_months_to_date
 from functions.requests import as_bool, get_request_ip, register_public_submission
+from functions.supervisors import (
+    CompanyLinkApprovalIdentity,
+    SupervisorCredential,
+    get_supervisor_credential,
+)
 
 
 load_environment()
@@ -72,7 +73,17 @@ configure_root_logging()
 mimetypes.add_type("image/webp", ".webp")
 
 import functions
-from functions import internal_activation
+from functions import internal_activation, outbound_mail
+from functions.admin_workspace import administrators as admin_identity_routes
+from functions.admin_workspace import certificates as admin_certificates_routes
+from functions.admin_workspace import communications as admin_communications_routes
+from functions.admin_workspace import core as admin_core
+from functions.admin_workspace import operations as admin_operations
+from functions.admin_workspace import records as admin_records
+from functions.email_change_routes import email_changes
+from functions.organization_links import OrganizationLinkDecision
+from functions.users import PrivateSessionCredential, get_private_session_credential
+from services import admin_work_companies
 
 ensure_csrf_token = sec.ensure_csrf_token
 validate_csrf_token = sec.validate_csrf_token
@@ -103,31 +114,6 @@ def _render_create_supervisor_page(error: str | None = None, invalid: bool = Fal
     return render_template("create_supervisor.html", **common)
 
 
-def _render_basic_markdown(text: str) -> str:
-    rendered_lines = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("## "):
-            rendered_lines.append(f"<h2>{stripped[3:].strip()}</h2>")
-            continue
-        if stripped.startswith("# "):
-            rendered_lines.append(f"<h1>{stripped[2:].strip()}</h1>")
-            continue
-        if stripped:
-            rendered_lines.append(f"<p>{stripped}</p>")
-    return "\n".join(rendered_lines)
-
-
-def render_markdown_content(text: str) -> Markup:
-    markdown_spec = importlib.util.find_spec("markdown")
-    if markdown_spec is None:
-        logger.warning("Markdown-biblioteket saknas, använder enkel renderare.")
-        return Markup(_render_basic_markdown(text))
-    markdown_module = importlib.import_module("markdown")
-    rendered = markdown_module.markdown(text, extensions=["extra"])
-    return Markup(rendered)
-
-
 ALLOWED_PDF_UPLOAD_ERRORS = {
     pdf.NO_UPLOAD_FILE_ERROR,
     pdf.INVALID_UPLOAD_FILENAME_ERROR,
@@ -137,15 +123,7 @@ ALLOWED_PDF_UPLOAD_ERRORS = {
     "Bilden kunde inte konverteras till PDF.",
     "PDF:en blockerades av säkerhetsskannern.",
 }
-ALLOWED_PDF_METADATA_UPDATE_ERRORS = {
-    "Intygsnamnet kan inte vara tomt.",
-    "Intygsnamnet innehåller inga tillåtna tecken.",
-    "Intygsnamnet får vara högst 120 tecken.",
-    "Intygsnamnet måste anges som text.",
-    "Anteckningen måste anges som text.",
-    "Utgångsdatum måste anges som text.",
-    "Antal månader måste anges som text.",
-    "Antal år måste anges som text.",
+ALLOWED_PDF_EXPIRY_ERRORS = {
     "Välj ett utgångsdatum.",
     "Välj ett giltigt utgångsdatum.",
     "Utgångsdatum kan inte vara tidigare än idag.",
@@ -155,8 +133,21 @@ ALLOWED_PDF_METADATA_UPDATE_ERRORS = {
     "Ange ett giltigt antal år.",
     "Antal år kan inte vara mindre än 0.",
     "Antal år får vara högst 100.",
+    "Ange hur många månader intyget gäller.",
+    "Ange hur många år intyget gäller.",
     "Ange antal år, månader eller båda.",
     "Välj ett giltigt alternativ för utgångsdatum.",
+}
+ALLOWED_PDF_METADATA_UPDATE_ERRORS = {
+    *ALLOWED_PDF_EXPIRY_ERRORS,
+    "Intygsnamnet kan inte vara tomt.",
+    "Intygsnamnet innehåller inga tillåtna tecken.",
+    f"Intygsnamnet får vara högst {pdf.EDITABLE_PDF_NAME_MAX_LENGTH} tecken.",
+    "Intygsnamnet måste anges som text.",
+    "Anteckningen måste anges som text.",
+    "Utgångsdatum måste anges som text.",
+    "Antal månader måste anges som text.",
+    "Antal år måste anges som text.",
 }
 ALLOWED_SUPERVISOR_ACTIVATION_ERRORS = {
     "Lösenordet måste vara minst 8 tecken.",
@@ -207,10 +198,11 @@ class SafeUserPayloadError(ValueError):
 
 
 def _safe_user_error(message: str, allowed: set[str], fallback: str) -> str:
-    # Returnera bara godkända felmeddelanden till användaren.
+    # Svara med programmets text även när undantaget matchar en känd text.
     cleaned = (message or "").strip()
-    if cleaned in allowed:
-        return cleaned
+    for public_message in allowed:
+        if public_message == cleaned:
+            return public_message
     return fallback
 
 
@@ -311,7 +303,7 @@ def _request_error_context(extra: dict[str, Any] | None = None) -> dict[str, Any
         mask_hash(session_personnummer) if isinstance(session_personnummer, str) and session_personnummer else None
     )
     context: dict[str, Any] = {
-        "endpoint": request.path,
+        "endpoint": _logging_path(),
         "method": request.method,
         "admin": session.get("admin_username") if session.get("admin_logged_in") else None,
         "user": masked_user,
@@ -330,6 +322,13 @@ def _log_api_error(
     extra: dict[str, Any] | None = None,
 ) -> None:
     # Standardiserad loggning av API-fel med korrelationsdata.
+    if admin_core.is_admin_path():
+        level = logging.WARNING if severity == "warning" else logging.ERROR
+        logger.log(
+            level, "Admin-API-fel (%s), vy=%s, feltyp=%s",
+            status_code, request.endpoint, type(error).__name__ if error else "-",
+        )
+        return
     context = _request_error_context(extra)
     if severity == "warning":
         logger.warning(
@@ -583,7 +582,7 @@ def create_app() -> Flask:
 
     app.config["MAX_CONTENT_LENGTH"] = UPLOAD_MAX_BYTES
     dev_mode = as_bool(os.getenv("DEV_MODE"))
-    debug_mode = dev_mode
+    debug_mode = dev_mode and not as_bool(os.getenv("RENDER"))
     app.config["DEV_MODE"] = dev_mode
     app.config["DEBUG"] = debug_mode
     if not dev_mode:
@@ -611,8 +610,56 @@ def create_app() -> Flask:
 
 
 
-app = create_app()
+def _run_on_render() -> None:
+    from gunicorn.app.wsgiapp import WSGIApplication
 
+    port = int(os.getenv("PORT", "10000"))
+    sys.argv[1:] = [
+        "--bind", f":{port}",
+        "--workers", "1",
+        "--threads", "8",
+        "--timeout", "60",
+        "--log-level", "info",
+        "--access-logformat", "%(h)s %(t)s %(m)s %(H)s %(s)s %(b)s",
+        "wsgi:app",
+    ]
+    server = WSGIApplication()
+    # Låt en worker initiera databasen utan att ärva huvudprocessens anslutningar.
+    server.cfg.set("preload_app", False)
+    server.run()
+
+
+if __name__ == "__main__" and as_bool(os.getenv("RENDER")):
+    # Gunicorn laddar samma WSGI-ingång som produktionsbilden.
+    _run_on_render()
+    raise SystemExit
+
+
+app = create_app()
+app.register_blueprint(admin_core.workspace)
+app.register_blueprint(email_changes)
+app.before_request(admin_core.protect_admin)
+app.after_request(admin_core.admin_response)
+app.context_processor(admin_core.admin_context)
+
+
+
+def _is_account_link_path() -> bool:
+    return request.path.rstrip("/") in (
+        internal_activation.ACTIVATION_PATH, "/kontouppgifter/epostbyte",
+    ) or (
+        request.path.startswith((
+            "/create_user/", "/foretagskonto/skapa/", "/aterstall-losenord/",
+            "/foretagskonto/aterstall-losenord/", "/verify_certificate/",
+            "/kontouppgifter/epostbyte/",
+        ))
+    )
+
+
+def _logging_path() -> str:
+    if _is_account_link_path():
+        return request.url_rule.rule if request.url_rule else "/skyddad-kontolank"
+    return request.path
 
 
 @app.before_request
@@ -623,11 +670,11 @@ def _before_first_request():
 
 @app.before_request
 def _log_request_start() -> None:
-    if _is_pytest_running():
+    if _is_pytest_running() or admin_core.is_admin_path() or _is_account_link_path():
         return
 
     # Skip logging for health check endpoint and other non-essential endpoints
-    if request.endpoint in ("health", "robots_txt", "activate_private_account"):
+    if request.endpoint in ("health", "robots_txt"):
         return
     
     g.request_start = time.monotonic()
@@ -669,16 +716,16 @@ def _log_request_start() -> None:
 
 @app.after_request
 def _log_request_end(response: Response) -> Response:
-    if request.endpoint == "activate_private_account":
+    if _is_account_link_path():
         response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
+    if request.endpoint == "activate_private_account":
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self' 'unsafe-inline'; "
             "style-src 'self' 'unsafe-inline'; form-action 'self'; "
             "base-uri 'none'; frame-ancestors 'none'"
         )
-        return response
-    if _is_pytest_running():
+    if _is_pytest_running() or admin_core.is_admin_path() or _is_account_link_path():
         return response
 
     # Skip logging for health check endpoint and other non-essential endpoints
@@ -726,7 +773,8 @@ def _log_request_end(response: Response) -> Response:
 @app.teardown_request
 def _log_request_exception(exception: BaseException | None) -> None:
     if exception is not None:
-        logger.error("Undantag under begäran: %s", str(exception))
+        detail = type(exception).__name__ if _is_account_link_path() else str(exception)
+        logger.error("Undantag under begäran: %s", detail)
 
 
 
@@ -752,23 +800,103 @@ def health() -> tuple[dict, int]:
 
 
 def _require_admin() -> str:
-    if not session.get("admin_logged_in"):
-        abort(403)
-    return session.get("admin_username", "okänd")
+    return admin_core.actor_name()
+
+
+def _supervisor_session_proof(credential: SupervisorCredential) -> str:
+    key = current_app.secret_key
+    if not key:
+        raise RuntimeError("Sessionsnyckeln saknas.")
+    secret = key.encode() if isinstance(key, str) else key
+    material = f"company-session:{credential.id}:{credential.password_hash}".encode()
+    return hmac.digest(secret, material, "sha256").hex()
+
+
+def _clear_supervisor_session() -> None:
+    for key in (
+        "supervisor_logged_in", "supervisor_email_hash", "supervisor_name",
+        "supervisor_orgnr", "supervisor_proof",
+    ):
+        session.pop(key, None)
+
+
+def _resolve_supervisor_session() -> tuple[str, str] | None:
+    if not session.get("supervisor_logged_in"):
+        return None
+    email_hash = session.get("supervisor_email_hash")
+    if not isinstance(email_hash, str) or not email_hash:
+        return None
+    credential = get_supervisor_credential(email_hash)
+    proof = session.get("supervisor_proof")
+    if (
+        credential is None or not isinstance(proof, str)
+        or not secrets.compare_digest(proof, _supervisor_session_proof(credential))
+    ):
+        _clear_supervisor_session()
+        return None
+    orgnr = session.get("supervisor_orgnr")
+    organization_valid = True
+    if orgnr:
+        try:
+            login = functions.get_supervisor_login_details_for_orgnr(orgnr)
+        except ValueError:
+            login = None
+        organization_valid = login is not None and secrets.compare_digest(
+            login["email_hash"].encode(), email_hash.encode(),
+        )
+    if not organization_valid:
+        _clear_supervisor_session()
+        return None
+    g.supervisor_credential = credential
+    return email_hash, session.get("supervisor_name") or credential.name or "Företagskonto"
 
 
 def _require_supervisor() -> tuple[str, str]:
-    if not session.get("supervisor_logged_in"):
+    supervisor = _resolve_supervisor_session()
+    if supervisor is None:
         abort(403)
-    email_hash = session.get("supervisor_email_hash")
-    if not email_hash:
-        abort(403)
-    supervisor_name = session.get("supervisor_name") or functions.get_supervisor_name_by_hash(
-        email_hash
-    )
-    if supervisor_name:
-        session["supervisor_name"] = supervisor_name
-    return email_hash, supervisor_name or "Företagskonto"
+    return supervisor
+
+
+def _private_session_proof(credential: PrivateSessionCredential) -> str:
+    key = current_app.secret_key
+    if not key:
+        raise RuntimeError("Sessionsnyckeln saknas.")
+    secret = key.encode() if isinstance(key, str) else key
+    material = f"private-session:{credential.id}:{credential.password_hash}".encode()
+    return hmac.digest(secret, material, "sha256").hex()
+
+
+def _clear_private_session() -> None:
+    for key in ("user_logged_in", "personnummer", "personnummer_raw", "username", "private_proof"):
+        session.pop(key, None)
+
+
+def _resolve_private_session() -> tuple[str, PrivateSessionCredential] | None:
+    if not session.get("user_logged_in"):
+        return None
+    identity = session.get("personnummer")
+    proof = session.get("private_proof")
+    if isinstance(identity, str) and isinstance(proof, str):
+        credential = get_private_session_credential(identity)
+        if credential and secrets.compare_digest(proof, _private_session_proof(credential)):
+            return identity, credential
+    _clear_private_session()
+    return None
+
+
+def _private_session_identity() -> tuple[int, str] | None:
+    current = _resolve_private_session()
+    return (current[1].id, current[0]) if current else None
+
+
+def _company_session_identity() -> tuple[int, str] | None:
+    current = _resolve_supervisor_session()
+    return (g.supervisor_credential.id, current[0]) if current else None
+
+
+app.extensions["private_session_identity"] = _private_session_identity
+app.extensions["company_session_identity"] = _company_session_identity
 
 
 @app.context_processor
@@ -827,7 +955,14 @@ def create_user(pnr_hash: str):  # type: ignore[no-untyped-def]
     # Allow a pending user to set a password and activate the account.
     if internal_activation.is_internal_pending_account(pnr_hash):
         return _render_create_supervisor_page(invalid=True), 404
-    logger.info("Hanterar create_user för hash %s", pnr_hash)
+    token = request.args.get("activation_token")
+    generation = None
+    if token is not None:
+        generation = internal_activation.read_private_activation(token, pnr_hash)
+        if generation is None or not functions.check_pending_user_hash(
+            pnr_hash, activation_generation=generation,
+        ):
+            return _render_create_supervisor_page(invalid=True), 404
     if request.method == "POST":
         password = request.form.get("password", "").strip()
         confirm = request.form.get("confirm", "").strip()
@@ -835,9 +970,14 @@ def create_user(pnr_hash: str):  # type: ignore[no-untyped-def]
             return _render_create_supervisor_page(error="Lösenorden måste matcha.", invalid=False)
         if len(password) < 8:
             return _render_create_supervisor_page(error="Lösenordet måste vara minst 8 tecken långt.", invalid=False)
-        logger.debug("Skapar användare med hash %s", pnr_hash)
-        if not functions.user_create_user(password, pnr_hash):
-            logger.warning("Kunde inte skapa användare för hash %s", pnr_hash)
+        if generation is None:
+            activated = functions.user_create_user(password, pnr_hash)
+        else:
+            activated = functions.user_create_user(
+                password, pnr_hash, activation_generation=generation,
+            )
+        if not activated:
+            logger.warning("Kunde inte aktivera det väntande privatkontot.")
             return _render_create_supervisor_page(
                 error=("Kontot kunde inte aktiveras. Kontrollera att länken är giltig."),
                 invalid=False,
@@ -847,21 +987,21 @@ def create_user(pnr_hash: str):  # type: ignore[no-untyped-def]
             "success",
         )
         return redirect("/login")
-    if functions.check_pending_user_hash(pnr_hash):
-        return render_template(
-            "create_supervisor.html",
-            invalid=False,
-            page_title="Skapa konto",
-            heading="Skapa konto",
-            description=(
-                "Välj ett starkt lösenord för ditt konto. "
-                "Lösenordet måste vara minst åtta tecken långt."
-            ),
-            submit_text="Skapa konto",
-            invalid_message="Länken är ogiltig eller har redan använts.",
-        )
-    logger.warning("Användarhash %s hittades inte under create_user", pnr_hash)
-    abort(404, description="Standardkonto hittades inte")
+    if generation is None and not functions.check_pending_user_hash(pnr_hash):
+        logger.warning("Privatkontot hittades inte vid aktivering.")
+        abort(404, description="Standardkonto hittades inte")
+    return render_template(
+        "create_supervisor.html",
+        invalid=False,
+        page_title="Skapa konto",
+        heading="Skapa konto",
+        description=(
+            "Välj ett starkt lösenord för ditt konto. "
+            "Lösenordet måste vara minst åtta tecken långt."
+        ),
+        submit_text="Skapa konto",
+        invalid_message="Länken är ogiltig eller har redan använts.",
+    )
 
 
 @app.route(internal_activation.ACTIVATION_PATH, methods=["GET", "POST"])
@@ -901,7 +1041,7 @@ def activate_private_account() -> ResponseReturnValue:
 
 @app.route("/foretagskonto/skapa/<activation_token>", methods=["GET", "POST"])
 def supervisor_create(activation_token: str):
-    pending_email = functions.get_pending_supervisor_email_by_token(activation_token)
+    pending_account = functions.get_pending_supervisor_by_activation_token(activation_token)
     if request.method == "POST":
         password = request.form.get("password", "").strip()
         confirm = request.form.get("confirm", "").strip()
@@ -911,10 +1051,13 @@ def supervisor_create(activation_token: str):
                 error="Lösenorden måste matcha.",
                 invalid=False,
             )
-        if not pending_email:
+        if pending_account is None:
             return render_template("create_supervisor.html", invalid=True)
+        account_id, pending_email = pending_account
         try:
-            if not functions.supervisor_activate_account(pending_email, password):
+            if not functions.supervisor_activate_account(
+                pending_email, password, account_id=account_id, activation_token=activation_token,
+            ):
                 return render_template(
                     "create_supervisor.html",
                     error="Kontot kunde inte aktiveras. Kontrollera att länken är giltig.",
@@ -936,7 +1079,7 @@ def supervisor_create(activation_token: str):
         logger.info("Handledarkonto aktiverat för %s", mask_email_reference(pending_email))
         return redirect(url_for("supervisor_login"))
 
-    if pending_email:
+    if pending_account is not None:
         return render_template("create_supervisor.html", invalid=False)
     logger.warning("Handledarens aktiveringslänk hittades inte eller har förbrukats")
     return render_template("create_supervisor.html", invalid=True)
@@ -986,10 +1129,12 @@ def supervisor_login():
                 csrf_token=csrf_token,
             )
 
-        normalized_email = details["email"]
         email_hash = details["email_hash"]
+        credential = get_supervisor_credential(email_hash)
         try:
-            valid = functions.verify_supervisor_credentials(normalized_email, password)
+            valid = credential is not None and functions.verify_password(
+                credential.password_hash, password,
+            )
         except ValueError:
             logger.warning(
                 "Ogiltig kontokonfiguration vid företagskontoinloggning för %s",
@@ -1000,7 +1145,7 @@ def supervisor_login():
                 error="Ogiltiga inloggningsuppgifter.",
                 csrf_token=csrf_token,
             )
-        if not valid:
+        if not valid or credential is None:
             logger.warning(
                 "Felaktigt lösenord för företagskonto %s",
                 mask_hash(functions.hash_value(normalized_orgnr)),
@@ -1014,7 +1159,8 @@ def supervisor_login():
         session["supervisor_logged_in"] = True
         session["supervisor_email_hash"] = email_hash
         session["supervisor_orgnr"] = normalized_orgnr
-        supervisor_name = details.get("name") or functions.get_supervisor_name_by_hash(email_hash)
+        session["supervisor_proof"] = _supervisor_session_proof(credential)
+        supervisor_name = details.get("name") or credential.name
         if supervisor_name:
             session["supervisor_name"] = supervisor_name
         logger.info(
@@ -1029,12 +1175,13 @@ def supervisor_login():
 
 @app.route("/foretagskonto", methods=["GET"])
 def supervisor_dashboard():
-    if not session.get("supervisor_logged_in"):
+    supervisor = _resolve_supervisor_session()
+    if supervisor is None:
         return redirect(url_for("supervisor_login"))
-    email_hash, supervisor_name = _require_supervisor()
+    email_hash, supervisor_name = supervisor
     supervisor_orgnr = (session.get("supervisor_orgnr") or "").strip()
     csrf_token = sec.ensure_csrf_token()
-    connections = functions.list_supervisor_connections(email_hash)
+    connections = functions.list_supervisor_connections(email_hash, supervisor_orgnr)
     pdfs_by_user = functions.get_user_pdfs_for_users(
         [entry["personnummer_hash"] for entry in connections]
     )
@@ -1043,8 +1190,8 @@ def supervisor_dashboard():
         person_hash = entry["personnummer_hash"]
         username = (entry.get("username") or "Standardkonto").strip()
         pdfs = pdfs_by_user.get(person_hash, [])
-        for pdf in pdfs:
-            pdf["category_labels"] = labels_for_slugs(pdf.get("categories") or [])
+        for certificate in pdfs:
+            certificate["category_labels"] = labels_for_slugs(certificate.get("categories") or [])
         users.append(
             {
                 "personnummer_hash": person_hash,
@@ -1090,13 +1237,11 @@ def supervisor_dashboard():
 
 def _handle_org_link_request_action(
     request_id: int,
-    action_func: Callable[[int, str, str], tuple[bool, dict[str, str] | None, str]],
-    email_sender: Callable[[str, str], None],
+    action_func: Callable[..., tuple[bool, OrganizationLinkDecision | None, str]],
     success_message: str,
     email_failure_message: str,
     failure_messages: dict[str, str],
     fallback_message: str,
-    email_log_message: str,
 ) -> ResponseReturnValue:
     email_hash, _ = _require_supervisor()
     supervisor_orgnr = (session.get("supervisor_orgnr") or "").strip()
@@ -1112,28 +1257,29 @@ def _handle_org_link_request_action(
         request_id,
         email_hash,
         supervisor_orgnr,
+        supervisor_id=g.supervisor_credential.id,
+        supervisor_password_hash=g.supervisor_credential.password_hash,
+        queue_mail=outbound_mail.queue_organization_link_mail,
     )
     if not success:
         flash(failure_messages.get(reason, fallback_message), "error")
         return redirect(redirect_target)
-    if request_data is None:
-        flash(fallback_message, "error")
-        return redirect(redirect_target)
-
-    try:
-        overview = functions.get_public_organization_overview(supervisor_orgnr)
-    except ValueError:
-        company_name = f"organisationsnummer {supervisor_orgnr}"
-    else:
-        company_name = overview.get("company_name") or f"organisationsnummer {supervisor_orgnr}"
-
-    try:
-        email_sender(request_data["user_email"], company_name)
-    except Exception:
-        logger.exception(email_log_message, request_id)
-        flash(email_failure_message, "error")
-    else:
-        flash(success_message, "success")
+    mail_id = request_data.get("mail_id") if request_data else None
+    if mail_id is not None:
+        try:
+            delivery = outbound_mail.dispatch_mail(
+                mail_id, admin_communications_routes.public_mail_url,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Besked för organisationskoppling %s kunde inte hanteras (%s).",
+                request_id, type(exc).__name__,
+            )
+        else:
+            if delivery.state == "accepted":
+                flash(success_message, "success")
+                return redirect(redirect_target)
+    flash(email_failure_message, "error")
 
     return redirect(redirect_target)
 
@@ -1143,16 +1289,15 @@ def supervisor_approve_organization_link_request_route(request_id: int):
     return _handle_org_link_request_action(
         request_id,
         functions.approve_organization_link_request,
-        email_service.send_organization_link_approved_email,
         "Kopplingen har godk\u00e4nts och privatpersonen har informerats via e-post.",
         "Kopplingen godk\u00e4ndes men bekr\u00e4ftelsemejlet kunde inte skickas till privatpersonen.",
         {
             "missing_request": "F\u00f6rfr\u00e5gan kunde inte hittas.",
             "missing_user": "Privatkontot finns inte l\u00e4ngre kvar.",
             "handled_request": "F\u00f6rfr\u00e5gan \u00e4r redan hanterad.",
+            "invalid_supervisor": "Företagsinloggningen har ändrats. Logga in igen.",
         },
         "Kopplingen kunde inte godk\u00e4nnas.",
-        "Koppling godk\u00e4nd men mejl kunde inte skickas till privatkonto f\u00f6r org-f\u00f6rfr\u00e5gan %s",
     )
 
 
@@ -1161,15 +1306,14 @@ def supervisor_reject_organization_link_request_route(request_id: int):
     return _handle_org_link_request_action(
         request_id,
         functions.reject_organization_link_request,
-        email_service.send_organization_link_rejected_email,
         "F\u00f6rfr\u00e5gan har avslagits och privatpersonen har informerats via e-post.",
         "F\u00f6rfr\u00e5gan avslogs men bekr\u00e4ftelsemejlet kunde inte skickas till privatpersonen.",
         {
             "missing_request": "F\u00f6rfr\u00e5gan kunde inte hittas.",
             "handled_request": "F\u00f6rfr\u00e5gan \u00e4r redan hanterad.",
+            "invalid_supervisor": "Företagsinloggningen har ändrats. Logga in igen.",
         },
         "Kopplingen kunde inte avsl\u00e5s.",
-        "Koppling avslogs men mejl kunde inte skickas till privatkonto f\u00f6r org-f\u00f6rfr\u00e5gan %s",
     )
 
 
@@ -1189,7 +1333,13 @@ def supervisor_link_request_route():
         flash("Personnumret är ogiltigt.", "error")
         return redirect(url_for("supervisor_dashboard"))
 
-    success, reason = functions.create_supervisor_link_request(email_hash, normalized)
+    success, reason = functions.create_supervisor_link_request(
+        email_hash,
+        normalized,
+        supervisor_orgnr=session.get("supervisor_orgnr") or "",
+        supervisor_id=g.supervisor_credential.id,
+        supervisor_password_hash=g.supervisor_credential.password_hash,
+    )
     if success:
         flash("Kopplingsförfrågan har skickats.", "success")
     elif reason == "missing_user":
@@ -1206,12 +1356,13 @@ def supervisor_link_request_route():
 @app.route("/foretagskonto/standardkonto/<person_hash>/pdf/<int:pdf_id>")
 def supervisor_download_pdf(person_hash: str, pdf_id: int):
     email_hash, _ = _require_supervisor()
-    if not functions.supervisor_has_access(email_hash, person_hash):
+    supervisor_orgnr = session.get("supervisor_orgnr") or ""
+    if not functions.supervisor_has_access(email_hash, person_hash, supervisor_orgnr):
         logger.warning(
             "Handledare %s försökte komma åt pdf %s för %s utan behörighet",
-            email_hash,
+            mask_email_reference(email_hash),
             pdf_id,
-            person_hash,
+            mask_hash(person_hash),
         )
         abort(404)
     pdf = functions.get_pdf_content(person_hash, pdf_id)
@@ -1246,16 +1397,16 @@ def _share_supervisor_pdf_items(
     if len(unique_items) > SUPERVISOR_SHARE_MAX_CERTIFICATES:
         return SUPERVISOR_SHARE_TOO_MANY_MESSAGE, 400
 
+    supervisor_orgnr = session.get("supervisor_orgnr") or ""
     person_hashes = list(dict.fromkeys(person_hash for person_hash, _ in unique_items))
-    denied_person_hashes = [
-        person_hash
-        for person_hash in person_hashes
-        if not functions.supervisor_has_access(email_hash, person_hash)
-    ]
+    allowed = functions.supervisor_people_with_access(
+        email_hash, person_hashes, supervisor_orgnr,
+    )
+    denied_person_hashes = [person_hash for person_hash in person_hashes if person_hash not in allowed]
     if denied_person_hashes:
         logger.warning(
             "Handledare %s försökte dela intyg för %s utan behörighet",
-            email_hash,
+            mask_email_reference(email_hash),
             [mask_hash(person_hash) for person_hash in denied_person_hashes],
         )
         return "Åtgärden kunde inte utföras.", 404
@@ -1304,11 +1455,10 @@ def _share_supervisor_pdf_items(
         ]
     owner_name = None if multiple_owners else owner_names[person_hashes[0]]
 
-    revoked_person_hashes = [
-        person_hash
-        for person_hash in person_hashes
-        if not functions.supervisor_has_access(email_hash, person_hash)
-    ]
+    allowed = functions.supervisor_people_with_access(
+        email_hash, person_hashes, supervisor_orgnr,
+    )
+    revoked_person_hashes = [person_hash for person_hash in person_hashes if person_hash not in allowed]
     if revoked_person_hashes:
         logger.warning(
             "Handledarens behörighet ändrades före delning för %s",
@@ -1510,7 +1660,13 @@ def supervisor_remove_connection_route(person_hash: str):
         flash("Formuläret är inte längre giltigt. Ladda om sidan och försök igen.", "error")
         return redirect(redirect_target)
 
-    if functions.supervisor_remove_connection(email_hash, person_hash):
+    if functions.supervisor_remove_connection(
+        email_hash,
+        person_hash,
+        supervisor_id=g.supervisor_credential.id,
+        supervisor_password_hash=g.supervisor_credential.password_hash,
+        supervisor_orgnr=session.get("supervisor_orgnr"),
+    ):
         logger.info(
             "Handledare %s tog bort åtkomst till %s",
             mask_email_reference(email_hash),
@@ -1706,14 +1862,19 @@ def _handle_standard_account_registration():
                     try:
                         def _send_creation_email_before_commit(
                             registration_result: dict[str, str],
-                        ) -> None:
+                        ) -> bool:
+                            identity = registration_result["personnummer_hash"]
+                            token = internal_activation.sign_private_activation(
+                                identity, registration_result["activation_generation"],
+                            )
                             creation_link = url_for(
                                 "create_user",
-                                pnr_hash=registration_result["personnummer_hash"],
+                                pnr_hash=identity,
+                                activation_token=token,
                                 _external=True,
                             )
                             try:
-                                email_service.send_creation_email(
+                                return email_service.send_creation_email(
                                     registration_result["email"],
                                     creation_link,
                                 )
@@ -1827,30 +1988,20 @@ def apply_foretagskonto():
                     )
                 if not form_errors:
                     try:
-                        request_id = functions.create_application_request(
-                            account_type,
-                            form_data["name"],
-                            form_data["email"],
-                            form_data["orgnr"],
-                            form_data.get("company_name"),
-                            form_data.get("comment"),
-                            form_data.get("invoice_address"),
-                            form_data.get("invoice_contact"),
-                            form_data.get("invoice_reference"),
-                        )
-                        logger.info(
-                            "Ny ansökan %s mottagen från %s",
-                            request_id,
-                            mask_hash(functions.hash_value(form_data["email"].lower())),
-                        )
-                        try:
-                            email_service.new_application_email_to_support(
-                                account_type=account_type
+                        with functions.get_engine().begin() as conn:
+                            request_id = functions.create_application_request(
+                                account_type,
+                                form_data["name"],
+                                form_data["email"],
+                                form_data["orgnr"],
+                                form_data.get("company_name"),
+                                form_data.get("comment"),
+                                form_data.get("invoice_address"),
+                                form_data.get("invoice_contact"),
+                                form_data.get("invoice_reference"),
+                                connection=conn,
                             )
-                        except Exception:  # pragma: no cover - e-postfel ska inte stoppa ansökan
-                            logger.exception(
-                                "Ansökan sparades men supportmejl kunde inte skickas"
-                            )
+                            job_id = outbound_mail.queue_application_received_mail(conn, request_id)
                     except ValueError as exc:
                         message = str(exc)
                         form_errors.append(message)
@@ -1861,6 +2012,13 @@ def apply_foretagskonto():
                             "Det gick inte att skicka ansökan just nu. Försök igen senare."
                         )
                     else:
+                        try:
+                            outbound_mail.dispatch_mail(job_id, admin_communications_routes.public_mail_url)
+                        except Exception as exc:  # pragma: no cover - ansökan och utskick är sparade
+                            logger.warning(
+                                "Ansökan %s sparades men supportmejlet kunde inte hanteras (%s).",
+                                request_id, type(exc).__name__,
+                            )
                         # Make the client-facing confirmation explicit about which account type was submitted
                         display_type = (
                             "företagskonto" if account_type == "foretagskonto" else "standardkonto"
@@ -1969,7 +2127,7 @@ def login():
             )
         password = request.form["password"]
         personnummer_hash = functions.hash_value(personnummer)
-        if password == "":
+        if not password:
             logger.warning("Tomt lösenord angavs för %s", mask_hash(personnummer_hash))
             return (
                 render_template(
@@ -1980,11 +2138,13 @@ def login():
                 401,
             )
         logger.debug("Inloggningsförsök för %s", mask_hash(personnummer_hash))
-        if functions.check_personnummer_password(personnummer, password):
+        credential = get_private_session_credential(personnummer_hash)
+        if credential and functions.verify_password(credential.password_hash, password):
             session["user_logged_in"] = True
             session["personnummer"] = personnummer_hash
             session["personnummer_raw"] = personnummer
-            session["username"] = functions.get_username_by_personnummer_hash(personnummer_hash)
+            session["username"] = credential.name
+            session["private_proof"] = _private_session_proof(credential)
             logger.info("Användare %s loggade in", mask_hash(personnummer_hash))
             return redirect("/dashboard")
 
@@ -2011,24 +2171,84 @@ def login():
     return render_template("user_login.html", csrf_token=csrf_token)
 
 
+def _company_link_selection_proof(
+    personnummer_hash: str,
+    kind: str,
+    row_id: int,
+    reference: str,
+    created_at: datetime,
+    *,
+    approval_owner: CompanyLinkApprovalIdentity | None = None,
+) -> str:
+    key = current_app.secret_key
+    if not key:
+        raise RuntimeError("Sessionsnyckeln saknas.")
+    secret = key.encode() if isinstance(key, str) else key
+    fields = (
+        "customer-company-link", personnummer_hash, kind, str(row_id),
+        reference, created_at.isoformat(),
+    )
+    if approval_owner is not None:
+        # Den saltade lösenordsversionen byts vid aktivering och lösenordsåterställning.
+        fields += (
+            str(approval_owner.company_id), str(approval_owner.login_id),
+            approval_owner.orgnr, approval_owner.password_version,
+        )
+    return hmac.digest(secret, "\0".join(fields).encode(), "sha256").hex()
+
+
+def _company_link_form_proof(field: str) -> str | None:
+    proof = request.form.get(field, "")
+    return proof if re.fullmatch(r"[a-f0-9]{64}", proof) else None
+
+
+def _company_link_selection_verifier(
+    personnummer_hash: str, kind: str, row_id: int,
+) -> Callable[[str, datetime], bool] | None:
+    proof = _company_link_form_proof(f"{kind}_proof")
+    if proof is None:
+        return None
+
+    def verify(reference: str, created_at: datetime) -> bool:
+        expected = _company_link_selection_proof(
+            personnummer_hash, kind, row_id, reference, created_at,
+        )
+        return secrets.compare_digest(proof, expected)
+
+    return verify
+
+
+def _company_link_approval_verifier(
+    personnummer_hash: str, request_id: int,
+) -> Callable[[str, datetime, CompanyLinkApprovalIdentity], bool] | None:
+    proof = _company_link_form_proof("request_proof")
+    if proof is None:
+        return None
+
+    def verify(reference: str, created_at: datetime, owner: CompanyLinkApprovalIdentity) -> bool:
+        expected = _company_link_selection_proof(
+            personnummer_hash, "approval", request_id, reference, created_at,
+            approval_owner=owner,
+        )
+        return secrets.compare_digest(proof, expected)
+
+    return verify
+
+
 @app.route("/dashboard", methods=["GET"])
 def dashboard():
     # Visa alla PDF:er för den inloggade användaren.
-    if not session.get("user_logged_in"):
+    current = _resolve_private_session()
+    if current is None:
         logger.debug("Oautentiserad åtkomst till dashboard")
         return redirect("/login")
-    pnr_hash = session.get("personnummer")
-    user_name = session.get("username")
-    if not user_name and pnr_hash:
-        user_name = functions.get_username_by_personnummer_hash(pnr_hash)
-        if user_name:
-            session["username"] = user_name
-    if not pnr_hash:
-        return redirect("/login")
+    pnr_hash, credential = current
     pdfs = functions.get_user_pdfs(pnr_hash)
-    for pdf in pdfs:
-        pdf["category_labels"] = labels_for_slugs(pdf.get("categories", []))
-        pdf["editable_name"] = _editable_pdf_name(pdf)
+    for certificate in pdfs:
+        certificate["category_labels"] = labels_for_slugs(
+            certificate.get("categories", [])
+        )
+        certificate["editable_name"] = _editable_pdf_name(certificate)
     grouped_pdfs = []
     groups_by_slug = {}
     for slug, label in COURSE_CATEGORIES:
@@ -2040,16 +2260,16 @@ def dashboard():
         "label": "Okategoriserade intyg",
         "pdfs": [],
     }
-    for pdf in pdfs:
-        categories = pdf.get("categories") or []
+    for certificate in pdfs:
+        categories = certificate.get("categories") or []
         matched = False
         for slug in categories:
             group = groups_by_slug.get(slug)
             if group is not None:
-                group["pdfs"].append(pdf)
+                group["pdfs"].append(certificate)
                 matched = True
         if not matched:
-            uncategorized_group["pdfs"].append(pdf)
+            uncategorized_group["pdfs"].append(certificate)
     visible_groups = [group for group in grouped_pdfs if group["pdfs"]]
     if uncategorized_group["pdfs"]:
         visible_groups.append(uncategorized_group)
@@ -2069,10 +2289,25 @@ def dashboard():
                 "count": len(uncategorized_group["pdfs"]),
             }
         )
-    pending_link_requests = functions.list_user_link_requests(pnr_hash)
+
+    def sign_approval(
+        request_id: int, reference: str, created_at: datetime, owner: CompanyLinkApprovalIdentity,
+    ) -> str:
+        return _company_link_selection_proof(
+            pnr_hash, "approval", request_id, reference, created_at, approval_owner=owner,
+        )
+
+    pending_link_requests = functions.list_user_link_requests(pnr_hash, sign_approval=sign_approval)
     supervisor_connections = functions.list_user_supervisor_connections(pnr_hash)
-    logger.debug("Dashboard för %s visar %d pdfer", pnr_hash, len(pdfs))
-    user_name = _format_display_name(user_name)
+    for kind, rows in (
+        ("request", pending_link_requests), ("connection", supervisor_connections),
+    ):
+        for row in rows:
+            row["action_proof"] = _company_link_selection_proof(
+                pnr_hash, kind, row[f"{kind}_id"],
+                row["supervisor_email"], row["created_at"],
+            )
+    logger.debug("Dashboard för %s visar %d pdfer", mask_hash(pnr_hash), len(pdfs))
     csrf_token = sec.ensure_csrf_token()
     return render_template(
         "dashboard.html",
@@ -2080,8 +2315,9 @@ def dashboard():
         course_categories=COURSE_CATEGORIES,
         category_summary=category_summary,
         grouped_pdfs=visible_groups,
-        user_name=user_name,
+        user_name=_format_display_name(credential.name),
         pending_link_requests=pending_link_requests,
+        admin_link_proposals=admin_work_companies.list_link_proposals(pnr_hash),
         supervisor_connections=supervisor_connections,
         csrf_token=csrf_token,
         today_iso=date.today().isoformat(),
@@ -2110,7 +2346,7 @@ def _pdf_upload_error_message(exc: ValueError) -> str:
 @app.post("/dashboard/ladda-upp/kontrollera-filnamn")
 def user_upload_filename_check_route() -> ResponseReturnValue:
     personnummer = session.get("personnummer_raw")
-    if not session.get("user_logged_in") or not personnummer:
+    if _resolve_private_session() is None or not personnummer:
         return jsonify({"fel": "Du måste vara inloggad för att ladda upp intyg."}), 401
 
     payload = request.get_json(silent=True)
@@ -2126,8 +2362,8 @@ def user_upload_filename_check_route() -> ResponseReturnValue:
 
     try:
         pdf.ensure_pdf_upload_filenames_available(personnummer, [(filename, mimetype)])
-    except pdf.DuplicatePdfFilenameError as exc:
-        return jsonify({"fel": str(exc)}), 409
+    except pdf.DuplicatePdfFilenameError:
+        return jsonify({"fel": DUPLICATE_PDF_FILENAME_MESSAGE}), 409
     except ValueError as exc:
         return jsonify({"fel": _pdf_upload_error_message(exc)}), 400
 
@@ -2136,7 +2372,8 @@ def user_upload_filename_check_route() -> ResponseReturnValue:
 
 @app.post("/dashboard/ladda-upp")
 def user_upload_pdf_route() -> ResponseReturnValue:
-    if not session.get("user_logged_in"):
+    current = _resolve_private_session()
+    if current is None:
         if _is_ajax_pdf_upload():
             return _user_pdf_upload_error(
                 "Du måste vara inloggad för att ladda upp intyg.", 401
@@ -2178,19 +2415,24 @@ def user_upload_pdf_route() -> ResponseReturnValue:
             expiry_years_raw,
         )
     except ValueError as exc:
-        return _user_pdf_upload_error(str(exc))
+        return _user_pdf_upload_error(
+            _safe_user_error(str(exc), ALLOWED_PDF_EXPIRY_ERRORS, "Ogiltigt utgångsdatum.")
+        )
 
     try:
-        pdf.save_pdf_for_user(
+        save_pdf_for_user(
             personnummer,
             uploaded_file,
             [category],
             note=note,
             expires_on=expires_on,
             logger=logger,
+            expected_credential=current[1],
         )
-    except pdf.DuplicatePdfFilenameError as exc:
+    except pdf.UploadAccountChanged as exc:
         return _user_pdf_upload_error(str(exc), 409)
+    except pdf.DuplicatePdfFilenameError:
+        return _user_pdf_upload_error(DUPLICATE_PDF_FILENAME_MESSAGE, 409)
     except ValueError as exc:
         return _user_pdf_upload_error(_pdf_upload_error_message(exc))
     except Exception:
@@ -2204,53 +2446,96 @@ def user_upload_pdf_route() -> ResponseReturnValue:
     return redirect(dashboard_url)
 
 
+@app.post("/dashboard/kopplingsforslag/<int:proposal_id>")
+def user_decide_admin_link_proposal(proposal_id: int) -> ResponseReturnValue:
+    current = _resolve_private_session()
+    if current is None:
+        return redirect(url_for("login"))
+    if not validate_csrf_token():
+        flash(CSRF_EXPIRED_MESSAGE, "error")
+        return redirect(url_for("dashboard"), code=303)
+    decision = request.form.get("decision")
+    if decision not in {"approve", "reject"} or not 0 < proposal_id <= 2_147_483_647:
+        flash("Välj ett giltigt beslut för kopplingen.", "error")
+        return redirect(url_for("dashboard"), code=303)
+    identity, credential = current
+    approve = decision == "approve"
+    try:
+        admin_work_companies.decide_link_proposal(
+            identity, proposal_id, approve=approve, expected_account_id=credential.id,
+            expected_password_hash=credential.password_hash,
+        )
+    except admin_work_companies.CompanyError as error:
+        flash(str(error), "error")
+    else:
+        flash("Kopplingen är nu aktiv." if approve else "Kopplingsförslaget har avböjts.", "success")
+    return redirect(url_for("dashboard"), code=303)
+
+
 @app.post("/dashboard/kopplingsforfragan/<supervisor_hash>/godkann")
 def user_accept_link_request_route(supervisor_hash: str):
-    if not session.get("user_logged_in"):
-        return redirect("/login")
-    if not validate_csrf_token(allow_if_absent=True):
-        flash("Formuläret är inte längre giltigt. Ladda om sidan och försök igen.", "error")
-        return redirect("/dashboard")
-    personnummer_hash = session.get("personnummer")
-    if not personnummer_hash:
-        flash("Inte inloggad.", "error")
-        return redirect("/login")
-    if functions.user_accept_link_request(personnummer_hash, supervisor_hash):
-        flash("Kopplingen är nu aktiv.", "success")
-    else:
-        flash("Kopplingsförfrågan kunde inte godkännas.", "error")
-    return redirect("/dashboard")
+    return _handle_user_link_request_action(supervisor_hash, approve=True)
 
 
 @app.post("/dashboard/kopplingsforfragan/<supervisor_hash>/avsla")
 def user_reject_link_request_route(supervisor_hash: str):
-    if not session.get("user_logged_in"):
+    return _handle_user_link_request_action(supervisor_hash, approve=False)
+
+
+@app.post("/dashboard/kopplingsforfragan/id/<int:request_id>/godkann")
+def user_accept_link_request_by_id_route(request_id: int):
+    return _handle_user_link_request_action(request_id, approve=True)
+
+
+@app.post("/dashboard/kopplingsforfragan/id/<int:request_id>/avsla")
+def user_reject_link_request_by_id_route(request_id: int):
+    return _handle_user_link_request_action(request_id, approve=False)
+
+
+def _handle_user_link_request_action(selection: int | str, *, approve: bool):
+    current = _resolve_private_session()
+    if current is None:
         return redirect("/login")
-    if not validate_csrf_token(allow_if_absent=True):
-        flash("Formuläret är inte längre giltigt. Ladda om sidan och försök igen.", "error")
+    by_id = isinstance(selection, int)
+    if not validate_csrf_token(allow_if_absent=not by_id):
+        flash(CSRF_EXPIRED_MESSAGE, "error")
         return redirect("/dashboard")
-    personnummer_hash = session.get("personnummer")
-    if not personnummer_hash:
-        flash("Inte inloggad.", "error")
-        return redirect("/login")
-    if functions.user_reject_link_request(personnummer_hash, supervisor_hash):
-        flash("Kopplingsförfrågan har avböjts.", "success")
+    personnummer_hash = current[0]
+    if approve:
+        if not isinstance(selection, int):
+            flash(CSRF_EXPIRED_MESSAGE, "error")
+            return redirect("/dashboard")
+        verify_approval = _company_link_approval_verifier(personnummer_hash, selection)
+        success = verify_approval is not None and functions.user_accept_link_request(
+            personnummer_hash, selection, verify_approval=verify_approval,
+        )
+    elif isinstance(selection, int):
+        verify = _company_link_selection_verifier(personnummer_hash, "request", selection)
+        success = verify is not None and functions.user_reject_link_request(
+            personnummer_hash, selection, verify_selection=verify,
+        )
     else:
-        flash("Kopplingsförfrågan kunde inte avböjas.", "error")
+        success = functions.user_reject_link_request(personnummer_hash, selection)
+    if success:
+        flash("Kopplingen är nu aktiv." if approve else "Kopplingsförfrågan har avböjts.", "success")
+    else:
+        flash(
+            "Kopplingsförfrågan kunde inte godkännas. Ladda om sidan och försök igen." if approve
+            else "Kopplingsförfrågan kunde inte avböjas.",
+            "error",
+        )
     return redirect("/dashboard")
 
 
 @app.post("/dashboard/kopplingar/<supervisor_hash>/ta-bort")
 def user_remove_supervisor_connection_route(supervisor_hash: str):
-    if not session.get("user_logged_in"):
+    current = _resolve_private_session()
+    if current is None:
         return redirect("/login")
     if not validate_csrf_token(allow_if_absent=True):
         flash("Formuläret är inte längre giltigt. Ladda om sidan och försök igen.", "error")
         return redirect("/dashboard")
-    personnummer_hash = session.get("personnummer")
-    if not personnummer_hash:
-        flash("Inte inloggad.", "error")
-        return redirect("/login")
+    personnummer_hash = current[0]
     if functions.user_remove_supervisor_connection(personnummer_hash, supervisor_hash):
         flash("Kopplingen har tagits bort.", "success")
     else:
@@ -2260,16 +2545,17 @@ def user_remove_supervisor_connection_route(supervisor_hash: str):
 
 @app.post("/dashboard/kopplingar/id/<int:connection_id>/ta-bort")
 def user_remove_supervisor_connection_by_id_route(connection_id: int):
-    if not session.get("user_logged_in"):
+    current = _resolve_private_session()
+    if current is None:
         return redirect("/login")
-    if not validate_csrf_token(allow_if_absent=True):
+    if not validate_csrf_token():
         flash("Formuläret är inte längre giltigt. Ladda om sidan och försök igen.", "error")
         return redirect("/dashboard")
-    personnummer_hash = session.get("personnummer")
-    if not personnummer_hash:
-        flash("Inte inloggad.", "error")
-        return redirect("/login")
-    if functions.user_remove_supervisor_connection_by_id(personnummer_hash, connection_id):
+    personnummer_hash = current[0]
+    verify = _company_link_selection_verifier(personnummer_hash, "connection", connection_id)
+    if verify is not None and functions.user_remove_supervisor_connection_by_id(
+        personnummer_hash, connection_id, verify_selection=verify,
+    ):
         flash("Kopplingen har tagits bort.", "success")
     else:
         flash("Kopplingen kunde inte tas bort.", "error")
@@ -2278,7 +2564,7 @@ def user_remove_supervisor_connection_by_id_route(connection_id: int):
 
 @app.post("/dashboard/intyg/<int:pdf_id>/ta-bort")
 def user_delete_pdf_route(pdf_id: int):
-    if not session.get("user_logged_in"):
+    if _resolve_private_session() is None:
         return redirect("/login")
 
     if not validate_csrf_token(allow_if_absent=True):
@@ -2304,7 +2590,8 @@ def user_delete_pdf_route(pdf_id: int):
 
 @app.post("/dashboard/intyg/<int:pdf_id>/uppdatera")
 def user_update_pdf_route(pdf_id: int):
-    if not session.get("user_logged_in"):
+    current = _resolve_private_session()
+    if current is None:
         return jsonify({"fel": "Du måste vara inloggad för att uppdatera intyg."}), 401
 
     if not validate_csrf_token():
@@ -2313,7 +2600,7 @@ def user_update_pdf_route(pdf_id: int):
     personnummer = session.get("personnummer_raw")
     if not personnummer:
         return jsonify({"fel": "Kunde inte identifiera användaren. Logga in igen."}), 400
-    personnummer_hash = functions.hash_value(personnummer)
+    personnummer_hash = current[0]
 
     payload = request.get_json(silent=True) or {}
     if not isinstance(payload, dict):
@@ -2343,7 +2630,7 @@ def user_update_pdf_route(pdf_id: int):
             "Antal år",
         ).strip()
     except ValueError as exc:
-        current_app.logger.info("PDF update payload validation failed: %s", exc)
+        current_app.logger.info("PDF update payload validation failed")
         return (
             jsonify(
                 {
@@ -2379,8 +2666,11 @@ def user_update_pdf_route(pdf_id: int):
             current_expires_on=current_expires_on,
         )
     except ValueError as exc:
-        current_app.logger.info("PDF metadata update validation failed: %s", exc)
-        return jsonify({"fel": str(exc)}), 400
+        current_app.logger.info("PDF metadata update validation failed")
+        message = _safe_user_error(
+            str(exc), ALLOWED_PDF_METADATA_UPDATE_ERRORS, "Ogiltig begäran."
+        )
+        return jsonify({"fel": message}), 400
 
     try:
         updated = functions.update_user_pdf_metadata(
@@ -2390,8 +2680,8 @@ def user_update_pdf_route(pdf_id: int):
             note,
             expires_on,
         )
-    except pdf.DuplicatePdfFilenameError as exc:
-        return jsonify({"fel": str(exc)}), 409
+    except pdf.DuplicatePdfFilenameError:
+        return jsonify({"fel": DUPLICATE_PDF_FILENAME_MESSAGE}), 409
     except Exception:
         logger.exception("Kunde inte uppdatera intyg %s för användare", pdf_id)
         return jsonify({"fel": "Ett fel inträffade när intyget skulle uppdateras."}), 500
@@ -2420,19 +2710,12 @@ def user_update_pdf_route(pdf_id: int):
 
 @app.route("/dashboard/upload", methods=["GET"])
 def user_upload_page():
-    if not session.get("user_logged_in"):
+    current = _resolve_private_session()
+    if current is None:
         logger.debug("Oautentiserad åtkomst till uppladdningssidan")
         return redirect("/login")
 
-    personnummer_hash = session.get("personnummer")
-    if not personnummer_hash:
-        return redirect("/login")
-
-    user_name = session.get("username")
-    if not user_name:
-        user_name = functions.get_username_by_personnummer_hash(personnummer_hash)
-        if user_name:
-            session["username"] = user_name
+    personnummer_hash, credential = current
 
     csrf_token = sec.ensure_csrf_token()
     certificate_count = functions.count_user_pdfs(personnummer_hash)
@@ -2440,7 +2723,7 @@ def user_upload_page():
         "upload_intyg.html",
         course_categories=COURSE_CATEGORIES,
         csrf_token=csrf_token,
-        user_name=_format_display_name(user_name),
+        user_name=_format_display_name(credential.name),
         certificate_count=certificate_count,
         today_iso=date.today().isoformat(),
         max_upload_mb=UPLOAD_MAX_MB,
@@ -2452,12 +2735,11 @@ def user_upload_page():
 @app.route("/my_pdfs/<int:pdf_id>")
 def download_pdf(pdf_id: int):
     # Serve a stored PDF for the logged-in user from the database.
-    if not session.get("user_logged_in"):
+    current = _resolve_private_session()
+    if current is None:
         logger.debug("Oautentiserat nedladdningsförsök för %s", pdf_id)
         return redirect("/login")
-    pnr_hash = session.get("personnummer")
-    if not pnr_hash:
-        return redirect("/login")
+    pnr_hash = current[0]
     as_attachment = request.args.get("download", "1") != "0"
     pdf = functions.get_pdf_content(pnr_hash, pdf_id)
     if not pdf:
@@ -2482,7 +2764,8 @@ def download_pdf(pdf_id: int):
 @app.route("/share_pdf", methods=["POST"])
 def share_pdf() -> tuple[Response, int]:  # pragma: no cover
     # Share a PDF with a recipient via e-post.
-    if not session.get("user_logged_in"):
+    current = _resolve_private_session()
+    if current is None:
         logger.debug("Oautentiserat delningsförsök")
         return jsonify({"fel": "Du måste vara inloggad för att dela intyg."}), 401
 
@@ -2533,10 +2816,7 @@ def share_pdf() -> tuple[Response, int]:  # pragma: no cover
         logger.debug("Tom recipient_email i share_pdf: %r", payload)
         return jsonify({"fel": "Ange en e-postadress."}), 400
 
-    pnr_hash = session.get("personnummer")
-    if not pnr_hash:
-        logger.error("Delningsbegäran saknar personnummer i session. Nycklar: %s", sorted(session.keys()))
-        return jsonify({"fel": "Saknar användaruppgifter."}), 400
+    pnr_hash, credential = current
 
     attachments: list[tuple[str, bytes]] = []
     attachment_category_labels: list[list[str]] = []
@@ -2553,11 +2833,7 @@ def share_pdf() -> tuple[Response, int]:  # pragma: no cover
             labels_for_slugs(pdf_metadata.get("categories") or [])
         )
 
-    sender_name = session.get("username")
-    if not sender_name:
-        sender_name = functions.get_username_by_personnummer_hash(pnr_hash)
-        if sender_name:
-            session["username"] = sender_name
+    sender_name = session.get("username") or credential.name
 
     sender_display = (sender_name or "").strip() or "Ett standardkonto"
 
@@ -2608,12 +2884,11 @@ def share_pdf() -> tuple[Response, int]:  # pragma: no cover
 @app.route("/view_pdf/<int:pdf_id>")
 def view_pdf(pdf_id: int):
     # Redirect to a direct download of the specified PDF.
-    if not session.get("user_logged_in"):
+    current = _resolve_private_session()
+    if current is None:
         logger.debug("Oautentiserat visningsförsök för %s", pdf_id)
         return redirect("/login")
-    pnr_hash = session.get("personnummer")
-    if not pnr_hash:
-        return redirect("/login")
+    pnr_hash = current[0]
     pdf = functions.get_pdf_metadata(pnr_hash, pdf_id)
     if not pdf:
         logger.warning("PDF %s hittades inte för användare %s", pdf_id, pnr_hash)
@@ -2624,177 +2899,7 @@ def view_pdf(pdf_id: int):
 
 @app.route("/admin", methods=["POST", "GET"])
 def admin():  # pragma: no cover
-    # Admin dashboard for uploading certificates and creating users.
-    if request.method == "POST":
-        if not session.get("admin_logged_in"):
-            logger.warning("Obehörigt admin-POST-anrop")
-            return redirect("/error", code=401)
-
-        try:
-            # --- Grab form data ---
-            email_input = request.form.get("email", "").strip()
-            username = request.form.get("username", "").strip()
-            personnummer = functions.normalize_personnummer(
-                request.form.get("personnummer", "").strip()
-            )
-            normalized_email = functions.normalize_email(email_input)
-            email = normalized_email
-            email_hash = functions.hash_value(email)
-            pnr_hash = functions.hash_value(personnummer)
-
-            raw_categories = request.form.getlist("categories")
-            pdf_files = request.files.getlist("pdf")
-            if not raw_categories:
-                logger.warning("Adminuppladdning saknar kategorier (inget val)")
-                return jsonify({"status": "error", "message": "Välj kategori för varje PDF."}), 400
-            if not pdf_files:
-                logger.warning("Adminuppladdning utan PDF")
-                return jsonify({"status": "error", "message": "PDF-fil saknas"}), 400
-
-            if len(raw_categories) != len(pdf_files):
-                logger.warning(
-                    "Adminuppladdning med mismatch i kategorier och filer (kategorier=%d, filer=%d)",
-                    len(raw_categories),
-                    len(pdf_files),
-                )
-                return jsonify({"status": "error", "message": "Välj kategori för varje PDF."}), 400
-
-            logger.debug(
-                "Adminuppladdning för %s med kategorier %s",
-                mask_hash(pnr_hash),
-                raw_categories,
-            )
-
-            normalized_categories = []
-            for idx, raw in enumerate(raw_categories):
-                selected = normalize_category_slugs([raw])
-                if len(selected) != 1:
-                    logger.warning(
-                        "Adminuppladdning med ogiltig kategori för fil %d (värde=%r)",
-                        idx,
-                        raw,
-                    )
-                    return jsonify(
-                        {"status": "error", "message": "Välj giltig kategori för varje PDF."}
-                    ), 400
-                normalized_categories.append(selected[0])
-
-            # --- Check if user exists ---
-            user_exists = functions.get_user_info(personnummer) or functions.check_user_exists(
-                email
-            )
-            pending_exists = functions.check_pending_user_hash(pnr_hash)
-
-            # --- Save PDFs ---
-            pdf_records = pdf.save_pdfs_for_user(
-                personnummer,
-                [
-                    (file_storage, [category])
-                    for file_storage, category in zip(pdf_files, normalized_categories)
-                ],
-                logger=logger,
-            )
-
-            # --- Return early for existing or pending users ---
-            if user_exists:
-                logger.info(
-                    "PDF:er uppladdade för befintlig användare %s (%d filer)",
-                    mask_hash(pnr_hash),
-                    len(pdf_records),
-                )
-                return jsonify(
-                    {
-                        "status": "success",
-                        "message": "PDF:er uppladdade för befintligt standardkonto",
-                    }
-                )
-
-            if pending_exists:
-                logger.info(
-                    "PDF:er uppladdade för väntande användare %s (%d filer)",
-                    mask_hash(pnr_hash),
-                    len(pdf_records),
-                )
-                return jsonify(
-                    {
-                        "status": "success",
-                        "message": "Standardkontot väntar redan på aktivering. PDF:er uppladdade.",
-                    }
-                )
-
-            # --- Create new pending user ---
-            if functions.admin_create_user(email, username, personnummer):
-                link = url_for("create_user", pnr_hash=pnr_hash, _external=True)
-                try:
-                    email_service.send_creation_email(email, link)
-                except RuntimeError as e:
-                    logger.error(
-                        "Misslyckades med att skicka skapandemejl till %s",
-                        mask_hash(email_hash),
-                        exc_info=True,
-                    )
-                    return jsonify(
-                        {
-                            "status": "error",
-                            "message": "Det gick inte att skicka inloggningslänken via e-post.",
-                        }
-                    ), 500
-
-                logger.info("Admin skapade användare %s", mask_hash(pnr_hash))
-                return jsonify(
-                    {"status": "success", "message": "Standardkonto skapat", "link": link}
-                )
-
-            logger.error("Misslyckades med att skapa väntande användare för %s", mask_hash(pnr_hash))
-            return jsonify({"status": "error", "message": "Kunde inte skapa standardkonto"}), 500
-
-        except pdf.DuplicatePdfFilenameError as exc:
-            return jsonify({"status": "error", "message": str(exc)}), 409
-        except ValueError as ve:
-            logger.error("Värdefel under adminuppladdning: %s", ve)
-            message = _safe_user_error(
-                str(ve), ALLOWED_PDF_UPLOAD_ERRORS, "Felaktiga användardata."
-            )
-            return jsonify({"status": "error", "message": message}), 400
-        except RequestEntityTooLarge:
-            raise
-        except Exception as e:
-            logger.error("Serverfel under adminuppladdning", exc_info=e)
-            return jsonify({"status": "error", "message": "Serverfel"}), 500
-
-    # --- GET request ---
-    if not session.get("admin_logged_in"):
-        logger.warning("Obehörigt admin-GET-anrop")
-        return redirect("/login_admin")
-
-    admin_log_entries = []
-    try:
-        with functions.get_engine().connect() as conn:
-            rows = conn.execute(
-                functions.admin_audit_log_table.select()
-                .order_by(functions.admin_audit_log_table.c.created_at.desc())
-                .limit(10)
-            ).fetchall()
-        for row in rows:
-            created_at = row.created_at
-            if created_at and hasattr(created_at, "isoformat"):
-                created_at = created_at.isoformat(sep=" ", timespec="minutes")
-            admin_log_entries.append(
-                {
-                    "admin": row.admin,
-                    "action": row.action,
-                    "details": row.details,
-                    "created_at": created_at or "",
-                }
-            )
-    except Exception:
-        logger.error("Misslyckades att hämta adminlogg")
-
-    logger.debug("Renderar adminsida")
-    return render_template(
-        "admin.html",
-        admin_log_entries=admin_log_entries,
-    )
+    return admin_operations.home()
 
 
 @app.get("/admin/guide")
@@ -2808,224 +2913,37 @@ def admin_guide():  # pragma: no cover
     except FileNotFoundError:
         logger.error("Admin guide-fil saknas")
         guide_content = "Guiden kunde inte hittas."
-    rendered_guide = render_markdown_content(guide_content)
-    logger.debug("Renderar admin guide-sida")
-    return render_template("admin_guide.html", guide_content=rendered_guide)
+    guide_blocks = []
+    for block in re.split(r"\n[ \t]*\n", guide_content):
+        paragraph = block.strip()
+        if not paragraph or paragraph.startswith("<!--"):
+            continue
+        prefix, _, heading = paragraph.partition(" ")
+        if prefix in {"#", "##"} and heading:
+            guide_blocks.append((prefix, heading.strip()))
+        else:
+            guide_blocks.append(("", paragraph))
+    return render_template("admin_guide.html", guide_blocks=guide_blocks)
 
 
 @app.get("/admin/konton")
 def admin_accounts():  # pragma: no cover
-    if not session.get("admin_logged_in"):
-        logger.warning("Obehörigt admin accounts-GET-anrop")
-        return redirect("/login_admin")
-    csrf_token = ensure_csrf_token()
-    logger.debug("Renderar admin accounts-sida")
-    return render_template(
-        "admin_accounts.html",
-        categories=COURSE_CATEGORIES,
-        csrf_token=csrf_token,
-    )
+    return admin_records.people_list()
 
 
 @app.get("/admin/intyg")
 def admin_certificates():  # pragma: no cover
-    if not session.get("admin_logged_in"):
-        logger.warning("Obehörigt admin certificates-GET-anrop")
-        return redirect("/login_admin")
-    logger.debug("Renderar admin certificates-sida")
-    return render_template(
-        "admin_certificates.html",
-        categories=COURSE_CATEGORIES,
-    )
+    return admin_certificates_routes.certificates()
 
 
 @app.get("/admin/foretagskonto")
 def admin_company_accounts():  # pragma: no cover
-    if not session.get("admin_logged_in"):
-        logger.warning("Obehörigt admin company accounts-GET-anrop")
-        return redirect("/login_admin")
-    logger.debug("Renderar admin company accounts-sida")
-    csrf_token = ensure_csrf_token()
-    return render_template("admin_company_accounts.html", csrf_token=csrf_token)
-
-
-def _send_application_approval_emails(
-    application_id: int, result: dict[str, Any]
-) -> dict[str, str]:
-    payload: dict[str, str] = {"message": "Ansökan godkänd."}
-    email_warnings: list[str] = []
-
-    if result.get("user_activation_required") and result.get("user_personnummer_hash"):
-        link = url_for(
-            "create_user",
-            pnr_hash=result["user_personnummer_hash"],
-            _external=True,
-        )
-        try:
-            email_service.send_creation_email(result["email"], link)
-            payload["message"] = (
-                "Ansökan godkänd. Aktiveringsmejl skickat till standardkontot."
-            )
-            payload["access_link"] = link
-            payload["access_link_label"] = "Aktiveringslänk"
-            payload["access_link_type"] = "activation"
-            payload["creation_link"] = link
-        except Exception:
-            logger.exception(
-                "Misslyckades att skicka aktiveringslänk till sökande för ansökan %s",
-                application_id,
-            )
-            email_warnings.append("Aktiveringslänken till sökande kunde inte skickas.")
-
-    if result.get("account_type") == "foretagskonto":
-        supervisor_email = result.get("supervisor_email") or result.get("email")
-        if result.get("supervisor_activation_required") and supervisor_email:
-            try:
-                activation_token = functions.ensure_pending_supervisor_activation_token(
-                    supervisor_email
-                )
-                link = url_for(
-                    "supervisor_create",
-                    activation_token=activation_token,
-                    _external=True,
-                )
-                email_service.send_creation_email(supervisor_email, link)
-                payload["message"] = (
-                    "Ansökan godkänd. Aktiveringsmejl skickat till företagskontot."
-                )
-                payload["access_link"] = link
-                payload["access_link_label"] = "Aktiveringslänk"
-                payload["access_link_type"] = "activation"
-                payload["creation_link"] = link
-            except Exception:
-                logger.exception(
-                    "Misslyckades att skicka aktiveringslänk till supervisor (ansökan %s)",
-                    application_id,
-                )
-                email_warnings.append(
-                    "Aktiveringslänken till företagskontot kunde inte skickas."
-                )
-        elif supervisor_email:
-            try:
-                reset_token = functions.create_supervisor_password_reset_token(
-                    supervisor_email
-                )
-                link = url_for(
-                    "supervisor_password_reset",
-                    token=reset_token,
-                    _external=True,
-                )
-                email_service.send_password_reset_email(supervisor_email, link)
-                payload["message"] = (
-                    "Ansökan godkänd. Företagskontot finns redan och ett åtkomstmejl "
-                    "har skickats."
-                )
-                payload["access_link"] = link
-                payload["access_link_label"] = "Återställningslänk"
-                payload["access_link_type"] = "password_reset"
-            except Exception:
-                logger.exception(
-                    "Misslyckades att skicka åtkomstmejl till aktivt företagskonto "
-                    "för ansökan %s",
-                    application_id,
-                )
-                email_warnings.append(
-                    "Åtkomstmejlet till företagskontot kunde inte skickas."
-                )
-
-    if email_warnings:
-        payload["email_warning"] = " ".join(email_warnings)
-
-    return payload
+    return admin_records.companies_list()
 
 
 @app.route("/admin/ansokningar", methods=["GET", "POST"])
 def admin_applications():  # pragma: no cover
-    if not session.get("admin_logged_in"):
-        return redirect("/login_admin")
-    if request.method == "POST":
-        if not validate_csrf_token(allow_if_absent=True):
-            return jsonify(
-                {
-                    "status": "error",
-                    "message": "Formuläret är inte längre giltigt. Ladda om sidan och försök igen.",
-                }
-            ), 400
-        application_id = request.form.get("application_id")
-        application_status = request.form.get("application_status")
-        if not application_id:
-            return jsonify({"status": "error", "message": "Ansökans ID saknas."}), 400
-        if application_status == "approved":
-            result = functions.approve_application_request(int(application_id), "admin")
-            email_result = _send_application_approval_emails(
-                int(application_id), result
-            )
-            logger.debug("Ansökan har godkänts, lyckat")
-            payload: dict[str, str] = {
-                "status": "success",
-                "message": email_result["message"],
-            }
-            for key in (
-                "email_warning",
-                "creation_link",
-                "access_link",
-                "access_link_label",
-                "access_link_type",
-            ):
-                value = email_result.get(key)
-                if value:
-                    payload[key] = value
-            return jsonify(payload)
-        elif application_status == "rejected":
-            functions.reject_application_request(int(application_id), "admin")
-            logger.debug("Ansökan har avslagits, lyckat")
-            return jsonify({"status": "success", "message": "Ansökan har avslagits."})
-        else:
-            logger.error("Ogiltig status för ansökan.")
-            return jsonify({"status": "error", "message": "Ogiltig status för ansökan."}), 400
-    elif request.method == "GET":
-        applications_requests = functions.list_application_requests()
-
-        if logger.isEnabledFor(logging.DEBUG):
-
-            def _mask_text(value: Any) -> str:
-                # Mask free-text values for logging to avoid PII leakage.
-                if value is None:
-                    return mask_sensitive_data(value)
-                text_value = str(value).strip()
-                if not text_value:
-                    return mask_sensitive_data(text_value)
-                return mask_hash(functions.hash_value(text_value))
-
-            for application in applications_requests:
-                logger.debug(
-                    "ID: %s, Typ: %s, Namn: %s, E-post: %s, OrgNr: %s, "
-                    "Företagsnamn: %s, Fakturaadress: %s, Fakturakontakt: %s, "
-                    "Fakturareferens: %s, Kommentar: %s, Status: %s, Granskad av: %s, "
-                    "Beslutsorsak: %s, Skapad: %s, Uppdaterad: %s, Granskad: %s",
-                    application.get("id"),
-                    application.get("account_type"),
-                    _mask_text(application.get("name")),
-                    mask_email(application.get("email", "")),
-                    _mask_text(application.get("orgnr_normalized")),
-                    _mask_text(application.get("company_name")),
-                    _mask_text(application.get("invoice_address")),
-                    _mask_text(application.get("invoice_contact")),
-                    _mask_text(application.get("invoice_reference")),
-                    _mask_text(application.get("comment")),
-                    application.get("status"),
-                    _mask_text(application.get("reviewed_by")),
-                    _mask_text(application.get("decision_reason")),
-                    application.get("created_at"),
-                    application.get("updated_at"),
-                    application.get("reviewed_at"),
-                )
-        csrf_token = sec.ensure_csrf_token()
-        return render_template(
-            "admin_applications.html", applications=applications_requests, csrf_token=csrf_token
-        )
-    else:
-        return render_template("error.html", code=405, message="Method Not Allowed"), 405
+    return admin_records.applications_list()
 
 
 @app.route("/gdpr", methods=["GET"])
@@ -3035,10 +2953,7 @@ def gdpr_info():
 
 @app.route("/admin/fakturering", methods=["GET"])
 def admin_invoicing():  # pragma: no cover
-    if not session.get("admin_logged_in"):
-        return redirect("/login_admin")
-    companies = functions.list_companies_for_invoicing()
-    return render_template("admin_invoicing.html", companies=companies)
+    return admin_records.billing_list()
 
 
 def _serialize_application_row(row: dict) -> dict:  # pragma: no cover
@@ -3049,11 +2964,12 @@ def _serialize_application_row(row: dict) -> dict:  # pragma: no cover
             return value.isoformat()
         return None
 
+    email = row.get("email")
     return {
         "id": row.get("id"),
         "account_type": row.get("account_type"),
         "name": row.get("name"),
-        "email": row.get("email"),
+        "email": email if isinstance(email, str) and "@" in email else None,
         "orgnr_normalized": row.get("orgnr_normalized"),
         "company_name": row.get("company_name"),
         "invoice_address": row.get("invoice_address"),
@@ -3098,1277 +3014,122 @@ def admin_get_application(application_id: int):  # pragma: no cover
 
 @app.post("/admin/api/ansokningar/<int:application_id>/godkann")
 def admin_approve_application(application_id: int):  # pragma: no cover
-    """
-    Godkänn ansökan, skapa/aktivera konto(n), skicka mejl till sökande (normal user)
-    och – vid företagskonto – även till handledare/supervisor. Logga admin-åtgärden.
-    """
-    admin_name = _require_admin()
-    if not validate_csrf_token():
-        return _api_error_response(
-            "Ogiltig CSRF-token.",
-            400,
-            severity="warning",
-            extra={"route": "admin_approve_application", "admin": admin_name},
-        )
-
-    try:
-        # Förväntat result-format (exempel):
-        # {
-        #   'email': 'applicant@example.com',
-        #   'account_type': 'standard'|'foretagskonto',
-        #   'company_name': 'Exempel AB'|None,
-        #   'user_activation_required': True|False,
-        #   'user_personnummer_hash': 'abc123'|None,
-        #   'supervisor_activation_required': True|False,
-        #   'supervisor_email_hash': 'def456'|None
-        # }
-        result = functions.approve_application_request(application_id, admin_name)
-    except ValueError as exc:
-        return _api_error_response(
-            _safe_user_error(
-                "",
-                ALLOWED_ADMIN_APPROVAL_ERRORS,
-                (
-                    "Ansökan kunde inte godkännas. Kontrollera att den fortfarande "
-                    "är väntande och att uppgifterna är kompletta."
-                ),
-            ),
-            400,
-            severity="warning",
-            error=exc,
-            extra={
-                "route": "admin_approve_application",
-                "application_id": application_id,
-                "admin": admin_name,
-            },
-        )
-    except Exception as exc:
-        return _api_error_response(
-            "Kunde inte godkänna ansökan.",
-            500,
-            severity="error",
-            error=exc,
-            extra={
-                "route": "admin_approve_application",
-                "application_id": application_id,
-                "admin": admin_name,
-            },
-        )
-
-    email_result = _send_application_approval_emails(application_id, result)
-
-    masked_email = mask_hash(functions.hash_value(result["email"]))
-    functions.log_admin_action(
-        admin_name,
-        "godkände ansökan",
-        f"application_id={application_id}, email={masked_email}",
-    )
-
-    payload: dict[str, Any] = {
-        "status": "success",
-        "data": result,
-        "message": email_result["message"],
-    }
-    for key in (
-        "email_warning",
-        "creation_link",
-        "access_link",
-        "access_link_label",
-        "access_link_type",
-    ):
-        value = email_result.get(key)
-        if value:
-            payload[key] = value
-
-    return jsonify(payload)
+    abort(410)
 
 
 @app.post("/admin/api/ansokningar/<int:application_id>/avslag")
 def admin_reject_application(application_id: int):  # pragma: no cover
-    admin_name = _require_admin()
-    if not validate_csrf_token():
-        return _api_error_response(
-            "Ogiltig CSRF-token.",
-            400,
-            severity="warning",
-            extra={"route": "admin_reject_application", "admin": admin_name},
-        )
-
-    payload = request.get_json(silent=True) or {}
-    decision_reason = (payload.get("reason") or "").strip()
-    if not decision_reason:
-        decision_reason = "Ingen motivering angiven."
-
-    try:
-        result = functions.reject_application_request(application_id, admin_name, decision_reason)
-    except ValueError as exc:
-        return _api_error_response(
-            (
-                "Ansökan kunde inte avslås. Kontrollera att den fortfarande "
-                "är väntande och försök igen."
-            ),
-            400,
-            severity="warning",
-            error=exc,
-            extra={
-                "route": "admin_reject_application",
-                "application_id": application_id,
-                "admin": admin_name,
-            },
-        )
-    except Exception as exc:
-        return _api_error_response(
-            "Kunde inte avslå ansökan.",
-            500,
-            severity="error",
-            error=exc,
-            extra={
-                "route": "admin_reject_application",
-                "application_id": application_id,
-                "admin": admin_name,
-            },
-        )
-
-    email_error = None
-    try:
-        email_service.send_application_rejection_email(
-            result["email"], result["company_name"], decision_reason
-        )
-    except RuntimeError as exc:
-        logger.error("Misslyckades att skicka avslag för ansökan %s", application_id)
-        email_error = str(exc)
-
-    masked_email = mask_hash(functions.hash_value(result["email"]))
-    functions.log_admin_action(
-        admin_name,
-        "avslog ansökan",
-        f"application_id={application_id}, email={masked_email}",
-    )
-
-    response_payload = {"status": "success", "data": result}
-    if email_error:
-        response_payload["email_warning"] = "Ansökan avslogs men e-post kunde inte skickas."
-    return jsonify(response_payload)
+    abort(410)
 
 
 @app.post("/admin/api/oversikt")
 def admin_user_overview():  # pragma: no cover
-    admin_name = _require_admin()
-    payload = request.get_json(silent=True) or {}
-    personnummer = (payload.get("personnummer") or "").strip()
-    if not personnummer:
-        logger.debug("Admin overview without personnummer", extra={"admin": admin_name})
-        return jsonify({"status": "error", "message": "Ange personnummer."}), 400
-    try:
-        normalized_personnummer = functions.normalize_personnummer(personnummer)
-    except ValueError:
-        personnummer_masked = mask_hash(functions.hash_value(personnummer))
-        logger.debug(
-            "Admin overview with invalid personnummer hash: %s",
-            personnummer_masked,
-            extra={"admin": admin_name},
-        )
-        return jsonify({"status": "error", "message": "Ogiltigt personnummer."}), 400
-
-    pnr_hash = functions.hash_value(normalized_personnummer)
-    pdfs = functions.get_user_pdfs(pnr_hash)
-    overview = []
-    for pdf in pdfs:
-        uploaded_at = pdf.get("uploaded_at")
-        expires_on = pdf.get("expires_on")
-        overview.append(
-            {
-                "id": pdf["id"],
-                "filename": pdf["filename"],
-                "categories": pdf.get("categories") or [],
-                "category_labels": labels_for_slugs(pdf.get("categories") or []),
-                "expires_on": expires_on.isoformat()
-                if (expires_on and hasattr(expires_on, "isoformat"))
-                else None,
-                "uploaded_at": uploaded_at.isoformat()
-                if (uploaded_at and hasattr(uploaded_at, "isoformat"))
-                else None,
-            }
-        )
-
-    user_row = functions.get_user_info(normalized_personnummer)
-    pending = functions.check_pending_user(normalized_personnummer)
-    response = {
-        "status": "success",
-        "data": {
-            "personnummer_hash": pnr_hash,
-            "username": user_row.username if user_row else None,
-            "email_hash": user_row.email if user_row else None,
-            "pending": pending,
-            "pdfs": overview,
-            "categories": [{"slug": slug, "label": label} for slug, label in COURSE_CATEGORIES],
-        },
-    }
-    functions.log_admin_action(
-        admin_name,
-        "visade användaröversikt",
-        f"personnummer_hash={pnr_hash}",
-    )
-    logger.debug(
-        "Admin overview for %s with %d pdfs",
-        mask_hash(pnr_hash),
-        len(pdfs),
-        extra={"admin": admin_name},
-    )
-    return jsonify(response)
+    return jsonify(status="error", message="Den här funktionen har tagits bort."), 410
 
 
 @app.post("/admin/api/klientlogg")
 def admin_client_log():
-    admin_name = _require_admin()
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify({"status": "error", "message": "Ogiltigt loggformat."}), 400
-    message = _truncate_log_value(payload.get("message"), CLIENT_LOG_TRUNCATION_LIMITS["message"])
-    context = _truncate_log_value(payload.get("context"), CLIENT_LOG_TRUNCATION_LIMITS["context"])
-    url = _truncate_log_value(payload.get("url"), CLIENT_LOG_TRUNCATION_LIMITS["url"])
-    details = payload.get("details")
-    if isinstance(details, (dict, list)):
-        masked_details = mask_sensitive_data(details)
-        masked_details = _truncate_log_value(
-            json.dumps(masked_details, ensure_ascii=False),
-            CLIENT_LOG_TRUNCATION_LIMITS["details"],
-        )
-    else:
-        masked_details = _truncate_log_value(details, CLIENT_LOG_TRUNCATION_LIMITS["details"])
     status = payload.get("status")
     logger.warning(
-        "Klientlogg från admin %s: %s | context=%s | url=%s | status=%s | details=%s",
-        admin_name,
-        message or "Okänt fel",
-        context or "okänd",
-        url or "okänd",
-        status,
-        masked_details,
+        "Klientfel från administratör %d, HTTP-status %s",
+        admin_core.actor_id(),
+        status if type(status) is int and 100 <= status <= 599 else "okänd",
     )
     return jsonify({"status": "success"})
 
 
 @app.post("/admin/api/radera-pdf")
 def admin_delete_pdf():  # pragma: no cover
-    admin_name = _require_admin()
-    payload = request.get_json(silent=True) or {}
-    personnummer = (payload.get("personnummer") or "").strip()
-    pdf_id = payload.get("pdf_id")
-    if not personnummer or pdf_id is None:
-        logger.debug(
-            "Admin delete_pdf without personnummer or pdf_id", extra={"admin": admin_name}
-        )
-        return jsonify({"status": "error", "message": "Ange personnummer och PDF-id."}), 400
-    try:
-        normalized_personnummer = functions.normalize_personnummer(personnummer)
-    except ValueError:
-        personnummer_masked = mask_hash(functions.hash_value(personnummer))
-        logger.debug(
-            "Admin delete_pdf with invalid personnummer hash: %s",
-            personnummer_masked,
-            extra={"admin": admin_name},
-        )
-        return jsonify({"status": "error", "message": "Ogiltigt personnummer."}), 400
-
-    try:
-        pdf_id_int = int(pdf_id)
-    except (ValueError, TypeError):
-        logger.debug(
-            "Admin delete_pdf with invalid pdf_id: %s", pdf_id, extra={"admin": admin_name}
-        )
-        return jsonify({"status": "error", "message": "Ogiltigt PDF-id."}), 400
-
-    if not functions.delete_user_pdf(normalized_personnummer, pdf_id_int):
-        return (
-            jsonify({"status": "error", "message": "PDF kunde inte hittas."}),
-            404,
-        )
-
-    pnr_hash = functions.hash_value(normalized_personnummer)
-    functions.log_admin_action(
-        admin_name,
-        "raderade PDF",
-        f"personnummer_hash={pnr_hash}, pdf_id={pdf_id_int}",
-    )
-    logger.info(
-        "Admin deleted pdf %s for %s", pdf_id_int, mask_hash(pnr_hash), extra={"admin": admin_name}
-    )
-    return jsonify({"status": "success", "message": "PDF borttagen."})
+    abort(410)
 
 
 @app.post("/admin/api/radera-konto")
 def admin_delete_account():  # pragma: no cover
-    admin_name = _require_admin()
-    if not validate_csrf_token():
-        return jsonify({"status": "error", "message": "Ogiltig CSRF-token."}), 400
-    payload = request.get_json(silent=True) or {}
-    personnummer = (payload.get("personnummer") or "").strip()
-    personnummer_hash = (payload.get("personnummer_hash") or "").strip()
-    notify_email = (payload.get("email") or "").strip()
-    if not personnummer:
-        if not personnummer_hash:
-            logger.debug(
-                "Admin delete_account without personnummer",
-                extra={"admin": admin_name},
-            )
-            return jsonify({"status": "error", "message": "Välj ett konto att radera."}), 400
-    personnummer_masked = (
-        mask_hash(functions.hash_value(personnummer)) if personnummer else "saknas"
-    )
-    try:
-        if personnummer:
-            normalized_personnummer = functions.normalize_personnummer(personnummer)
-            personnummer_hash = functions.hash_value(normalized_personnummer)
-        elif not functions._is_valid_hash(personnummer_hash):
-            raise ValueError("Ogiltig hash")
-    except ValueError:
-        logger.debug(
-            "Admin delete_account with invalid personnummer: %s",
-            personnummer_masked,
-            extra={"admin": admin_name},
-        )
-        return jsonify({"status": "error", "message": "Ogiltiga uppgifter."}), 400
-
-    normalized_email = None
-    if notify_email:
-        try:
-            normalized_email = email_service.normalize_valid_email(notify_email)
-        except ValueError:
-            return jsonify({"status": "error", "message": "Ogiltig e-postadress."}), 400
-
-    try:
-        deleted, summary, username = functions.admin_delete_user_account_by_hash(personnummer_hash)
-    except Exception:
-        logger.error(
-            "Misslyckades att radera konto för %s",
-            personnummer_masked,
-        )
-        return jsonify({"status": "error", "message": "Kunde inte radera kontot."}), 500
-
-    if not deleted:
-        return jsonify({"status": "error", "message": "Kontot hittades inte."}), 404
-
-    email_warning = None
-    if normalized_email:
-        try:
-            email_service.send_account_deletion_email(normalized_email, username)
-        except Exception:
-            logger.error("Misslyckades att skicka raderingsmejl")
-            email_warning = "Kontot raderades, men mejlet kunde inte skickas."
-
-    pnr_hash = personnummer_hash
-    summary_details = ", ".join(f"{key}={value}" for key, value in summary.items())
-    email_hash = (
-        functions.hash_value(functions.normalize_email(notify_email))
-        if normalized_email
-        else "saknas"
-    )
-    functions.log_admin_action(
-        admin_name,
-        "raderade konto",
-        f"personnummer_hash={pnr_hash}, email_hash={email_hash}, {summary_details}",
-    )
-    logger.info(
-        "Admin deleted account for %s",
-        mask_hash(pnr_hash),
-        extra={"admin": admin_name},
-    )
-    response_payload = {
-        "status": "success",
-        "message": (
-            "Kontot har raderats och mejl har skickats."
-            if normalized_email
-            else "Kontot har raderats."
-        ),
-        "data": summary,
-    }
-    if email_warning:
-        response_payload["email_warning"] = email_warning
-        response_payload["message"] = "Kontot har raderats."
-    return jsonify(response_payload)
+    abort(410)
 
 
 @app.get("/admin/api/konton/lista")
 def admin_list_accounts():  # pragma: no cover
-    _require_admin()
-    accounts = functions.list_admin_accounts()
-    return jsonify({"status": "success", "data": accounts})
+    return jsonify(status="error", message="Den här funktionen har tagits bort."), 410
 
 
 @app.get("/admin/api/epost-hashar/lista")
 def admin_list_legacy_email_hashes():  # pragma: no cover
-    _require_admin()
-    references = functions.list_legacy_email_references()
-    return jsonify({"status": "success", "data": references})
+    return jsonify(status="error", message="Den här funktionen har tagits bort."), 410
 
 
 @app.post("/admin/api/epost-hashar/komplettera")
 def admin_complete_legacy_email_hash():  # pragma: no cover
-    admin_name = _require_admin()
-    payload = request.get_json(silent=True)
-    if payload is None:
-        payload = {}
-    elif not isinstance(payload, dict):
-        return jsonify({"status": "error", "message": "Ogiltig begäran."}), 400
-    if not validate_csrf_token():
-        return jsonify({"status": "error", "message": "Ogiltig CSRF-token."}), 400
-    reference_type = (payload.get("reference_type") or "").strip()
-    email_hash = (payload.get("email_hash") or "").strip()
-    email = (payload.get("email") or "").strip()
-    personnummer_hash = (payload.get("personnummer_hash") or "").strip() or None
-    if not reference_type or not email_hash or not email:
-        return jsonify({"status": "error", "message": "Välj referens och ange e-post."}), 400
-
-    try:
-        success, summary, error = functions.complete_legacy_email_reference(
-            reference_type,
-            email_hash,
-            email,
-            personnummer_hash,
-        )
-    except ValueError:
-        return jsonify({"status": "error", "message": "Ogiltig e-postadress."}), 400
-
-    if not success:
-        messages = {
-            "invalid_hash": "Ogiltig e-postreferens.",
-            "invalid_personnummer": "Ogiltig personnummerreferens.",
-            "invalid_type": "Ogiltig referenstyp.",
-            "hash_mismatch": "E-postadressen matchar inte den valda hashen.",
-            "missing": "Referensen hittades inte.",
-            "email_in_use": "E-postadressen används redan av ett annat konto.",
-        }
-        status_code = 404 if error == "missing" else 409 if error == "email_in_use" else 400
-        return (
-            jsonify(
-                {
-                    "status": "error",
-                    "message": messages.get(error or "", "Kunde inte komplettera e-post."),
-                }
-            ),
-            status_code,
-        )
-
-    summary = summary or {}
-    summary_details = ", ".join(f"{key}={value}" for key, value in summary.items())
-    functions.log_admin_action(
-        admin_name,
-        "kompletterade e-posthash",
-        (
-            f"typ={reference_type}, email_ref={mask_hash(email_hash)}, "
-            f"epost={mask_email(functions.normalize_email(email))}, {summary_details}"
-        ),
-    )
-    return jsonify(
-        {
-            "status": "success",
-            "message": "E-postadressen har kompletterats.",
-            "data": summary,
-        }
-    )
+    return jsonify(status="error", message="Den här funktionen har tagits bort."), 410
 
 
 @app.post("/admin/api/konton/uppdatera")
 def admin_update_account():  # pragma: no cover
-    admin_name = _require_admin()
-    if not validate_csrf_token():
-        return jsonify({"status": "error", "message": "Ogiltig CSRF-token."}), 400
-    payload = request.get_json(silent=True) or {}
-    personnummer = (payload.get("personnummer") or "").strip()
-    email = (payload.get("email") or "").strip()
-    username = (payload.get("username") or "").strip()
-    if not personnummer or not email or not username:
-        return jsonify({"status": "error", "message": "Fyll i personnummer, namn och e-post."}), 400
-
-    try:
-        normalized_personnummer = functions.normalize_personnummer(personnummer)
-        normalized_email = functions.normalize_email(email)
-    except ValueError:
-        return jsonify({"status": "error", "message": "Ogiltiga uppgifter."}), 400
-
-    success, summary, error = functions.admin_update_user_account(
-        normalized_personnummer, normalized_email, username
-    )
-    if not success:
-        if error == "missing_account":
-            return jsonify({"status": "error", "message": "Kontot hittades inte."}), 404
-        if error == "email_in_use":
-            return jsonify({"status": "error", "message": "E-postadressen används redan."}), 409
-        return jsonify({"status": "error", "message": "Kunde inte uppdatera kontot."}), 400
-    if summary is None:
-        return jsonify({"status": "error", "message": "Kunde inte uppdatera kontot."}), 400
-
-    pnr_hash = functions.hash_value(normalized_personnummer)
-    email_hash = functions.hash_value(normalized_email)
-    summary_details = ", ".join(f"{key}={value}" for key, value in summary.items())
-    functions.log_admin_action(
-        admin_name,
-        "uppdaterade konto",
-        f"personnummer_hash={pnr_hash}, email_hash={email_hash}, {summary_details}",
-    )
-    logger.info("Admin updated account for %s", mask_hash(pnr_hash), extra={"admin": admin_name})
-    return jsonify(
-        {
-            "status": "success",
-            "message": "Kontot har uppdaterats.",
-            "data": summary,
-        }
-    )
+    abort(410)
 
 
 @app.post("/admin/api/uppdatera-pdf")
 def admin_update_pdf():  # pragma: no cover
-    admin_name = _require_admin()
-    payload = request.get_json(silent=True) or {}
-    personnummer = (payload.get("personnummer") or "").strip()
-    pdf_id = payload.get("pdf_id")
-    categories = payload.get("categories")
-    if not isinstance(categories, list):
-        logger.debug(
-            "Admin update_pdf with invalid categories: %r", categories, extra={"admin": admin_name}
-        )
-        return jsonify({"status": "error", "message": "Kategorier måste vara en lista."}), 400
-    if not personnummer or pdf_id is None:
-        logger.debug(
-            "Admin update_pdf without personnummer or pdf_id", extra={"admin": admin_name}
-        )
-        return jsonify({"status": "error", "message": "Ange personnummer och PDF-id."}), 400
-    try:
-        normalized_personnummer = functions.normalize_personnummer(personnummer)
-    except ValueError:
-        personnummer_masked = mask_hash(functions.hash_value(personnummer))
-        logger.debug(
-            "Admin update_pdf with invalid personnummer hash: %s",
-            personnummer_masked,
-            extra={"admin": admin_name},
-        )
-        return jsonify({"status": "error", "message": "Ogiltigt personnummer."}), 400
-    try:
-        pdf_id_int = int(pdf_id)
-    except (ValueError, TypeError):
-        logger.debug(
-            "Admin update_pdf with invalid pdf_id: %s", pdf_id, extra={"admin": admin_name}
-        )
-        return jsonify({"status": "error", "message": "Ogiltigt PDF-id."}), 400
-
-    try:
-        normalized_categories = normalize_category_slugs(categories)
-    except ValueError:
-        logger.debug(
-            "Admin update_pdf with invalid categories: %r", categories, extra={"admin": admin_name}
-        )
-        return jsonify({"status": "error", "message": "Ogiltig kategori vald."}), 400
-
-    if not functions.update_pdf_categories(
-        normalized_personnummer, pdf_id_int, normalized_categories
-    ):
-        return (
-            jsonify({"status": "error", "message": "PDF kunde inte uppdateras."}),
-            404,
-        )
-
-    pnr_hash = functions.hash_value(normalized_personnummer)
-    functions.log_admin_action(
-        admin_name,
-        "uppdaterade PDF-kategorier",
-        f"personnummer_hash={pnr_hash}, pdf_id={pdf_id_int}, kategorier={';'.join(normalized_categories)}",
-    )
-    logger.info(
-        "Admin updated categories for pdf %s for %s",
-        pdf_id_int,
-        mask_hash(pnr_hash),
-        extra={"admin": admin_name},
-    )
-    return jsonify({"status": "success", "message": "Kategorier uppdaterade."})
+    abort(410)
 
 
 @app.post("/admin/api/konton/losenord-status")
 def admin_password_status():  # pragma: no cover
-    admin_name = _require_admin()
-    if not validate_csrf_token():
-        return jsonify({"status": "error", "message": "Ogiltig CSRF-token."}), 400
-    payload = request.get_json(silent=True) or {}
-    personnummer = (payload.get("personnummer") or "").strip()
-    email = (payload.get("email") or "").strip()
-
-    if not personnummer:
-        logger.debug(
-            "Admin password_status without personnummer",
-            extra={"admin": admin_name},
-        )
-        return jsonify({"status": "error", "message": "Ange personnummer."}), 400
-
-    try:
-        result = functions.get_admin_password_status(personnummer, email)
-    except ValueError:
-        return jsonify({"status": "error", "message": "Ogiltiga uppgifter."}), 400
-
-    if not result:
-        return (
-            jsonify(
-                {
-                    "status": "error",
-                    "message": "Uppgifterna matchar inget standardkonto eller väntande konto.",
-                }
-            ),
-            404,
-        )
-
-    if result["password_created"]:
-        message = "Lösenord är redan skapat för kontot."
-    else:
-        message = "Lösenord är inte skapat ännu. Skicka en skapa-konto-länk till användaren."
-
-    return jsonify(
-        {
-            "status": "success",
-            "message": message,
-            "data": result,
-        }
-    )
+    return jsonify(status="error", message="Den här funktionen har tagits bort."), 410
 
 
 @app.post("/admin/api/konton/skapa-losenordslank")
 def admin_send_create_password_link():  # pragma: no cover
-    admin_name = _require_admin()
-    if not validate_csrf_token():
-        return jsonify({"status": "error", "message": "Ogiltig CSRF-token."}), 400
-    payload = request.get_json(silent=True) or {}
-    personnummer = (payload.get("personnummer") or "").strip()
-    email = (payload.get("email") or "").strip()
-
-    if not personnummer:
-        logger.debug(
-            "Admin send_create_password_link without personnummer",
-            extra={"admin": admin_name},
-        )
-        return jsonify({"status": "error", "message": "Ange personnummer."}), 400
-
-    try:
-        personnummer_hash = functions.get_pending_user_personnummer_hash(personnummer)
-    except ValueError:
-        return jsonify({"status": "error", "message": "Ogiltiga uppgifter."}), 400
-
-    if not personnummer_hash:
-        return (
-            jsonify(
-                {
-                    "status": "error",
-                    "message": "Kontot är redan aktiverat eller uppgifterna matchar inget väntande konto.",
-                }
-            ),
-            404,
-        )
-
-    try:
-        if internal_activation.requeue_internal_activation(personnummer_hash, admin_name):
-            return jsonify(
-                {
-                    "status": "success",
-                    "message": "En ny skapa-konto-länk har köats till kontots sparade e-postadress.",
-                }
-            )
-    except SQLAlchemyError as exc:
-        logger.error("Databasfel när skapa-konto-länk köades: %s", type(exc).__name__)
-        return jsonify({"status": "error", "message": "Kunde inte köa skapa-konto-länken."}), 503
-
-    link = url_for("create_user", pnr_hash=personnummer_hash, _external=True)
-    if email:
-        try:
-            normalized_email = functions.normalize_email(email)
-        except ValueError:
-            logger.warning(
-                "Admin angav ogiltig e-postadress för skapa-konto-länk till %s",
-                mask_hash(personnummer_hash),
-                extra={"admin": admin_name},
-            )
-            return jsonify({"status": "error", "message": "Ogiltig e-postadress."}), 400
-        try:
-            email_service.send_creation_email(normalized_email, link)
-        except RuntimeError:
-            logger.error("Misslyckades att skicka skapa-konto-länk")
-            return jsonify({"status": "error", "message": "Kunde inte skicka skapa-konto-länk."}), 500
-
-        email_hash = functions.hash_value(normalized_email)
-        functions.log_admin_action(
-            admin_name,
-            "skickade skapa-konto-länk",
-            f"personnummer_hash={personnummer_hash}, email_hash={email_hash}",
-        )
-        logger.info(
-            "Admin sent create-password link for %s to %s",
-            mask_hash(personnummer_hash),
-            mask_hash(email_hash),
-            extra={"admin": admin_name},
-        )
-        message = "Skapa-konto-länk skickad."
-    else:
-        functions.log_admin_action(
-            admin_name,
-            "hämtade skapa-konto-länk",
-            f"personnummer_hash={personnummer_hash}",
-        )
-        logger.info(
-            "Admin fetched create-password link for %s without email send",
-            mask_hash(personnummer_hash),
-            extra={"admin": admin_name},
-        )
-        message = "Skapa-konto-länk hämtad. Ingen e-post angavs för utskick."
-
-    return jsonify(
-        {
-            "status": "success",
-            "message": message,
-            "link": link,
-        }
-    )
+    abort(410)
 
 
 @app.post("/admin/api/skicka-aterstallning")
 def admin_send_password_reset():  # pragma: no cover
-    admin_name = _require_admin()
-    payload = request.get_json(silent=True) or {}
-    account_type = (payload.get("account_type") or "standard").strip().lower()
-    personnummer = (payload.get("personnummer") or "").strip()
-    email = (payload.get("email") or "").strip()
-    if account_type not in {"standard", "foretagskonto"}:
-        logger.debug(
-            "Admin send_password_reset with invalid account_type: %s",
-            account_type,
-            extra={"admin": admin_name},
-        )
-
-    if account_type == "standard" and (not personnummer or not email):
-        logger.debug(
-            "Admin send_password_reset without personnummer or email", extra={"admin": admin_name}
-        )
-        return _api_error_response(
-            "Ange både personnummer och e-post.",
-            400,
-            severity="warning",
-            extra={"route": "admin_send_password_reset", "admin": admin_name},
-        )
-    if account_type == "foretagskonto" and not email:
-        logger.debug(
-            "Admin send_password_reset without email for foretagskonto", extra={"admin": admin_name}
-        )
-        return _api_error_response(
-            "Ange e-postadressen för företagskontot.",
-            400,
-            severity="warning",
-            extra={"route": "admin_send_password_reset", "admin": admin_name},
-        )
-
-    if account_type == "foretagskonto":
-        try:
-            token = functions.create_supervisor_password_reset_token(email)
-        except ValueError as exc:
-            return _api_error_response(
-                "Företagskontot hittades inte.",
-                404,
-                severity="warning",
-                error=exc,
-                extra={"route": "admin_send_password_reset", "admin": admin_name},
-            )
-        except Exception as exc:
-            return _api_error_response(
-                "Kunde inte skapa återställning.",
-                500,
-                severity="error",
-                error=exc,
-                extra={"route": "admin_send_password_reset", "admin": admin_name},
-            )
-
-        link = url_for("supervisor_password_reset", token=token, _external=True)
-        try:
-            email_service.send_password_reset_email(email, link)
-        except RuntimeError as exc:
-            return _api_error_response(
-                "Kunde inte skicka återställningsmejl.",
-                500,
-                severity="error",
-                error=exc,
-                extra={"route": "admin_send_password_reset", "admin": admin_name},
-            )
-
-        email_hash = functions.hash_value(functions.normalize_email(email))
-        functions.log_admin_action(
-            admin_name,
-            "skickade företagskonto-återställning",
-            f"email_hash={email_hash}",
-        )
-        logger.info(
-            "Admin sent supervisor password reset to %s",
-            mask_hash(email_hash),
-            extra={"admin": admin_name},
-        )
-        return jsonify(
-            {
-                "status": "success",
-                "message": "Återställningsmejl skickat till företagskontot.",
-                "link": link,
-            }
-        )
-
-    try:
-        normalized_personnummer = functions.normalize_personnummer(personnummer)
-    except ValueError as exc:
-        personnummer_masked = mask_hash(functions.hash_value(personnummer))
-        logger.debug(
-            "Admin send_password_reset with invalid personnummer hash: %s",
-            personnummer_masked,
-            extra={"admin": admin_name},
-        )
-        return _api_error_response(
-            "Ogiltigt personnummer.",
-            400,
-            severity="warning",
-            error=exc,
-            extra={"route": "admin_send_password_reset", "admin": admin_name},
-        )
-
-    try:
-        token = functions.create_password_reset_token(normalized_personnummer, email)
-    except ValueError as exc:
-        # Do not expose raw exception messages to the client; map to safe, user-facing text instead.
-        exc_message = str(exc)
-        if exc_message == "Kontot är inte aktiverat ännu.":
-            message = "Kontot är inte aktiverat ännu."
-            status_code = 409
-        else:
-            message = "Uppgifterna matchar inget aktivt standardkonto."
-            status_code = 404
-        return _api_error_response(
-            message,
-            status_code,
-            severity="warning",
-            error=exc,
-            extra={"route": "admin_send_password_reset", "admin": admin_name},
-        )
-    except Exception as exc:
-        return _api_error_response(
-            "Kunde inte skapa återställning.",
-            500,
-            severity="error",
-            error=exc,
-            extra={"route": "admin_send_password_reset", "admin": admin_name},
-        )
-
-    link = url_for("password_reset", token=token, _external=True)
-    try:
-        email_service.send_password_reset_email(email, link)
-    except RuntimeError as exc:
-        return _api_error_response(
-            "Kunde inte skicka återställningsmejl.",
-            500,
-            severity="error",
-            error=exc,
-            extra={"route": "admin_send_password_reset", "admin": admin_name},
-        )
-
-    pnr_hash = functions.hash_value(normalized_personnummer)
-    email_hash = functions.hash_value(functions.normalize_email(email))
-    functions.log_admin_action(
-        admin_name,
-        "skickade lösenordsåterställning",
-        f"personnummer_hash={pnr_hash}, email_hash={email_hash}",
-    )
-    logger.info(
-        "Admin sent password reset for %s to %s",
-        mask_hash(pnr_hash),
-        mask_hash(email_hash),
-        extra={"admin": admin_name},
-    )
-    return jsonify({"status": "success", "message": "Återställningsmejl skickat.", "link": link})
+    abort(410)
 
 
 @app.post("/admin/api/foretagskonto/skapa")
 def admin_create_supervisor_route():  # pragma: no cover
-    admin_name = _require_admin()
-    payload = request.get_json(silent=True) or {}
-    email = (payload.get("email") or "").strip()
-    name = (payload.get("name") or "").strip()
-    if not email or not name:
-        logger.debug("Admin create_supervisor without email or name", extra={"admin": admin_name})
-        return jsonify({"status": "error", "message": "Ange namn och e-post."}), 400
-
-    try:
-        normalized_email = functions.normalize_email(email)
-    except ValueError:
-        logger.debug(
-            "Admin create_supervisor with invalid email: %s",
-            mask_email(email),
-            extra={"admin": admin_name},
-        )
-        return jsonify({"status": "error", "message": "Ogiltig e-postadress."}), 400
-
-    if not functions.admin_create_supervisor(normalized_email, name):
-        return (
-            jsonify(
-                {
-                    "status": "error",
-                    "message": "Företagskontot finns redan eller väntar på aktivering.",
-                }
-            ),
-            409,
-        )
-
-    try:
-        activation_token = functions.ensure_pending_supervisor_activation_token(normalized_email)
-    except ValueError:
-        logger.error(
-            "Misslyckades med att skapa aktiveringslänk för handledare %s",
-            mask_email_reference(normalized_email),
-        )
-        return (
-            jsonify(
-                {
-                    "status": "error",
-                    "message": "Det gick inte att skapa inloggningslänken.",
-                }
-            ),
-            500,
-        )
-
-    link = url_for("supervisor_create", activation_token=activation_token, _external=True)
-
-    try:
-        email_service.send_creation_email(normalized_email, link)
-    except RuntimeError:
-        logger.error(
-            "Misslyckades med att skicka skapandemejl för handledare till %s",
-            mask_email_reference(normalized_email),
-        )
-        return (
-            jsonify(
-                {
-                    "status": "error",
-                    "message": "Det gick inte att skicka inloggningslänken.",
-                }
-            ),
-            500,
-        )
-    functions.log_admin_action(
-        admin_name,
-        "skapade företagskonto",
-        f"email_ref={mask_email_reference(normalized_email)}",
-    )
-    logger.info(
-        "Admin created supervisor %s",
-        mask_email_reference(normalized_email),
-        extra={"admin": admin_name},
-    )
-    return jsonify({"status": "success", "message": "Företagskonto skapat.", "link": link})
+    abort(410)
 
 
 @app.post("/admin/api/foretagskonto/koppla")
 def admin_link_supervisor_route():  # pragma: no cover
-    admin_name = _require_admin()
-    payload = request.get_json(silent=True) or {}
-    orgnr = (payload.get("orgnr") or "").strip()
-    personnummer = (payload.get("personnummer") or "").strip()
-    if not orgnr or not personnummer:
-        logger.debug(
-            "Admin link_supervisor without orgnr or personnummer", extra={"admin": admin_name}
-        )
-        return jsonify(
-            {"status": "error", "message": "Ange organisationsnummer och personnummer."}
-        ), 400
-
-    try:
-        success, reason, email_hash = functions.admin_link_supervisor_to_user(orgnr, personnummer)
-    except ValueError:
-        personnummer_masked = mask_hash(functions.hash_value(personnummer))
-        logger.debug(
-            "Admin link_supervisor with invalid orgnr or personnummer hash: %s, %s",
-            orgnr,
-            personnummer_masked,
-            extra={"admin": admin_name},
-        )
-        return jsonify({"status": "error", "message": "Ogiltiga uppgifter."}), 400
-
-    if not success:
-        status_code = 400
-        message = "Åtgärden kunde inte utföras."
-        if reason == "missing_supervisor":
-            status_code = 404
-            message = "Företagskontot finns inte."
-        elif reason == "missing_user":
-            status_code = 404
-            message = "Standardkontot finns inte."
-        elif reason == "exists":
-            status_code = 409
-            message = "Kopplingen finns redan."
-        logger.debug("Admin link_supervisor failed: %s", reason, extra={"admin": admin_name})
-        return jsonify({"status": "error", "message": message}), status_code
-
-    if not email_hash:
-        logger.debug(
-            "Admin link_supervisor missing email hash for orgnr %s",
-            orgnr,
-            extra={"admin": admin_name},
-        )
-        return jsonify({"status": "error", "message": "Företagskontot hittades inte."}), 404
-    normalized_orgnr = functions.validate_orgnr(orgnr)
-    normalized_personnummer = functions.normalize_personnummer(personnummer)
-    personnummer_hash = functions.hash_value(normalized_personnummer)
-    functions.log_admin_action(
-        admin_name,
-        "kopplade företagskonto",
-        (
-            f"orgnr={normalized_orgnr}, email_ref={mask_email_reference(email_hash)}, "
-            f"personnummer_hash={personnummer_hash}"
-        ),
-    )
-    logger.info(
-        "Admin linked supervisor %s to user %s",
-        mask_email_reference(email_hash),
-        mask_hash(personnummer_hash),
-        extra={"admin": admin_name},
-    )
-    return jsonify(
-        {"status": "success", "message": "Företagskontot har kopplats till standardkontot."}
-    )
+    abort(410)
 
 
 @app.post("/admin/api/foretagskonto/oversikt")
 def admin_supervisor_overview():  # pragma: no cover
-    admin_name = _require_admin()
-    payload = request.get_json(silent=True) or {}
-    orgnr = (payload.get("orgnr") or "").strip()
-    if not orgnr:
-        logger.debug("Admin supervisor_overview without orgnr", extra={"admin": admin_name})
-        return jsonify({"status": "error", "message": "Ange organisationsnummer."}), 400
-
-    try:
-        details = functions.get_supervisor_login_details_for_orgnr(orgnr)
-    except ValueError:
-        logger.debug(
-            "Admin supervisor_overview with invalid orgnr: %s", orgnr, extra={"admin": admin_name}
-        )
-        return jsonify({"status": "error", "message": "Ogiltigt organisationsnummer."}), 400
-
-    if not details:
-        logger.debug(
-            "Admin supervisor_overview not found for orgnr: %s", orgnr, extra={"admin": admin_name}
-        )
-        return jsonify({"status": "error", "message": "Företagskontot hittades inte."}), 404
-
-    email_hash = details["email_hash"]
-    overview = functions.get_supervisor_overview(email_hash)
-    if not overview:
-        logger.debug(
-            "Admin supervisor_overview not found for email reference: %s",
-            mask_email_reference(email_hash),
-            extra={"admin": admin_name},
-        )
-        return jsonify({"status": "error", "message": "Företagskontot hittades inte."}), 404
-
-    functions.log_admin_action(
-        admin_name,
-        "visade företagskontoöversikt",
-        f"orgnr={details['orgnr']}, email_ref={mask_email_reference(email_hash)}",
-    )
-    logger.debug(
-        "Admin supervisor_overview for %s with %d users",
-        mask_email_reference(email_hash),
-        len(overview.get("users", [])),
-        extra={"admin": admin_name},
-    )
-    return jsonify({"status": "success", "data": overview})
+    return jsonify(status="error", message="Den här funktionen har tagits bort."), 410
 
 
 @app.post("/admin/api/foretagskonto/ta-bort")
 def admin_remove_supervisor_connection():  # pragma: no cover
-    admin_name = _require_admin()
-    if not validate_csrf_token():
-        return jsonify({"status": "error", "message": "Ogiltig CSRF-token."}), 403
-    payload = request.get_json(silent=True) or {}
-    orgnr = (payload.get("orgnr") or "").strip()
-    personnummer = (payload.get("personnummer") or "").strip()
-    personnummer_hash = (payload.get("personnummer_hash") or "").strip()
-    if not orgnr or (not personnummer and not personnummer_hash):
-        return jsonify(
-            {
-                "status": "error",
-                "message": "Ange organisationsnummer och personnummer eller hash.",
-            }
-        ), 400
-
-    try:
-        details = functions.get_supervisor_login_details_for_orgnr(orgnr)
-        if personnummer:
-            normalized_personnummer = functions.normalize_personnummer(personnummer)
-            personnummer_hash = functions.hash_value(normalized_personnummer)
-        elif not functions._is_valid_hash(personnummer_hash):
-            raise ValueError("Ogiltig hash")
-    except ValueError:
-        return jsonify({"status": "error", "message": "Ogiltiga uppgifter."}), 400
-
-    if not details:
-        return jsonify({"status": "error", "message": "Företagskontot hittades inte."}), 404
-
-    if not functions.supervisor_has_access(details["email_hash"], personnummer_hash):
-        return jsonify({"status": "error", "message": "Kopplingen hittades inte."}), 404
-
-    if not functions.supervisor_remove_connection(details["email_hash"], personnummer_hash):
-        return jsonify({"status": "error", "message": "Kunde inte ta bort kopplingen."}), 400
-
-    functions.log_admin_action(
-        admin_name,
-        "tog bort företagskoppling",
-        (
-            f"orgnr={details['orgnr']}, "
-            f"email_ref={mask_email_reference(details['email_hash'])}, "
-            f"personnummer_hash={personnummer_hash}"
-        ),
-    )
-    logger.info(
-        "Admin removed supervisor connection for %s",
-        mask_hash(personnummer_hash),
-        extra={"admin": admin_name},
-    )
-    return jsonify({"status": "success", "message": "Kopplingen har tagits bort."})
+    abort(410)
 
 
 @app.post("/admin/api/foretagskonto/uppdatera-koppling")
 def admin_change_supervisor_connection():  # pragma: no cover
-    admin_name = _require_admin()
-    if not validate_csrf_token():
-        return jsonify({"status": "error", "message": "Ogiltig CSRF-token."}), 403
-    payload = request.get_json(silent=True) or {}
-    from_orgnr = (payload.get("from_orgnr") or "").strip()
-    to_orgnr = (payload.get("to_orgnr") or "").strip()
-    personnummer = (payload.get("personnummer") or "").strip()
-    if not from_orgnr or not to_orgnr or not personnummer:
-        return jsonify(
-            {
-                "status": "error",
-                "message": "Ange nuvarande organisationsnummer, nytt organisationsnummer och personnummer.",
-            }
-        ), 400
-
-    try:
-        from_details = functions.get_supervisor_login_details_for_orgnr(from_orgnr)
-        to_details = functions.get_supervisor_login_details_for_orgnr(to_orgnr)
-        normalized_personnummer = functions.normalize_personnummer(personnummer)
-    except ValueError:
-        return jsonify({"status": "error", "message": "Ogiltiga uppgifter."}), 400
-
-    if not from_details or not to_details:
-        return jsonify({"status": "error", "message": "Företagskontot hittades inte."}), 404
-
-    personnummer_hash = functions.hash_value(normalized_personnummer)
-    if not functions.supervisor_has_access(from_details["email_hash"], personnummer_hash):
-        return jsonify({"status": "error", "message": "Den gamla kopplingen hittades inte."}), 404
-
-    if not functions.supervisor_remove_connection(from_details["email_hash"], personnummer_hash):
-        return jsonify(
-            {"status": "error", "message": "Kunde inte ta bort den gamla kopplingen."}
-        ), 400
-
-    success, reason, email_hash = functions.admin_link_supervisor_to_user(
-        to_orgnr, normalized_personnummer
-    )
-    if not success:
-        rollback_success, rollback_reason, rollback_email_hash = (
-            functions.admin_link_supervisor_to_user(from_orgnr, normalized_personnummer)
-        )
-        message = "Kunde inte skapa den nya kopplingen."
-        if reason == "missing_supervisor":
-            message = "Det nya företagskontot hittades inte."
-        elif reason == "missing_user":
-            message = "Standardkontot hittades inte."
-        elif reason == "exists":
-            message = "Det finns redan en koppling till det nya företagskontot."
-        if not rollback_success:
-            logger.error(
-                (
-                    "Rollback misslyckades vid ändring av koppling: "
-                    "reason=%s, rollback_reason=%s, rollback_email_ref=%s"
-                ),
-                reason,
-                rollback_reason,
-                mask_email_reference(rollback_email_hash or ""),
-            )
-            return jsonify(
-                {
-                    "status": "error",
-                    "message": (f"{message} Rollback misslyckades: {rollback_reason}."),
-                }
-            ), 500
-        return jsonify({"status": "error", "message": message}), 400
-
-    functions.log_admin_action(
-        admin_name,
-        "ändrade företagskoppling",
-        (
-            f"from_orgnr={from_details['orgnr']}, to_orgnr={to_details['orgnr']}, "
-            f"email_ref={mask_email_reference(email_hash or '')}, "
-            f"personnummer_hash={personnummer_hash}"
-        ),
-    )
-    logger.info(
-        "Admin changed supervisor connection for %s",
-        mask_hash(personnummer_hash),
-        extra={"admin": admin_name},
-    )
-    return jsonify({"status": "success", "message": "Kopplingen har uppdaterats."})
+    abort(410)
 
 
 @app.post("/admin/api/foretagskonto/radera")
 def admin_delete_supervisor_account_route():  # pragma: no cover
-    admin_name = _require_admin()
-    if not validate_csrf_token():
-        return jsonify({"status": "error", "message": "Ogiltig CSRF-token."}), 403
-    payload = request.get_json(silent=True) or {}
-    orgnr = (payload.get("orgnr") or "").strip()
-    if not orgnr:
-        return jsonify({"status": "error", "message": "Ange organisationsnummer."}), 400
-
-    try:
-        deleted, summary, normalized_orgnr = functions.admin_delete_supervisor_account(orgnr)
-    except ValueError:
-        return jsonify({"status": "error", "message": "Ogiltigt organisationsnummer."}), 400
-    except Exception:
-        logger.error("Misslyckades att radera företagskonto för %s", orgnr)
-        return jsonify({"status": "error", "message": "Kunde inte radera företagskontot."}), 500
-
-    if not deleted:
-        return jsonify({"status": "error", "message": "Företagskontot hittades inte."}), 404
-
-    summary_details = ", ".join(f"{key}={value}" for key, value in summary.items())
-    functions.log_admin_action(
-        admin_name,
-        "raderade företagskonto",
-        f"orgnr={normalized_orgnr}, {summary_details}",
-    )
-    logger.info(
-        "Admin deleted supervisor account for %s",
-        mask_hash(functions.hash_value(normalized_orgnr)),
-        extra={"admin": admin_name},
-    )
-    return jsonify(
-        {
-            "status": "success",
-            "message": "Företagskontot har raderats.",
-            "data": summary,
-        }
-    )
+    abort(410)
 
 
 @app.get("/admin/avancerat")
-def admin_advanced():  # pragma: no cover
-    if not session.get("admin_logged_in"):
-        logger.warning("Obehörigt admin advanced-GET-anrop")
-        return redirect("/login_admin")
-    tables = sorted(functions.TABLE_REGISTRY.keys())
-    return render_template("admin_advanced.html", tables=tables)
+def admin_advanced():
+    return admin_operations.system_status()
 
 
 @app.get("/admin/advanced/api/schema/<table_name>")
 def admin_advanced_schema(table_name: str):  # pragma: no cover
+    if table_name != "companies":
+        return jsonify(status="error", message="Tabellen visas i sin egen arbetsvy."), 404
     admin_name = _require_admin()
     try:
         schema = functions.get_table_schema(table_name)
@@ -4385,6 +3146,8 @@ def admin_advanced_schema(table_name: str):  # pragma: no cover
 
 @app.get("/admin/advanced/api/rows/<table_name>")
 def admin_advanced_rows(table_name: str):  # pragma: no cover
+    if table_name != "companies":
+        return jsonify(status="error", message="Tabellen visas i sin egen arbetsvy."), 404
     admin_name = _require_admin()
     search_term = request.args.get("sok")
     limit = request.args.get("limit", type=int) or 100
@@ -4492,82 +3255,28 @@ def admin_advanced_delete(table_name: str, row_id: int):  # pragma: no cover
     return jsonify({"status": "success"})
 
 
-@app.route("/verify_certificate/<personnummer>", methods=["GET"])
-def verify_certificate_route(personnummer):  # pragma: no cover
-    # Allow an admin to verify whether a user's certificate is confirmed.
-    #
-    # Uses a cached lookup to avoid repeated database queries for the same
-    # ``personnummer``. Returns a JSON response indicating the verification
-    # status. If the certificate isn't verified, an informative message is sent
-    # back to the administrator.
-    if not session.get("admin_logged_in"):
-        logger.warning("Obehörigt försök att verifiera intyg")
-        return redirect("/login_admin")
+@app.get("/verify_certificate/<personnummer>")
+def legacy_verify_certificate(personnummer):  # pragma: no cover
+    return jsonify(status="error", message="Den här funktionen har tagits bort."), 410
 
-    if functions.verify_certificate(personnummer):
-        logger.info("Intyg för %s är verifierat", mask_hash(functions.hash_value(personnummer)))
-        return jsonify({"status": "success", "verified": True})
-    logger.info("Intyg för %s är INTE verifierat", mask_hash(functions.hash_value(personnummer)))
-    return jsonify(
-        {
-            "status": "error",
-            "message": "Standardkontots certifikat är inte verifierat",
-        }
-    ), 404
+
+@app.post("/admin/api/intyg/verifiera")
+def verify_certificate_route():  # pragma: no cover
+    return jsonify(status="error", message="Den här funktionen har tagits bort."), 410
 
 
 @app.route("/login_admin", methods=["POST", "GET"])
-def login_admin():  # pragma: no cover
-    # Authenticate an administrator for access to the admin panel.
-    if request.method == "POST":
-        admin_password = os.getenv("admin_password")
-        admin_username = os.getenv("admin_username")
-
-        # Require admin credentials to be explicitly set (no insecure defaults)
-        if not admin_password or not admin_username:
-            error_msg = "KRITISKT: miljövariablerna admin_username och admin_password måste vara satta och inte tomma"
-            logger.critical(error_msg)
-            critical_events.send_critical_error_notification(error_message=error_msg, endpoint="/login_admin", user_ip=get_request_ip())
-            raise RuntimeError(error_msg)
-        submitted_username = request.form.get("username")
-        submitted_password = request.form.get("password")
-        user_ok = secrets.compare_digest(str(submitted_username or ""), str(admin_username))
-        pass_ok = secrets.compare_digest(str(submitted_password or ""), str(admin_password))
-        if user_ok and pass_ok:
-            session["admin_logged_in"] = True
-            session["admin_username"] = admin_username
-            logger.info("Admin %s loggade in", _mask_username_for_log(admin_username))
-            return redirect("/admin")
-
-        logger.warning(
-            "Ogiltigt admin-inloggningsförsök för %s",
-            _mask_username_for_log(submitted_username),
-        )
-        return jsonify({"status": "error", "message": "Ogiltiga inloggningsuppgifter"})
-
-    elif request.method == "GET":
-        logger.debug("Renderar admin-inloggningssida")
-        return render_template("admin_login.html")
-    else:
-        logger.warning("Ogiltig förfrågningsmetod %s till login_admin", request.method)
-        return jsonify(
-            {"status": "error", "message": "Ogiltig HTTP-metod", "method": request.method}
-        )
+def login_admin():
+    return admin_identity_routes.login()
 
 
 @app.route("/logout")
 def logout():
     # Logga ut både admin och användare.
     logger.info("Loggar ut användare och admin")
-    session.pop("user_logged_in", None)
-    session.pop("admin_logged_in", None)
-    session.pop("admin_username", None)
-    session.pop("personnummer", None)
-    session.pop("personnummer_raw", None)
-    session.pop("supervisor_logged_in", None)
-    session.pop("supervisor_email_hash", None)
-    session.pop("supervisor_name", None)
-    session.pop("supervisor_orgnr", None)
+    _clear_private_session()
+    admin_core.clear_admin_session()
+    _clear_supervisor_session()
     return redirect("/")
 
 
@@ -4581,11 +3290,11 @@ def error():  # pragma: no cover
 
 @app.errorhandler(500)
 def internal_server_error(_):  # pragma: no cover
-    logger.error("500 Internt serverfel: %s", request.path)
+    logger.error("500 Internt serverfel: %s", _logging_path())
 
     try:
         user_ip = get_request_ip()
-        endpoint = request.path
+        endpoint = _logging_path()
         error_msg = f"Endpoint: {endpoint}\nMetod: {request.method}\nIP: {user_ip}"
         critical_events.send_critical_error_notification(
             error_message=error_msg, endpoint=endpoint, user_ip=user_ip
@@ -4606,14 +3315,19 @@ def handle_unexpected_exception(error: Exception):  # pragma: no cover
     # Logga oväntade fel och låt HTTP-fel hanteras av sina egna handlers.
     if isinstance(error, HTTPException):
         return error
-    logger.error("Oväntat fel inträffade: %s", str(error))
+    if admin_core.is_admin_path():
+        logger.error("Oväntat administrativt fel i %s (%s)", request.endpoint, type(error).__name__)
+    elif _is_account_link_path():
+        logger.error("Oväntat fel i kontolänk (%s)", type(error).__name__)
+    else:
+        logger.error("Oväntat fel inträffade: %s", str(error))
     return internal_server_error(error)
 
 
 @app.errorhandler(401)
 def unauthorized_error(_):  # pragma: no cover
     # Visa en användarvänlig 401-sida vid obehörig åtkomst.
-    logger.warning("401 Obehörig åtkomst: %s", request.path)
+    logger.warning("401 Obehörig åtkomst: %s", _logging_path())
     error_code = 401
     error_message = "Du måste vara inloggad för att se denna sida."
     return render_template(
@@ -4624,7 +3338,7 @@ def unauthorized_error(_):  # pragma: no cover
 @app.errorhandler(403)
 def forbidden_error(_):  # pragma: no cover
     # Visa en tydlig 403-sida när användaren saknar behörighet.
-    logger.warning("403 Åtkomst nekad: %s", request.path)
+    logger.warning("403 Åtkomst nekad: %s", _logging_path())
     error_code = 403
     error_message = "Du har inte behörighet att se den här sidan."
     return render_template(
@@ -4635,7 +3349,7 @@ def forbidden_error(_):  # pragma: no cover
 @app.errorhandler(409)
 def conflict_error(_):  # pragma: no cover
     # Visa en användarvänlig 409-sida vid konflikt.
-    logger.error("409 Konflikt: %s", request.path)
+    logger.error("409 Konflikt: %s", _logging_path())
     error_code = 409
     error_message = "Det uppstod en konflikt vid hantering av din begäran."
     return render_template(
@@ -4646,7 +3360,7 @@ def conflict_error(_):  # pragma: no cover
 @app.errorhandler(413)
 def request_entity_too_large(_):  # pragma: no cover
     # Visa ett tydligt felmeddelande när uppladdningen överskrider global gräns.
-    logger.warning("413 För stor uppladdning: %s", request.path)
+    logger.warning("413 För stor uppladdning: %s", _logging_path())
     endpoint = request.endpoint or ""
     if endpoint.startswith("admin") or request.path == "/admin" or request.path.startswith(
         "/admin/"
@@ -4675,7 +3389,7 @@ def request_entity_too_large(_):  # pragma: no cover
 @app.errorhandler(404)
 def page_not_found(_):  # pragma: no cover
     # Visa en användarvänlig 404-sida när en sida saknas.
-    logger.warning("Sidan hittades inte: %s", request.path)
+    logger.warning("Sidan hittades inte: %s", _logging_path())
     error_code = 404
     error_message = "Sidan du letade efter kunde inte hittas."
     return render_template(
@@ -4687,25 +3401,31 @@ def page_not_found(_):  # pragma: no cover
 
 
 @app.template_filter("datetimeformat")
-def datetimeformat(value, format="%Y-%m-%d %H:%M:%S"):  # pragma: no cover
+def datetimeformat(value, date_format="%Y-%m-%d %H:%M:%S"):  # pragma: no cover
     # Format a POSIX timestamp for display in templates.
     import datetime
 
-    return datetime.datetime.fromtimestamp(value).strftime(format)
+    return datetime.datetime.fromtimestamp(value).strftime(date_format)
 
 
-if __name__ == "__main__":  # pragma: no cover
-    debug_mode = as_bool(os.getenv("DEV_MODE"))
+def _run_standalone(flask_app: Flask) -> None:
+    dev_mode = as_bool(os.getenv("DEV_MODE"))
+    host = os.getenv("APP_DEV_HOST", "127.0.0.1") if dev_mode else "127.0.0.1"
+    debug_mode = dev_mode and host in {"127.0.0.1", "::1"}
     logger.critical(
         "Starting app from app.py, Debug is %s", "ENABLED" if debug_mode else "DISABLED"
     )
+    flask_app.run(
+        debug=debug_mode,
+        host=host,
+        port=int(os.getenv("PORT", 8000)),
+        request_handler=AccessLogRequestHandler,
+    )
 
+
+if __name__ == "__main__":  # pragma: no cover
     try:
-        app.run(
-            debug=debug_mode,
-            host="0.0.0.0",
-            port=int(os.getenv("PORT", 8000)),
-        )
+        _run_standalone(app)
     except KeyboardInterrupt:
         logger.info("Applikationen avbröts av användaren")
         try:

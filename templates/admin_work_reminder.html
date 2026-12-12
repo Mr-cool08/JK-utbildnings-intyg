@@ -1,0 +1,188 @@
+{% extends 'admin_work_base.html' %}
+{% block title %}Utgångspåminnelser{% endblock %}
+
+{% macro run_counts(outcome) %}
+{% set separate_uncertainty = outcome.new_uncertain_emails is defined and outcome.previous_uncertain_emails is defined %}
+{% set new_uncertain = outcome.new_uncertain_emails|default(0) %}
+{% set previous_uncertain = outcome.previous_uncertain_emails|default(0) %}
+{% set legacy_uncertain = outcome.uncertain_emails|default(0) if not separate_uncertainty else 0 %}
+{% set failed_count = outcome.failed_emails - new_uncertain %}
+{% set changed_count = outcome.skipped_changed|default(0) %}
+<dl class="facts">
+    <div>
+        <dt>Intyg i urvalet</dt>
+        <dd>{{ outcome.candidate_certificates }}</dd>
+    </div>
+    <div>
+        <dt>Accepterade av e-postservern</dt>
+        <dd>{{ outcome.sent_private_emails }} privatutskick och {{ outcome.sent_supervisor_emails }} företagsutskick</dd>
+    </div>
+    {% if outcome.skipped_current_month or outcome.skipped_duplicate_guard %}
+    <div>
+        <dt>Hoppades över av dublettskyddet</dt>
+        <dd>{{ outcome.skipped_current_month }} intyg påminda denna månad och {{ outcome.skipped_duplicate_guard }} skyddade utskick</dd>
+    </div>
+    {% endif %}
+    {% if failed_count or new_uncertain or previous_uncertain or legacy_uncertain
+          or outcome.unresolved_private_recipients or outcome.unresolved_supervisor_recipients
+          or outcome.exhausted_recipients or outcome.skipped_concurrent or outcome.suppressed_emails
+          or changed_count %}
+    <div>
+        <dt>Övriga utfall</dt>
+        <dd>
+            <ul>
+                {% if separate_uncertainty %}
+                    {% if failed_count > 0 %}<li>{{ failed_count }} utskicksförsök misslyckades under körningen</li>{% endif %}
+                    {% if new_uncertain %}<li>{{ new_uncertain }} utskicksförsök fick osäkert utfall under körningen</li>{% endif %}
+                    {% if previous_uncertain %}<li>{{ previous_uncertain }} mottagare hade redan utskick med osäkert utfall</li>{% endif %}
+                {% else %}
+                    {% if failed_count %}<li>{{ failed_count }} utskicksförsök misslyckades eller fick osäkert utfall under körningen</li>{% endif %}
+                    {% if legacy_uncertain %}<li>{{ legacy_uncertain }} mottagare hade osäkert utfall från den här eller en tidigare körning</li>{% endif %}
+                {% endif %}
+                {% if outcome.unresolved_private_recipients %}<li>{{ outcome.unresolved_private_recipients }} privatmottagare saknade användbar adress</li>{% endif %}
+                {% if outcome.unresolved_supervisor_recipients %}<li>{{ outcome.unresolved_supervisor_recipients }} företagsmottagare saknade användbar adress</li>{% endif %}
+                {% if outcome.exhausted_recipients %}<li>{{ outcome.exhausted_recipients }} mottagare hade nått gränsen för utskicksförsök</li>{% endif %}
+                {% if outcome.skipped_concurrent %}<li>{{ outcome.skipped_concurrent }} utskick hanterades av en annan körning</li>{% endif %}
+                {% if changed_count %}<li>{{ changed_count }} utskick hoppades över eftersom mottagaren eller intygen hade ändrats</li>{% endif %}
+                {% if outcome.suppressed_emails %}<li>{{ outcome.suppressed_emails }} utskick hoppades över medan e-post var avstängd</li>{% endif %}
+            </ul>
+        </dd>
+    </div>
+    {% endif %}
+</dl>
+{% endmacro %}
+
+{% macro run_errors(error_codes) %}
+{% set explanations = {
+    'smtp_osakert': 'E-postserverns besked saknas. Ett meddelande kan ha accepterats.',
+    'smtp_konfigurationsfel': 'E-posttjänstens inställningar eller inloggning behöver kontrolleras.',
+    'smtp_mottagare_avvisad': 'E-postservern avvisade mottagaren.',
+    'smtp_utskicksfel': 'E-postservern avvisade utskicket.',
+    'smtp_anslutningsfel': 'Det gick inte att ansluta till e-postservern.',
+    'internt_fel': 'Ett internt fel uppstod vid körningen.',
+    'ogiltig_konfiguration': 'Påminnelsejobbets inställningar i driftmiljön behöver kontrolleras.',
+    'utskick_avstangda': 'E-postutskick är avstängda i driftmiljön.',
+    'urval_andrat': 'Det aktuella urvalet ändrades innan utskicket.'
+} %}
+{% if error_codes %}
+<h3>Registrerade fel</h3>
+<ul>
+    {% for code in error_codes|unique %}<li>{{ explanations.get(code, 'Körningen registrerade ett okänt fel.') }}</li>{% endfor %}
+</ul>
+{% endif %}
+{% endmacro %}
+
+{% block content %}
+{% set run_labels = {'started': 'Startad', 'complete': 'Slutförd', 'partial': 'Slutförd med avvikelser', 'failed': 'Misslyckad'} %}
+<header class="admin-heading">
+    <div>
+        <h1>Utgångspåminnelser</h1>
+        <p>Följ upp ordinarie påminnelser och förhandsgranska totalen inför ett manuellt utskick.</p>
+    </div>
+</header>
+
+<nav class="admin-actions" aria-label="Utskick och påminnelser">
+    <a class="button secondary" href="{{ url_for('admin_work.mail_history') }}">Utskick</a>
+    <a class="button secondary" href="{{ url_for('admin_work.activation_history') }}">Aktiveringskö</a>
+    <a class="button" href="{{ url_for('admin_work.reminders') }}" aria-current="page">Utgångspåminnelser</a>
+</nav>
+
+{% if error %}<p class="notice notice-error" role="alert">{{ error }}</p>{% endif %}
+
+{% if result %}
+{% set has_deviations = result.had_failures or result.unresolved_private_recipients
+    or result.unresolved_supervisor_recipients or result.skipped_concurrent
+    or result.suppressed_emails or result.skipped_changed %}
+<section class="panel" aria-labelledby="manual-reminder-result-heading">
+    <h2 id="manual-reminder-result-heading">Resultat av manuell körning</h2>
+    <p class="notice{% if has_deviations %} notice-warning{% endif %}" role="status">{{ 'Körningen är klar med avvikelser.' if has_deviations else 'Körningen är klar.' }}</p>
+    {{ run_counts(result) }}
+    {{ run_errors(result.error_codes|default(())) }}
+</section>
+{% endif %}
+
+<section class="panel" aria-labelledby="reminder-run-heading">
+    <h2 id="reminder-run-heading">Senaste registrerade körning</h2>
+    {% if latest %}
+    <dl class="facts">
+        <div>
+            <dt>Start</dt>
+            <dd>{{ format_time(latest.started_at) if latest.started_at else 'Saknas' }}</dd>
+        </div>
+        <div>
+            <dt>Slut</dt>
+            <dd>{{ format_time(latest.finished_at) if latest.finished_at else 'Sluttid saknas' }}</dd>
+        </div>
+        <div>
+            <dt>Körsätt</dt>
+            <dd>{{ 'Manuell' if latest.source == 'manual' else 'Schemalagd' }}</dd>
+        </div>
+        <div>
+            <dt>Status</dt>
+            <dd class="status{% if latest.status == 'complete' %} status-active{% endif %}">{{ run_labels.get(latest.status, 'Okänt') }}</dd>
+        </div>
+    </dl>
+    {% if latest.result %}
+        {% if latest.result.candidate_certificates is defined %}
+        {{ run_counts(latest.result) }}
+        {% endif %}
+        {{ run_errors(latest.result.error_codes|default(())) }}
+    {% endif %}
+    {% else %}
+    <p class="empty-state">Körningshistorik saknas. Kommande körningar visas här när de registreras.</p>
+    {% endif %}
+</section>
+
+<section class="panel" aria-labelledby="reminder-preview-heading">
+    <h2 id="reminder-preview-heading">Förhandsgranskning</h2>
+    <p>Urvalet använder ordinarie mottagarregler, påminnelseintervall och dublettskydd.</p>
+    {% if preview.cutoff_date %}
+    <dl class="facts">
+        {% if preview.reminder_months %}
+        <div>
+            <dt>Framförhållning</dt>
+            <dd>{{ preview.reminder_months }} {{ 'månad' if preview.reminder_months == 1 else 'månader' }}</dd>
+        </div>
+        {% endif %}
+        <div>
+            <dt>Utgångsdatum före</dt>
+            <dd>{{ preview.cutoff_date.isoformat() }}</dd>
+        </div>
+        <div>
+            <dt>Intyg i urvalet</dt>
+            <dd>{{ preview.candidate_certificates }}</dd>
+        </div>
+        <div>
+            <dt>Intyg redan påminda denna månad</dt>
+            <dd>{{ preview.skipped_current_month }}</dd>
+        </div>
+        <div>
+            <dt>Utskick som omfattas av dublettskyddet</dt>
+            <dd>{{ preview.skipped_duplicate_guard }}</dd>
+        </div>
+        <div>
+            <dt>Mottagare i förhandsgranskningen</dt>
+            <dd>{{ preview.total_recipients }}</dd>
+        </div>
+    </dl>
+    {% endif %}
+
+    {% if preview.manual_block_reason %}
+    <p class="notice notice-warning">{{ preview.manual_block_reason }}</p>
+    {% endif %}
+</section>
+
+{% if preview.confirmation and preview.confirmed_recipients %}
+<section class="panel" aria-labelledby="reminder-confirmation-heading">
+    <h2 id="reminder-confirmation-heading">Utskick vid manuell körning</h2>
+    <p>Vid en manuell körning ingår {{ preview.confirmed_recipients }} mottagare.</p>
+    <form method="post" action="{{ url_for('admin_work.reminders_run') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="confirmation" value="{{ preview.confirmation }}">
+        <p id="manual-reminder-help">Vid bekräftelse kontrollerar jobbet urvalet igen innan det skickar påminnelserna.</p>
+        <button class="button" type="submit" aria-describedby="manual-reminder-help">Bekräfta manuell körning</button>
+    </form>
+</section>
+{% endif %}
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

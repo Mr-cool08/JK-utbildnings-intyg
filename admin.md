@@ -1,88 +1,71 @@
-# Hur man administrerar systemet
+# Guide för adminpanelen
 
-Den här guiden visas även inne i adminpanelen och beskriver de vanligaste arbetsstegen.
+## Översikt och sökning
 
-## Logga in
+Översikten länkar till ansökningar, väntande aktiveringar, fakturauppgifter
+och utskick som behöver följas upp. Sparade vyer finns på
+översikten för ditt eget administratörskonto.
 
-1. Gå till `/admin`.
-2. Logga in med administratörens uppgifter.
-3. Välj rätt sektion i menyn innan du gör ändringar.
+Använd sökrutan för att hitta privatkonton, företag och ansökningar. Sök ett
+privatkonto på namn, e-post eller internt ID. Kontrollera namn och kontostatus
+innan du väljer vad du vill göra.
 
-## Ansökningar
+## Handläggning
 
-På sidan **Ansökningar** kan du:
+Granska kontakt- och fakturauppgifterna i ansökans detalj innan du beslutar.
+Beslut, kontots aktivering och mejlets utfall visas var för sig. Ett
+utskicksfel efter beslut hanteras i Utskick.
 
-- se inkomna ansökningar för både standardkonto och företagskonto
-- öppna detaljer för en enskild ansökan
-- godkänna ansökan och skicka aktiveringslänk
-- avslå ansökan med motivering
+Öppna privatkontot för att uppdatera namn, begära adressändring eller skicka
+en lösenordsåterställning. Kontoinnehavaren godkänner adressbytet och bekräftar
+den nya adressen. Återställningen går till den tidigare verifierade adressen
+fram till dess.
 
-## Konton
+Öppna företagskopplingarna från privatkontot eller företagsdetaljen.
+När du anger ett privatkontos interna ID i företagsvyn, välj Visa privatkonto.
+Kontrollera namnet och företagets portalinloggning innan du skickar förslaget.
+Nya kopplingar och flyttar väntar på att privatkontots innehavare godkänner
+dem i sin översikt. Vid en flytt har det tidigare företaget åtkomst tills
+innehavaren godkänner flytten. Du kan ta bort en koppling direkt. När
+privatkontot redan har begärt en koppling räcker det att du godkänner
+förfrågan för det företag som valdes. När företagets portalinloggning
+tas bort avslutas väntande förfrågningar från privatkonton till företaget.
 
-På sidan **Konton** kan du:
+Läs varningen i privatkontots detaljvy innan du bekräftar att kontot ska
+raderas. Raderingen tar även bort uppgifter och intyg som hör till kontot och
+avslutar företagens åtkomst till intygen.
 
-- se både aktiva och väntande konton
-- uppdatera kontouppgifter
-- skicka länk för att skapa lösenord till väntande konto
-- skicka återställning av lösenord till befintligt konto
-- radera konto när det behövs
+## Ladda upp intyg
 
-## Intyg
+Välj ett befintligt privatkonto och kontrollera mottagarens namn och interna
+ID. Sätt kategori och övriga uppgifter för varje fil. Efter uppladdningen
+visas resultat per filrad. Använd samma formulär för att försöka igen med
+filer som behöver rättas.
 
-På sidan **Intyg** kan du:
+## Utskick och påminnelser
 
-- ladda upp ett eller flera intyg till användare
-- sätta eller ändra kategori på uppladdade PDF:er
-- ta bort felaktiga intyg
-- verifiera att rätt användare har rätt dokument
+Ett accepterat utskick betyder att SMTP-servern kvitterade meddelandet.
+Granska mottagare och aktuell åtgärd före återförsök. Vid okänt utfall behöver
+det tidigare försöket kunna bedömas i driftmiljön.
 
-## Företagskonton
+Påminnelser visar tidigare körningar och totalsiffror för det aktuella
+urvalet. Kontrollera uppgifterna innan du bekräftar en manuell körning.
 
-På sidan **Företagskonton** kan du:
+## Faktureringsunderlag
 
-- skapa nytt företagskonto
-- koppla ett företagskonto till en användare
-- byta eller ta bort en befintlig koppling
-- se översikt för ett företagskonto
-- radera företagskonto när det inte längre ska finnas kvar
+Fakturaunderlaget bygger på de registrerade personkopplingarna vid
+rapporttillfället. Öppna företagsraden för att se vilka kopplingar som ingår
+och komplettera fakturauppgifter där underlaget visar en brist.
 
-## Fakturering
+## Administratörer och drift
 
-På sidan **Fakturering** kan du:
+Registrera en återställningsadress för ditt administratörskonto. Kontots
+återställningslänk gäller i 30 minuter. Inaktivering, lösenordsåterställning och
+ändring av profilen påverkar befintliga adminsessioner.
 
-- se företag som har kopplade användare
-- granska underlag inför fakturering
-- jämföra företagsnamn, organisationsnummer och antal kopplingar
-
-## Avancerat
-
-På sidan **Avancerat** kan du:
-
-- se schema för vissa databastabeller
-- läsa rader direkt från adminverktyget
-- skapa, uppdatera och ta bort poster i stödtabeller
-
-Använd den här delen försiktigt. Om du är osäker ska du hellre pausa och be om hjälp.
-
-## Säkerhet
-
-- Dela aldrig admin-lösenord eller återställningslänkar.
-- Kontrollera personnummer, e-post och organisationsnummer innan du sparar.
-- Var extra försiktig vid radering av konton, kopplingar och intyg.
-- Rapportera misstänkt aktivitet eller ovanliga fel direkt.
-
-## Om något går fel
-
-1. Skriv ned vad du försökte göra.
-2. Notera tidpunkt och vilket konto eller vilken ansökan som berörs.
-3. Ta skärmbild om felet syns i gränssnittet.
-4. Skapa en issue eller kontakta ansvarig utvecklare.
-
-## Snabblänkar
-
-- Admin: <https://utbildningsintyg.se/admin>
-- Ansökningar: <https://utbildningsintyg.se/admin/ansokningar>
-- Fakturering: <https://utbildningsintyg.se/admin/fakturering>
-- Support: <mailto:support@utbildningsintyg.se>
+Historiken visar registrerade administrativa åtgärder. Äldre händelser kan
+sakna konto- eller objektreferens. Avancerat visar tillgängliga observationer
+om databasen, påminnelsekörningar och interna importer. Kontrollera
+säkerhetskopieringens senaste resultat i driftmiljön.
 
 <!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

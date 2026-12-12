@@ -1,0 +1,25 @@
+{% extends "admin_work_base.html" %}
+{% block title %}Sparade vyer{% endblock %}
+{% block content %}
+<h1>Sparade vyer</h1>
+<p>Vyerna visas på din översikt och öppnar aktuella arbetslistor med förvalda filter.</p>
+<div class="panel">
+  <ul class="queue">
+    {% for key, (label, endpoint, filters) in views.items() if admin_has_endpoint(endpoint) %}
+    <li class="admin-actions">
+      <a href="{{ url_for(endpoint, **filters) }}">{{ label }}</a>
+      <form method="post">
+        <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+        <input type="hidden" name="preset" value="{{ key }}">
+        {% if key in saved %}
+          <button type="submit" class="button secondary" name="action" value="remove" aria-label="Ta bort vyn {{ label }}">Ta bort</button>
+        {% else %}
+          <button type="submit" class="button secondary" name="action" value="save" aria-label="Spara vyn {{ label }}">Spara</button>
+        {% endif %}
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+</div>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

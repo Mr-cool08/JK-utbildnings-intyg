@@ -1,0 +1,29 @@
+{% extends "admin_work_base.html" %}
+{% block title %}Sök i adminpanelen{% endblock %}
+{% block content %}
+<h1>Sök i adminpanelen</h1>
+<section class="panel">
+  <form method="post" class="admin-filters" role="search" aria-label="Sök bland poster">
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <label>Namn, e-post, organisationsnummer eller filnamn
+      <input type="search" name="q" minlength="1" maxlength="120" value="{{ term|default('') }}" required autocomplete="off">
+    </label>
+    <button class="button" type="submit">Sök</button>
+    {% if searched %}<a href="{{ url_for('admin_work.search') }}">Rensa</a>{% endif %}
+  </form>
+  <p>Ange hela personnumret för att slå upp ett privatkonto.</p>
+  {% if error %}<p class="notice notice-error" role="alert">{{ error }}</p>{% endif %}
+  {% if searched and not groups %}<p role="status">Sökningen gav inga träffar.</p>{% endif %}
+</section>
+{% for kind, rows in groups if rows %}
+<section class="panel">
+  <h2>{{ kind }}</h2>
+  <ul class="queue">
+    {% for label, href in rows %}
+      <li>{% if href %}<a href="{{ href }}">{{ label }}</a>{% else %}{{ label }}{% endif %}</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endfor %}
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import nullcontext
 from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import Connection, case, func, insert, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.engine import Row
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from functions.database import (
     application_requests_table,
@@ -16,7 +18,6 @@ from functions.database import (
     supervisor_connections_table,
     users_table,
     pending_supervisors_table,
-    supervisors_table,
     get_engine,
 )
 from functions.hashing import (
@@ -29,6 +30,11 @@ from functions.hashing import (
 from functions.logging import configure_module_logger, mask_hash
 from functions.private_account_lock import lock_private_account_writes
 from functions.requests import as_bool
+from functions.supervisors import (
+    company_credential_rows,
+    company_email_reference_matches,
+    company_login_dependencies,
+)
 
 
 logger = configure_module_logger(__name__)
@@ -53,14 +59,22 @@ def _ensure_company(
     invoice_address: Optional[str] = None,
     invoice_contact: Optional[str] = None,
     invoice_reference: Optional[str] = None,
+    *,
+    preserve_existing: bool = False,
 ) -> Tuple[int, bool, str]:
     cleaned_name = (company_name or "").strip()
     cleaned_invoice_address = (invoice_address or "").strip()
     cleaned_invoice_contact = (invoice_contact or "").strip()
     cleaned_invoice_reference = (invoice_reference or "").strip()
 
-    existing = conn.execute(select(companies_table).where(companies_table.c.orgnr == orgnr)).first()
+    existing = conn.execute(
+        select(companies_table)
+        .where(companies_table.c.orgnr == orgnr)
+        .with_for_update()
+    ).first()
     if existing:
+        if preserve_existing:
+            return int(existing.id), False, existing.name
         updates: Dict[str, Any] = {}
         existing_name = existing.name
         if cleaned_name and existing_name != cleaned_name:
@@ -118,6 +132,8 @@ def create_application_request(
     invoice_contact: Optional[str] = None,
     invoice_reference: Optional[str] = None,
     personnummer: Optional[str] = None,
+    *,
+    connection: Connection | None = None,
 ) -> int:
     allowed_types = {"standard", "foretagskonto"}
     normalized_type = (account_type or "").strip().lower()
@@ -181,7 +197,7 @@ def create_application_request(
 
     stored_company = cleaned_company if cleaned_company else ""
 
-    with get_engine().begin() as conn:
+    with (nullcontext(connection) if connection is not None else get_engine().begin()) as conn:
         if normalized_type == "standard":
             existing_user = conn.execute(
                 select(users_table.c.id).where(users_table.c.personnummer == personnummer_hash)
@@ -300,7 +316,86 @@ def get_application_request(application_id: int) -> Optional[Dict[str, Any]]:
     return dict(row._mapping) if row else None
 
 
-def approve_application_request(application_id: int, reviewer: str) -> Dict[str, Any]:
+class ApplicationNotFound(ValueError):
+    pass
+
+
+class ApplicationAlreadyDecided(ValueError):
+    pass
+
+
+def _lock_pending_application(conn: Connection, application_id: int) -> Any:
+    if conn.dialect.name == "postgresql":
+        # Privata kontoändringar tar personlåset före ändringar av ansökan.
+        person_reference = conn.scalar(
+            select(application_requests_table.c.personnummer_hash).where(
+                application_requests_table.c.id == application_id,
+                application_requests_table.c.account_type == "standard",
+                application_requests_table.c.status == "pending",
+            )
+        )
+        if person_reference:
+            lock_private_account_writes(conn, person_reference)
+
+    # Lås en fortfarande väntande rad före kontoskapande, även i SQLite.
+    claimed_id = conn.execute(
+        update(application_requests_table)
+        .where(
+            application_requests_table.c.id == application_id,
+            application_requests_table.c.status == "pending",
+        )
+        .values(updated_at=application_requests_table.c.updated_at)
+        .returning(application_requests_table.c.id)
+    ).scalar_one_or_none()
+    application = conn.execute(
+        select(application_requests_table).where(
+            application_requests_table.c.id == application_id
+        )
+    ).first()
+    if application is None:
+        raise ApplicationNotFound("Ansökan hittades inte.")
+    if claimed_id is None:
+        raise ApplicationAlreadyDecided("Ansökan är redan hanterad.")
+    return application
+
+
+def _lock_company_application_credentials(
+    conn: Connection, references: tuple[str, str],
+) -> tuple[Row[Any] | None, Row[Any] | None]:
+    try:
+        # Fristående kontoändringar tar samma radlås. Vänta inte på en ändring
+        # eftersom äldre e-posträttning kan behöva låset på själva ansökan.
+        accounts = company_credential_rows(
+            conn, references, lock=True, nowait=True, include_legacy_spellings=True
+        )
+        if conn.dialect.name == "postgresql":
+            # En väntande inloggning kan ha blivit aktiv mellan de två läsningarna.
+            accounts = company_credential_rows(
+                conn, references, lock=True, nowait=True, include_legacy_spellings=True
+            )
+    except OperationalError as error:
+        sqlstate = getattr(error.orig, "sqlstate", getattr(error.orig, "pgcode", None))
+        if sqlstate != "55P03":
+            raise
+        raise ValueError("Företagsinloggningen ändras samtidigt. Försök igen.") from None
+
+    credentials = [*accounts["active"], *accounts["pending"]]
+    if len(credentials) > 1 or any(account.email not in references for account in credentials):
+        raise ValueError("Företagsinloggningens e-postreferenser behöver utredas före godkännandet.")
+
+    active = accounts["active"]
+    pending = accounts["pending"]
+    return active[0] if active else None, pending[0] if pending else None
+
+
+def approve_application_request(
+    application_id: int,
+    reviewer: str,
+    *,
+    conn: Connection | None = None,
+    reason: str | None = None,
+    strict: bool = False,
+) -> Dict[str, Any]:
     # Approve an application request and create the corresponding company and company user.
     normalized_reviewer = (reviewer or "").strip() or "okänd"
 
@@ -310,50 +405,33 @@ def approve_application_request(application_id: int, reviewer: str) -> Dict[str,
     user_activation_required = False
     user_personnummer_hash: Optional[str] = None
 
-    with get_engine().connect() as conn:
-        application = conn.execute(
-            select(application_requests_table).where(
-                application_requests_table.c.id == application_id
-            )
-        ).first()
-    if not application:
-        raise ValueError("Ansökan hittades inte.")
-    if application.status != "pending":
-        raise ValueError("Ansökan är redan hanterad.")
-    if application.account_type == "standard":
-        stored_personnummer_hash = (application.personnummer_hash or "").strip()
-        if not stored_personnummer_hash:
-            logger.warning(
-                "Standardansökan %s saknar personnummer och kan inte aktiveras",
-                application_id,
-            )
-            with get_engine().begin() as conn:
-                conn.execute(
-                    update(application_requests_table)
-                    .where(application_requests_table.c.id == application.id)
-                    .values(
-                        decision_reason=(
-                            "Personnummer saknas för standardkontot. "
-                            "Komplettera ansökan innan den godkänns."
-                        )
-                    )
-                )
-            raise ValueError("Ansökan saknar personnummer och kan inte godkännas.")
-
-    with get_engine().begin() as conn:
-        application = conn.execute(
-            select(application_requests_table).where(
-                application_requests_table.c.id == application_id
-            )
-        ).first()
-        if not application:
-            raise ValueError("Ansökan hittades inte.")
-        if application.status != "pending":
-            raise ValueError("Ansökan är redan hanterad.")
+    supplied_connection = conn is not None
+    transaction = nullcontext(conn) if conn is not None else get_engine().begin()
+    with transaction as conn:
+        application = _lock_pending_application(conn, application_id)
+        if strict and not (application.name or "").strip():
+            raise ValueError("Kontaktpersonens namn saknas.")
         if application.account_type == "standard":
+            if not (application.personnummer_hash or "").strip():
+                raise ValueError("Ansökan saknar personnummer och kan inte godkännas.")
             lock_private_account_writes(
                 conn, (application.personnummer_hash or "").strip(), emails=(application.email,)
             )
+        elif strict:
+            if application.account_type != "foretagskonto":
+                raise ValueError("Ansökans kontotyp saknar stöd.")
+            validate_orgnr(application.orgnr_normalized)
+            required_values = (
+                application.name,
+                application.company_name,
+                application.invoice_address,
+                application.invoice_contact,
+                application.invoice_reference,
+            )
+            if any(not (value or "").strip() for value in required_values):
+                raise ValueError(
+                    "Ansökan saknar obligatoriska kontakt- eller fakturauppgifter."
+                )
 
         stored_orgnr = (application.orgnr_normalized or "").strip()
         company_id: Optional[int]
@@ -367,6 +445,7 @@ def approve_application_request(application_id: int, reviewer: str) -> Dict[str,
                 application.invoice_address,
                 application.invoice_contact,
                 application.invoice_reference,
+                preserve_existing=strict,
             )
         else:
             validated_orgnr = ""
@@ -384,14 +463,39 @@ def approve_application_request(application_id: int, reviewer: str) -> Dict[str,
                 raise ValueError("Det finns redan ett företagskonto för detta organisationsnummer.")
 
         normalized_email = normalize_email(application.email)
+        email_references = email_lookup_values(normalized_email)
+        membership_email = company_users_table.c.email
+        email_matches = membership_email.in_(email_references)
+        active_credential = pending_credential = None
+        if application.account_type == "foretagskonto":
+            active_credential, pending_credential = _lock_company_application_credentials(
+                conn, email_references,
+            )
+            email_matches = company_email_reference_matches(
+                conn, membership_email, email_references, include_legacy_spellings=True
+            )
+
+        # Lås kontot först och kontrollera sedan om någon redan äger inloggningen.
         existing_user = conn.execute(
             select(company_users_table.c.id).where(
-                company_users_table.c.email == normalized_email,
+                email_matches,
                 company_users_table.c.role == application.account_type,
             )
         ).first()
         if existing_user:
             raise ValueError("E-postadressen är redan registrerad.")
+
+        # Äldre kopplingar kan finnas kvar även när inloggningen har tagits bort.
+        if application.account_type == "foretagskonto":
+            dependencies = company_login_dependencies(
+                conn, email_references, active_account=active_credential,
+                include_legacy_spellings=True,
+            )
+            if dependencies.blocks_attachment:
+                raise ValueError(
+                    "Granska inloggningens äldre kopplingar, förfrågningar och "
+                    "återställningar före godkännandet."
+                )
 
         try:
             result = conn.execute(
@@ -474,32 +578,18 @@ def approve_application_request(application_id: int, reviewer: str) -> Dict[str,
                     user_activation_required = True
 
         if application.account_type == "foretagskonto":
-            supervisor_email_values = email_lookup_values(normalized_email)
-            existing_supervisor = conn.execute(
-                select(supervisors_table.c.email).where(
-                    supervisors_table.c.email.in_(supervisor_email_values)
-                )
-            ).first()
-            pending_row = conn.execute(
-                select(
-                    pending_supervisors_table.c.id,
-                    pending_supervisors_table.c.email,
-                    pending_supervisors_table.c.name,
-                ).where(pending_supervisors_table.c.email.in_(supervisor_email_values))
-            ).first()
-
             cleaned_name = (application.name or "").strip()
 
-            if existing_supervisor:
-                supervisor_email_hash = existing_supervisor.email
+            if active_credential is not None:
+                supervisor_email_hash = active_credential.email
                 supervisor_activation_required = False
-            elif pending_row:
-                supervisor_email_hash = pending_row.email
+            elif pending_credential is not None:
+                supervisor_email_hash = pending_credential.email
                 supervisor_activation_required = True
-                if cleaned_name and pending_row.name != cleaned_name:
+                if cleaned_name and pending_credential.name != cleaned_name:
                     conn.execute(
                         update(pending_supervisors_table)
-                        .where(pending_supervisors_table.c.id == pending_row.id)
+                        .where(pending_supervisors_table.c.id == pending_credential.id)
                         .values(name=cleaned_name)
                     )
             else:
@@ -521,19 +611,13 @@ def approve_application_request(application_id: int, reviewer: str) -> Dict[str,
                 status="approved",
                 reviewed_by=normalized_reviewer,
                 reviewed_at=func.now(),
-                decision_reason=None,
+                decision_reason=reason,
                 updated_at=func.now(),
             )
         )
 
-    email_hash = hash_value(normalized_email)
-    logger.info(
-        "Ansökan %s godkänd av %s (företag %s, standardkonto %s)",
-        application_id,
-        normalized_reviewer,
-        validated_orgnr,
-        mask_hash(email_hash),
-    )
+    if not supplied_connection:
+        logger.info("Ansökan %s godkänd av %s", application_id, normalized_reviewer)
     return {
         "company_id": int(company_id) if company_id is not None else None,
         "user_id": int(user_id),
@@ -558,27 +642,26 @@ def approve_application_request(application_id: int, reviewer: str) -> Dict[str,
 
 
 def reject_application_request(
-    application_id: int, reviewer: str, reason: str | None = None
+    application_id: int,
+    reviewer: str,
+    reason: str | None = None,
+    *,
+    conn: Connection | None = None,
 ) -> Dict[str, Any]:
     normalized_reviewer = (reviewer or "").strip() or "okänd"
     normalized_reason = (reason or "").strip()
     decision_reason = normalized_reason or "Ingen motivering angiven."
 
-    with get_engine().begin() as conn:
-        application = conn.execute(
-            select(application_requests_table).where(
-                application_requests_table.c.id == application_id
-            )
-        ).first()
-        if not application:
-            raise ValueError("Ansökan hittades inte.")
-        if application.status != "pending":
-            raise ValueError("Ansökan är redan hanterad.")
-
+    supplied_connection = conn is not None
+    transaction = nullcontext(conn) if conn is not None else get_engine().begin()
+    with transaction as conn:
+        application = _lock_pending_application(conn, application_id)
         stored_orgnr = (application.orgnr_normalized or "").strip()
-        if stored_orgnr:
-            validated_orgnr = validate_orgnr(stored_orgnr)
-        else:
+        try:
+            validated_orgnr = validate_orgnr(stored_orgnr) if stored_orgnr else ""
+        except ValueError:
+            if not supplied_connection:
+                raise
             validated_orgnr = ""
 
         company_display = (application.company_name or "").strip()
@@ -605,14 +688,14 @@ def reject_application_request(
             )
         )
 
-    normalized_email = normalize_email(application.email)
-    email_hash = hash_value(normalized_email)
-    logger.info(
-        "Ansökan %s avslogs av %s (%s)",
-        application_id,
-        normalized_reviewer,
-        mask_hash(email_hash),
-    )
+    try:
+        normalized_email = normalize_email(application.email)
+    except ValueError:
+        if not supplied_connection:
+            raise
+        normalized_email = ""
+    if not supplied_connection:
+        logger.info("Ansökan %s avslogs av %s", application_id, normalized_reviewer)
     return {
         "orgnr": validated_orgnr,
         "email": normalized_email,

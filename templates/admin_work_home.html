@@ -1,0 +1,35 @@
+{% extends "admin_work_base.html" %}
+{% block title %}Översikt{% endblock %}
+{% block content %}
+<header class="admin-heading"><h1>Översikt</h1></header>
+<div class="overview-grid">
+  <section class="panel">
+    <h2>Att följa upp</h2>
+    <ul class="queue">
+      {% for key, (label, endpoint, filters) in views.items() if admin_has_endpoint(endpoint) %}
+      <li><a href="{{ url_for(endpoint, **filters) }}"><span>{{ label }}</span><strong>{{ counts[key] }}</strong></a></li>
+      {% endfor %}
+    </ul>
+  </section>
+  <section class="panel">
+    <h2>Genvägar</h2>
+    <ul class="queue">
+      <li><a href="{{ url_for('admin_work.certificate_upload') }}">Ladda upp intyg</a></li>
+      <li><a href="{{ url_for('admin_work.saved_views') }}">Hantera sparade vyer</a></li>
+      {% for key, (label, endpoint, filters) in views.items() if key in saved and admin_has_endpoint(endpoint) %}
+        <li><a href="{{ url_for(endpoint, **filters) }}">{{ label }}</a></li>
+      {% endfor %}
+    </ul>
+  </section>
+</div>
+<section class="panel">
+  <h2>Senaste administrativa åtgärder</h2>
+  {% if recent %}
+  <ul class="event-list">
+    {% for row in recent %}<li>{{ row.action }} · {{ row.admin }}<small>{{ admin_local_time(row.created_at) }}</small></li>{% endfor %}
+  </ul>
+  {% else %}<p>Ingen historik registrerad.</p>{% endif %}
+  <p><a href="{{ url_for('admin_work.audit') }}">Öppna historiken</a></p>
+</section>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

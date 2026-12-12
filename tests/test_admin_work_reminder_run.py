@@ -1,0 +1,642 @@
+import re
+from datetime import date, datetime, timedelta, timezone
+from functools import partial
+from pathlib import Path
+
+import pytest
+from sqlalchemy import MetaData, Table, delete, inspect, select, update
+
+from admin_test_helpers import sign_in_admin
+from app import app
+from functions import company_users_table, supervisor_connections_table, user_pdfs_table
+from functions import users_table
+from functions.admin_workspace import communications
+from functions.reminder_tracking import claim_deliveries, reminder_deliveries_table
+from functions.reminder_tracking import latest_expiry_reminder_run, reminder_runs_table, start_expiry_reminder_run
+from scripts import send_expiry_reminders as reminders
+
+
+TODAY = date(2026, 12, 8)
+NOW = datetime(2026, 12, 8, 8, tzinfo=timezone.utc)
+KEY = b"test-only-reminder-confirmation-key"
+
+
+@pytest.fixture
+def configured_reminders(monkeypatch):
+    monkeypatch.setenv("CERTIFICATE_EXPIRY_REMINDERS_ENABLED", "true")
+    monkeypatch.setenv("CERTIFICATE_EXPIRY_REMINDER_MONTHS", "6")
+    monkeypatch.setenv("CERTIFICATE_EXPIRY_REMINDER_DUPLICATE_GUARD_MINUTES", "60")
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    monkeypatch.delenv("ADMIN_EMAIL", raising=False)
+    calls = []
+
+    def private(email, *_args, **_kwargs):
+        calls.append(("private", email))
+
+    def supervisor(email, *_args, **_kwargs):
+        calls.append(("supervisor", email))
+
+    monkeypatch.setattr(reminders.email_service, "send_certificate_expiry_summary_email", private)
+    monkeypatch.setattr(reminders.email_service, "send_supervisor_expiry_summary_email", supervisor)
+    return calls
+
+
+def _insert_certificate(db, *, suffix=1, with_company=False):
+    with db.begin() as conn:
+        owner = f"owner-{suffix}"
+        conn.execute(users_table.insert().values(
+            username="Testperson", email=f"person{suffix}@example.com",
+            password="test", personnummer=owner,
+        ))
+        pdf_id = conn.execute(user_pdfs_table.insert().values(
+            personnummer=owner, filename="Provintyg.pdf", content=b"test",
+            expires_on=date(2027, 2, 1),
+        ).returning(user_pdfs_table.c.id)).scalar_one()
+        if with_company:
+            conn.execute(company_users_table.insert().values(
+                role="foretagskonto", email="foretag@example.com", name="Testbolaget",
+            ))
+            conn.execute(supervisor_connections_table.insert().values(
+                supervisor_email="foretag@example.com", user_personnummer=owner,
+            ))
+    return pdf_id
+
+
+def _preview():
+    return reminders.preview_expiry_reminder_job(confirmation_key=KEY, today=TODAY, now=NOW)
+
+
+def _schedule():
+    return reminders.run_expiry_reminder_job(today=TODAY, now=NOW)
+
+
+def _confirm(confirmation):
+    return reminders.run_expiry_reminder_job(
+        today=TODAY, now=NOW, confirmation_key=KEY,
+        expected_confirmation=confirmation, actor_id=7,
+    )
+
+
+def _certificate_month(db, pdf_id):
+    with db.connect() as conn:
+        return conn.execute(select(user_pdfs_table.c.last_expiry_reminder_month).where(
+            user_pdfs_table.c.id == pdf_id,
+        )).scalar_one()
+
+
+def test_preview_is_read_only_and_manual_execution_shares_the_period_guard(
+    empty_db, configured_reminders,
+):
+    pdf_id = _insert_certificate(empty_db, with_company=True)
+    preview = _preview()
+
+    assert preview.confirmation
+    assert preview.candidate_certificates == 1
+    assert preview.total_recipients == 2
+    assert {row.certificates[0].id for row in preview.recipients} == {pdf_id}
+    assert {row.masked_email for row in preview.recipients} == {"p***@example.com", "f***@example.com"}
+    assert not configured_reminders
+    assert _certificate_month(empty_db, pdf_id) is None
+    with empty_db.connect() as conn:
+        assert conn.execute(select(reminder_runs_table)).first() is None
+        assert conn.execute(select(reminder_deliveries_table)).first() is None
+
+    result = _confirm(preview.confirmation)
+    assert result.sent_private_emails == result.sent_supervisor_emails == 1
+    assert _certificate_month(empty_db, pdf_id) == "2026-12"
+    latest = latest_expiry_reminder_run()
+    assert latest["source"] == "manual"
+    assert latest["actor_id"] == 7
+    assert latest["status"] == "complete"
+    assert latest["result"]["updated_certificates"] == 1
+
+    with pytest.raises(reminders.ReminderSelectionChanged):
+        _confirm(preview.confirmation)
+    result = _schedule()
+    assert result.skipped_current_month == 1
+    assert len(configured_reminders) == 2
+
+
+def test_confirmation_rejects_changed_current_email_without_sending(
+    empty_db, configured_reminders,
+):
+    _insert_certificate(empty_db)
+    preview = _preview()
+    with empty_db.begin() as conn:
+        conn.execute(update(users_table).values(email="person-andrad@example.com"))
+
+    with pytest.raises(reminders.ReminderSelectionChanged):
+        _confirm(preview.confirmation)
+
+    assert not configured_reminders
+    assert latest_expiry_reminder_run() is None
+    new_preview = _preview()
+    # The masked addresses match; the confirmation still detects the full change.
+    assert new_preview.recipients[0].masked_email == preview.recipients[0].masked_email
+    assert new_preview.confirmation != preview.confirmation
+    _confirm(new_preview.confirmation)
+    assert configured_reminders == [("private", "person-andrad@example.com")]
+
+
+def test_known_smtp_failure_retries_only_the_unsent_recipient(
+    empty_db, configured_reminders, monkeypatch,
+):
+    pdf_id = _insert_certificate(empty_db, with_company=True)
+    successful_company_send = reminders.email_service.send_supervisor_expiry_summary_email
+
+    def failed(*_args, **_kwargs):
+        raise reminders.email_service.EmailDeliveryError(
+            "smtp_mottagare_avvisad", "hemlig SMTP-detalj", retryable=True,
+        )
+
+    monkeypatch.setattr(reminders.email_service, "send_supervisor_expiry_summary_email", failed)
+    failed_result = _schedule()
+    assert failed_result.failed_emails == 1
+    assert failed_result.error_codes == ("smtp_mottagare_avvisad",)
+    assert _certificate_month(empty_db, pdf_id) is None
+    first_run = latest_expiry_reminder_run()
+    assert first_run["result"]["error_codes"] == ["smtp_mottagare_avvisad"]
+    assert "hemlig SMTP-detalj" not in str(first_run["result"])
+
+    monkeypatch.setattr(
+        reminders.email_service, "send_supervisor_expiry_summary_email", successful_company_send,
+    )
+    selection = _preview()
+    statuses = {row.recipient_type: row.status for row in selection.recipients}
+    assert statuses == {"private": "accepted", "supervisor": "ready"}
+    result = _confirm(selection.confirmation)
+    assert result.sent_private_emails == 0
+    assert result.sent_supervisor_emails == 1
+    assert _certificate_month(empty_db, pdf_id) == "2026-12"
+    assert configured_reminders == [
+        ("private", "person1@example.com"), ("supervisor", "foretag@example.com"),
+    ]
+
+
+def test_uncertain_smtp_outcome_and_concurrent_claim_do_not_resend(
+    empty_db, configured_reminders, monkeypatch,
+):
+    pdf_id = _insert_certificate(empty_db)
+    concurrent_runs = []
+
+    def uncertain(email, *_args, **_kwargs):
+        configured_reminders.append(("private", email))
+        concurrent_runs.append(_schedule())
+        raise reminders.email_service.EmailDeliveryError("smtp_osakert", "tappad anslutning")
+
+    monkeypatch.setattr(reminders.email_service, "send_certificate_expiry_summary_email", uncertain)
+    assert _schedule().uncertain_emails == 1
+    assert _schedule().uncertain_emails == 1
+    assert _certificate_month(empty_db, pdf_id) is None
+    assert _preview().confirmation is None
+    assert _preview().recipients[0].status == "uncertain"
+    assert configured_reminders == [("private", "person1@example.com")]
+    assert len(concurrent_runs) == 1
+    assert concurrent_runs[0].sent_private_emails == 0
+    assert concurrent_runs[0].uncertain_emails == 1
+
+
+def test_same_confirmation_cannot_repeat_a_definite_failure(empty_db, configured_reminders, monkeypatch):
+    _insert_certificate(empty_db)
+
+    def failed(email, *_args, **_kwargs):
+        configured_reminders.append(("private", email))
+        raise reminders.email_service.EmailDeliveryError("smtp_anslutningsfel", "tillfälligt fel")
+
+    monkeypatch.setattr(reminders.email_service, "send_certificate_expiry_summary_email", failed)
+    first = _preview().confirmation
+    assert _confirm(first).failed_emails == 1
+    with pytest.raises(reminders.ReminderSelectionChanged):
+        _confirm(first)
+    assert len(configured_reminders) == 1
+
+    assert _confirm(_preview().confirmation).failed_emails == 1
+    assert _confirm(_preview().confirmation).failed_emails == 1
+    final = _preview()
+    assert final.confirmation is None
+    assert final.recipients[0].status == "exhausted"
+    assert _schedule().exhausted_recipients == 1
+    assert len(configured_reminders) == 3
+
+
+def test_company_access_is_rechecked_before_its_email(empty_db, configured_reminders, monkeypatch):
+    _insert_certificate(empty_db, with_company=True)
+    private = reminders.email_service.send_certificate_expiry_summary_email
+
+    def send_private(*args, **kwargs):
+        private(*args, **kwargs)
+        with empty_db.begin() as conn:
+            conn.execute(delete(supervisor_connections_table))
+
+    monkeypatch.setattr(reminders.email_service, "send_certificate_expiry_summary_email", send_private)
+    result = _confirm(_preview().confirmation)
+    assert result.skipped_changed == 1
+    assert result.sent_supervisor_emails == 0
+    assert configured_reminders == [("private", "person1@example.com")]
+
+
+def test_manual_limit_preserves_scheduled_selection(empty_db, configured_reminders):
+    for suffix in range(reminders.MAX_MANUAL_RECIPIENTS + 1):
+        _insert_certificate(empty_db, suffix=suffix)
+    preview = _preview()
+    assert preview.confirmation is None
+    assert "för stort" in preview.manual_block_reason
+    assert not configured_reminders
+    assert _schedule().sent_private_emails == reminders.MAX_MANUAL_RECIPIENTS + 1
+
+
+def test_suppressed_smtp_does_not_consume_a_recipient_attempt(
+    empty_db, configured_reminders, monkeypatch,
+):
+    pdf_id = _insert_certificate(empty_db)
+    monkeypatch.setenv("DISABLE_EMAILS", "true")
+    monkeypatch.setattr(
+        reminders.email_service, "send_certificate_expiry_summary_email",
+        lambda *_args, **_kwargs: False,
+    )
+    assert _preview().confirmation is None
+    assert _schedule().suppressed_emails == 1
+    assert _certificate_month(empty_db, pdf_id) is None
+    with empty_db.connect() as conn:
+        assert conn.execute(select(reminder_deliveries_table.c.attempts)).scalar_one() == 0
+
+
+def test_recurring_reminder_still_runs_after_the_guard_window(empty_db, configured_reminders):
+    pdf_id = _insert_certificate(empty_db)
+    midnight = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    previous = midnight - timedelta(minutes=10)
+    assert reminders.run_expiry_reminder_job(
+        today=previous.date(), now=previous,
+    ).sent_private_emails == 1
+    assert reminders.run_expiry_reminder_job(
+        today=midnight.date(), now=midnight,
+    ).skipped_duplicate_guard == 1
+    assert reminders.run_expiry_reminder_job(
+        today=midnight.date(), now=midnight + timedelta(hours=2),
+    ).sent_private_emails == 1
+    assert _certificate_month(empty_db, pdf_id) == "2027-01"
+    assert len(configured_reminders) == 2
+
+
+def test_stale_claim_across_month_boundary_checks_previous_reservation(empty_db):
+    pdf_id = _insert_certificate(empty_db)
+    jan = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    dec = jan - timedelta(minutes=5)
+    first = start_expiry_reminder_run(dec, manual=False, actor_id=None)
+    second = start_expiry_reminder_run(jan, manual=True, actor_id=7)
+    with empty_db.connect() as conn:
+        certificate_key = conn.scalar(select(user_pdfs_table.c.reminder_key).where(
+            user_pdfs_table.c.id == pdf_id,
+        ))
+    expected = {certificate_key: (pdf_id, 0)}
+
+    assert claim_deliveries(
+        "2026-12", expected, "private", 1, first, dec,
+        guard_since=dec - timedelta(hours=1),
+    )
+    assert not claim_deliveries(
+        "2027-01", expected, "private", 1, second, jan,
+        guard_since=jan - timedelta(hours=1),
+    )
+    with empty_db.connect() as conn:
+        assert conn.execute(select(reminder_deliveries_table.c.period)).scalar_one() == "2026-12"
+
+
+def test_invalid_scheduled_configuration_is_recorded(empty_db, configured_reminders, monkeypatch):
+    monkeypatch.setenv("CERTIFICATE_EXPIRY_REMINDER_MONTHS", "x")
+    with pytest.raises(reminders.ReminderConfigurationError):
+        _schedule()
+
+    run = latest_expiry_reminder_run()
+    assert run["status"] == "failed"
+    assert run["result"]["error_codes"] == ["ogiltig_konfiguration"]
+    assert not configured_reminders
+
+
+def _reupload_same_certificate_id(db, pdf_id):
+    certificates = user_pdfs_table.c
+    original_fields = (
+        certificates.id, certificates.personnummer, certificates.filename,
+        certificates.content, certificates.categories, certificates.note,
+        certificates.expires_on, certificates.uploaded_at,
+    )
+    with db.begin() as conn:
+        old = conn.execute(select(*original_fields).where(certificates.id == pdf_id)).mappings().one()
+        conn.execute(delete(user_pdfs_table).where(certificates.id == pdf_id))
+        replaced_id = conn.execute(
+            user_pdfs_table.insert().values(**old).returning(certificates.id)
+        ).scalar_one()
+    # SQLite can reuse the deleted row ID and database timestamps have second precision.
+    assert replaced_id == pdf_id
+
+
+def test_reuploaded_same_certificate_id_does_not_inherit_accepted_delivery(
+    empty_db, configured_reminders,
+):
+    pdf_id = _insert_certificate(empty_db)
+    assert _schedule().sent_private_emails == 1
+    assert _certificate_month(empty_db, pdf_id) == "2026-12"
+
+    _reupload_same_certificate_id(empty_db, pdf_id)
+    assert _certificate_month(empty_db, pdf_id) is None
+    assert _preview().recipients[0].certificates[0].status == "ready"
+
+    assert _schedule().sent_private_emails == 1
+    assert _certificate_month(empty_db, pdf_id) == "2026-12"
+    assert configured_reminders == [("private", "person1@example.com")] * 2
+
+
+def test_in_flight_delivery_cannot_mark_reuploaded_certificate_as_reminded(
+    empty_db, configured_reminders, monkeypatch,
+):
+    pdf_id = _insert_certificate(empty_db)
+    sender = reminders.email_service.send_certificate_expiry_summary_email
+
+    def send_while_certificate_is_replaced(*args, **kwargs):
+        _reupload_same_certificate_id(empty_db, pdf_id)
+        return sender(*args, **kwargs)
+
+    with monkeypatch.context() as sending:
+        sending.setattr(
+            reminders.email_service, "send_certificate_expiry_summary_email",
+            send_while_certificate_is_replaced,
+        )
+        result = _schedule()
+
+    assert result.sent_private_emails == 1
+    assert result.updated_certificates == 0
+    assert _certificate_month(empty_db, pdf_id) is None
+
+    assert _schedule().sent_private_emails == 1
+    assert _certificate_month(empty_db, pdf_id) == "2026-12"
+    assert configured_reminders == [("private", "person1@example.com")] * 2
+
+
+def _reminder_http_client(monkeypatch):
+    # Freeze the date at the route boundary while keeping the real selector and runner.
+    monkeypatch.setattr(
+        communications, "preview_expiry_reminder_job",
+        partial(reminders.preview_expiry_reminder_job, today=TODAY, now=NOW),
+    )
+    monkeypatch.setattr(
+        communications, "run_expiry_reminder_job",
+        partial(reminders.run_expiry_reminder_job, today=TODAY, now=NOW),
+    )
+    client = app.test_client()
+    sign_in_admin(client)
+    return client
+
+
+def test_manual_reminder_http_preview_shows_aggregate_only_and_does_not_write(
+    empty_db, configured_reminders, monkeypatch,
+):
+    first = _insert_certificate(empty_db)
+    filenames = {f"Komplett förhandsintyg {index:02}.pdf" for index in range(1, 32)}
+    with empty_db.begin() as conn:
+        conn.execute(update(user_pdfs_table).where(user_pdfs_table.c.id == first).values(
+            filename="Komplett förhandsintyg 01.pdf",
+        ))
+        conn.execute(user_pdfs_table.insert(), [
+            {
+                "personnummer": "owner-1", "filename": filename, "content": b"test",
+                "expires_on": date(2027, 2, 1),
+            }
+            for filename in sorted(filenames - {"Komplett förhandsintyg 01.pdf"})
+        ])
+
+    sent_certificate_names = []
+
+    def send(_email, _name, certificates, **_kwargs):
+        sent_certificate_names.append({item["display_name"] for item in certificates})
+        return True
+
+    monkeypatch.setattr(reminders.email_service, "send_certificate_expiry_summary_email", send)
+    client = _reminder_http_client(monkeypatch)
+    response = client.get("/admin/paminnelser")
+
+    assert response.status_code == 200
+    assert all(filename not in response.text for filename in filenames)
+    assert "<dd>31</dd>" in response.text
+    assert sent_certificate_names == []
+    with empty_db.connect() as conn:
+        assert conn.execute(select(reminder_runs_table)).first() is None
+        assert conn.execute(select(reminder_deliveries_table)).first() is None
+
+    confirmation = re.search(r'name="confirmation" value="([^"]+)"', response.text)
+    assert confirmation
+    result = client.post("/admin/paminnelser/kor", data={
+        "csrf_token": "test-token", "confirmation": confirmation.group(1),
+    })
+    assert result.status_code == 200
+    assert sent_certificate_names == [filenames]
+
+
+def test_run_separates_new_definite_new_uncertain_and_previous_uncertain(
+    empty_db, configured_reminders, monkeypatch,
+):
+    _insert_certificate(empty_db)
+
+    def send(email, *_args, **_kwargs):
+        configured_reminders.append(("private", email))
+        if email == "person2@example.com":
+            raise reminders.email_service.EmailDeliveryError("smtp_mottagare_avvisad", "testfel")
+        raise reminders.email_service.EmailDeliveryError("smtp_osakert", "testfel")
+
+    monkeypatch.setattr(reminders.email_service, "send_certificate_expiry_summary_email", send)
+    assert _schedule().new_uncertain_emails == 1
+    _insert_certificate(empty_db, suffix=2)
+    _insert_certificate(empty_db, suffix=3)
+
+    result = _schedule()
+
+    assert result.failed_emails == 2
+    assert result.new_uncertain_emails == 1
+    assert result.previous_uncertain_emails == 1
+    assert result.uncertain_emails == 2
+    assert configured_reminders == [
+        ("private", "person1@example.com"),
+        ("private", "person2@example.com"),
+        ("private", "person3@example.com"),
+    ]
+    latest = latest_expiry_reminder_run()
+    assert latest["status"] == "partial"
+    assert latest["result"]["new_uncertain_emails"] == 1
+    assert latest["result"]["previous_uncertain_emails"] == 1
+    assert latest["result"]["failed_emails"] - latest["result"]["new_uncertain_emails"] == 1
+
+    html = _reminder_http_client(monkeypatch).get("/admin/paminnelser").text
+    assert "1 utskicksförsök misslyckades under körningen" in html
+    assert "1 utskicksförsök fick osäkert utfall under körningen" in html
+    assert "1 mottagare hade redan utskick med osäkert utfall" in html
+
+
+@pytest.mark.parametrize("at_cutoff", [False, True], ids=["utan-datum", "vid-gransen"])
+def test_scoped_reminder_diagnostic_is_retired_without_writing(
+    empty_db, configured_reminders, monkeypatch, at_cutoff,
+):
+    target_id = _insert_certificate(empty_db)
+    another_id = _insert_certificate(empty_db, suffix=2)
+    target_name = "Valt intyg i påminnelsediagnosen.pdf"
+    other_name = "Orelaterat intyg i påminnelsediagnosen.pdf"
+    cutoff = reminders._add_months_to_date(date.today(), 6)
+    with empty_db.begin() as conn:
+        conn.execute(update(user_pdfs_table).where(user_pdfs_table.c.id == target_id).values(
+            filename=target_name, expires_on=cutoff if at_cutoff else None,
+        ))
+        conn.execute(update(user_pdfs_table).where(user_pdfs_table.c.id == another_id).values(
+            filename=other_name, expires_on=None,
+        ))
+
+    client = _reminder_http_client(monkeypatch)
+    response = client.get("/admin/paminnelser", query_string={"certificate_id": target_id})
+
+    assert response.status_code == 410
+    assert target_name not in response.text
+    assert other_name not in response.text
+    assert not configured_reminders
+    with empty_db.connect() as conn:
+        assert conn.execute(select(reminder_runs_table)).first() is None
+        assert conn.execute(select(reminder_deliveries_table)).first() is None
+
+
+@pytest.mark.parametrize("db_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgresql"])
+def test_document_key_migration_only_rebinds_unambiguous_legacy_receipts(
+    request, db_fixture, tmp_path,
+):
+    from functions.database import run_migrations, schema_migrations_table
+    from functions.reminder_tracking import legacy_reminder_deliveries_table
+
+    db = request.getfixturevalue(db_fixture)
+    if db.dialect.name == "sqlite":
+        assert Path(db.url.database).resolve() == (tmp_path / "test.db").resolve()
+    else:
+        assert db.dialect.name == "postgresql"
+        assert re.fullmatch(r"jkadmin_[0-9a-f]{32}", db.url.database or "")
+        assert db.url.host in {"127.0.0.1", "::1"}
+
+    migration_version = "0031_expiry_reminder_document_keys"
+    applied_version = select(schema_migrations_table.c.version).where(
+        schema_migrations_table.c.version == migration_version,
+    )
+    started_at = NOW if db.dialect.name == "postgresql" else NOW.replace(microsecond=250_000)
+    changed_at = started_at + timedelta(minutes=5)
+    same_upload_time = started_at.replace(microsecond=0)
+    run_id = start_expiry_reminder_run(started_at, manual=False, actor_id=None)
+    missing_run_id = run_id + 10_000
+    with db.begin() as conn:
+        assert conn.execute(select(reminder_deliveries_table)).first() is None
+        reminder_deliveries_table.drop(conn)
+        if db.dialect.name == "sqlite":
+            conn.exec_driver_sql("DROP TRIGGER trg_user_pdfs_reminder_key")
+        conn.exec_driver_sql("DROP INDEX ix_user_pdfs_reminder_key")
+        conn.exec_driver_sql("ALTER TABLE user_pdfs DROP COLUMN reminder_key")
+        conn.execute(delete(schema_migrations_table).where(
+            schema_migrations_table.c.version == migration_version,
+        ))
+        old_certificates = Table(user_pdfs_table.name, MetaData(), autoload_with=conn)
+        assert "reminder_key" not in old_certificates.c
+        assert not inspect(conn).has_table(reminder_deliveries_table.name)
+        assert conn.execute(applied_version).first() is None
+
+        prior_rows = []
+        # SQLite's whole-second upload time cannot show whether it preceded this run.
+        for index, uploaded_at in enumerate((
+            started_at - timedelta(minutes=1), same_upload_time,
+            started_at + timedelta(minutes=1), changed_at + timedelta(minutes=1),
+            started_at - timedelta(minutes=1), started_at - timedelta(minutes=1),
+        ), start=1):
+            owner = f"upgrade-owner-{index}"
+            recipient_id = conn.execute(
+                users_table.insert().values(
+                    username="Testperson", email=f"upgrade{index}@example.com",
+                    password="test", personnummer=owner,
+                ).returning(users_table.c.id)
+            ).scalar_one()
+            pdf_id = conn.execute(
+                old_certificates.insert().values(
+                    personnummer=owner, filename="Äldre testintyg.pdf", content=b"test",
+                    uploaded_at=uploaded_at, expires_on=date(2027, 2, 1),
+                    last_expiry_reminder_month="2026-12", last_expiry_reminder_sent_at=changed_at,
+                ).returning(old_certificates.c.id)
+            ).scalar_one()
+            prior_rows.append((pdf_id, recipient_id))
+        older, equal, replacement, newer, missing_run, gone = (
+            pdf_id for pdf_id, _ in prior_rows
+        )
+        marker_only = conn.scalar(
+            old_certificates.insert().values(
+                personnummer="upgrade-owner-1", filename="Intyg med äldre månadsmarkör.pdf",
+                content=b"test", uploaded_at=same_upload_time, expires_on=date(2027, 2, 1),
+                last_expiry_reminder_month="2026-12", last_expiry_reminder_sent_at=changed_at,
+            ).returning(old_certificates.c.id)
+        )
+        conn.execute(delete(old_certificates).where(old_certificates.c.id == gone))
+        conn.execute(legacy_reminder_deliveries_table.insert(), [
+            {
+                "period": "2026-12", "pdf_id": pdf_id, "recipient_type": "private",
+                "recipient_id": recipient_id, "attempts": 1, "status": "accepted",
+                "changed_at": changed_at,
+                "run_id": missing_run_id if pdf_id == missing_run else run_id,
+            }
+            for pdf_id, recipient_id in prior_rows
+        ])
+        archive_query = select(legacy_reminder_deliveries_table).order_by(
+            legacy_reminder_deliveries_table.c.pdf_id,
+        )
+        archived_before = conn.execute(archive_query).all()
+
+    run_migrations(db)
+    with db.begin() as conn:
+        assert conn.execute(applied_version).scalar_one() == migration_version
+        upgraded_certificates = Table(user_pdfs_table.name, MetaData(), autoload_with=conn)
+        reminder_keys = conn.execute(select(
+            upgraded_certificates.c.id, upgraded_certificates.c.reminder_key,
+        )).tuples().all()
+        live_keys = dict(reminder_keys)
+        assert set(live_keys) == {older, equal, replacement, newer, missing_run, marker_only}
+        assert all(key and len(key) == 32 for key in live_keys.values())
+        assert len(set(live_keys.values())) == len(live_keys)
+        markers = {
+            row.id: (row.last_expiry_reminder_month, row.last_expiry_reminder_sent_at)
+            for row in conn.execute(select(
+                upgraded_certificates.c.id, upgraded_certificates.c.last_expiry_reminder_month,
+                upgraded_certificates.c.last_expiry_reminder_sent_at,
+            ))
+        }
+        stored_changed_at = changed_at if db.dialect.name == "postgresql" else changed_at.replace(tzinfo=None)
+        assert markers == {
+            older: ("2026-12", stored_changed_at),
+            equal: (None, None),
+            replacement: (None, None),
+            newer: (None, None),
+            missing_run: (None, None),
+            marker_only: ("2026-12", stored_changed_at),
+        }
+
+        # A reflected insert has no Python-side key default and exercises the DB default/trigger.
+        fresh_id = conn.execute(
+            upgraded_certificates.insert().values(
+                personnummer="upgrade-owner-1", filename="Nytt testintyg.pdf", content=b"test",
+                expires_on=date(2027, 2, 1),
+            ).returning(upgraded_certificates.c.id)
+        ).scalar_one()
+        fresh_key = conn.scalar(select(upgraded_certificates.c.reminder_key).where(
+            upgraded_certificates.c.id == fresh_id,
+        ))
+        assert fresh_key and len(fresh_key) == 32 and fresh_key not in live_keys.values()
+
+    run_migrations(db)
+    with db.connect() as conn:
+        assert conn.execute(applied_version).scalar_one() == migration_version
+        assert conn.execute(archive_query).all() == archived_before
+        active = conn.execute(select(reminder_deliveries_table)).one()
+        persisted_keys = conn.execute(select(
+            user_pdfs_table.c.id, user_pdfs_table.c.reminder_key,
+        )).tuples().all()
+    assert dict(persisted_keys) == {**live_keys, fresh_id: fresh_key}
+    assert (active.pdf_id, active.certificate_key, active.status, active.attempts) == (
+        older, live_keys[older], "accepted", 1,
+    )
+
+
+# Copyright (c) Liam Suorsa and Mika Suorsa

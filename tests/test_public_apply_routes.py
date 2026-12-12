@@ -1,7 +1,11 @@
+from urllib.parse import parse_qs, urlsplit
+
 import pytest
+from sqlalchemy.exc import SQLAlchemyError
 
 import app
 import functions
+from functions import outbound_mail
 
 
 def _client():
@@ -28,6 +32,7 @@ def test_user_account_registration_ignores_orgnr_and_requires_email_verification
     def _fake_send_creation_email(to_email, link):
         sent["email"] = to_email
         sent["link"] = link
+        return True
 
     monkeypatch.setattr(app.email_service, "send_creation_email", _fake_send_creation_email)
 
@@ -58,6 +63,7 @@ def test_user_account_registration_ignores_orgnr_and_requires_email_verification
         pending_user = pending_users[0]
         assert pending_user.username == "Anna Användare"
         assert pending_user.orgnr_normalized == ""
+        assert pending_user.activation_generation is not None
 
         org_requests = conn.execute(functions.organization_link_requests_table.select()).fetchall()
         assert org_requests == []
@@ -66,14 +72,37 @@ def test_user_account_registration_ignores_orgnr_and_requires_email_verification
         assert applications == []
 
     assert sent["email"] == "anna@example.com"
-    assert "/create_user/" in sent["link"]
+    activation = urlsplit(sent["link"])
+    assert activation.path.startswith("/create_user/")
+    assert "activation_token" in parse_qs(activation.query)
+    rows, total = outbound_mail.list_mail_history(kind=outbound_mail.REGISTRATION_ACTIVATION)
+    assert total == 1
+    assert rows[0]["status"] == "accepted"
+    assert rows[0]["attempts"] == 1
 
 
 @pytest.mark.allow_public_rate_limited
+@pytest.mark.parametrize(("send_outcome", "history_error"), [
+    (False, False), (False, True), (None, False),
+])
 def test_user_account_registration_without_orgnr_only_creates_pending_user(
-    empty_db, monkeypatch
+    empty_db, monkeypatch, send_outcome, history_error,
 ):
-    monkeypatch.setattr(app.email_service, "send_creation_email", lambda *_args: None)
+    calls = []
+
+    def send(email, link):
+        calls.append((email, link))
+        return send_outcome
+
+    monkeypatch.setattr(app.email_service, "send_creation_email", send)
+    if history_error:
+        record = outbound_mail.record_registration_activation
+
+        def fail_record(conn, account_id, *, sent):
+            record(conn, account_id, sent=sent)
+            raise SQLAlchemyError("Syntetiskt fel vid registrering av utskick")
+
+        monkeypatch.setattr(outbound_mail, "record_registration_activation", fail_record)
 
     with _client() as client:
         with client.session_transaction() as session:
@@ -98,6 +127,14 @@ def test_user_account_registration_without_orgnr_only_creates_pending_user(
         assert pending_user.orgnr_normalized == ""
         org_requests = conn.execute(functions.organization_link_requests_table.select()).fetchall()
         assert org_requests == []
+    assert len(calls) == 1
+    rows, total = outbound_mail.list_mail_history(kind=outbound_mail.REGISTRATION_ACTIVATION)
+    if history_error or send_outcome is None:
+        assert total == 0
+    else:
+        assert total == 1
+        assert rows[0]["status"] == "disabled"
+        assert not rows[0]["retryable"]
 
 
 @pytest.mark.allow_public_rate_limited
@@ -136,6 +173,7 @@ def test_user_account_registration_rolls_back_when_activation_email_fails(
         org_requests = conn.execute(functions.organization_link_requests_table.select()).fetchall()
         assert pending_users == []
         assert org_requests == []
+        assert conn.execute(outbound_mail.mail_deliveries_table.select()).first() is None
 
     send_state["fail"] = False
     with _client() as client:

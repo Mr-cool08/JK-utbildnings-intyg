@@ -10,12 +10,14 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote_plus
+from uuid import uuid4
 
 from sqlalchemy import (
     Boolean,
     Column,
     Date,
     DateTime,
+    ForeignKey,
     Index,
     Integer,
     LargeBinary,
@@ -24,6 +26,7 @@ from sqlalchemy import (
     Table,
     UniqueConstraint,
     case,
+    cast,
     create_engine as sqlalchemy_create_engine,
     event,
     false,
@@ -33,6 +36,8 @@ from sqlalchemy import (
     select,
     text,
 )
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.exc import OperationalError
@@ -71,6 +76,8 @@ pending_users_table = Table(
     Column("email", String, nullable=False),
     Column("personnummer", String, nullable=False, unique=True),
     Column("orgnr_normalized", String, nullable=False, server_default="", index=True),
+    # Befintliga NULL-värden behåller äldre länkar. Appen ger nya rader ett eget värde.
+    Column("activation_generation", String(32), default=lambda: uuid4().hex),
 )
 
 users_table = Table(
@@ -98,12 +105,14 @@ user_pdfs_table = Table(
     Column("last_expiry_reminder_month", String, nullable=True),
     Column("last_expiry_reminder_sent_at", DateTime(timezone=True), nullable=True),
     Column("internal_import_id", String(36), nullable=True),
+    Column("reminder_key", String(32), default=lambda: secrets.token_hex(16)),
     Column(
         "uploaded_at",
         DateTime(timezone=True),
         server_default=func.now(),
         nullable=False,
     ),
+    Index("ix_user_pdfs_reminder_key", "reminder_key", unique=True),
 )
 
 certificate_imports_table = Table(
@@ -255,6 +264,69 @@ supervisor_password_resets_table = Table(
     Column("used_at", DateTime(timezone=True)),
 )
 
+admin_accounts_table = Table(
+    "admin_accounts",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("username", String(120), nullable=False),
+    Column("username_key", String(120), nullable=False, unique=True),
+    Column("display_name", String(160), nullable=False),
+    Column("recovery_email", String(254), unique=True),
+    Column("password_hash", String, nullable=False),
+    Column("active", Boolean, server_default=text("TRUE"), nullable=False),
+    Column("version", Integer, server_default="1", nullable=False),
+    Column("created_at", DateTime(timezone=True), server_default=func.now(), nullable=False),
+    Column("last_used_at", DateTime(timezone=True)),
+)
+
+admin_write_guard_table = Table(
+    "admin_write_guard",
+    metadata,
+    Column("id", Integer, primary_key=True),
+)
+
+admin_recovery_tokens_table = Table(
+    "admin_recovery_tokens",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("account_id", ForeignKey("admin_accounts.id", ondelete="CASCADE"), nullable=False),
+    Column("token_digest", String(64), unique=True, nullable=False),
+    Column("account_version", Integer, nullable=False),
+    Column("created_at", DateTime(timezone=True), server_default=func.now(), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
+    Index("ix_admin_recovery_account_time", "account_id", "created_at"),
+)
+
+admin_saved_views_table = Table(
+    "admin_saved_views",
+    metadata,
+    Column("account_id", ForeignKey("admin_accounts.id", ondelete="CASCADE"), primary_key=True),
+    Column("preset", String(40), primary_key=True),
+)
+
+admin_case_notes_table = Table(
+    "admin_case_notes",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("subject_type", String(12), nullable=False),
+    Column("subject_key", String(64), nullable=False),
+    Column("author_id", ForeignKey("admin_accounts.id", ondelete="RESTRICT"), nullable=False),
+    Column("author_name", String(160), nullable=False),
+    Column("content", String(2000), nullable=False),
+    Column("follow_up", Boolean, server_default=text("FALSE"), nullable=False),
+    Column("created_at", DateTime(timezone=True), server_default=func.now(), nullable=False),
+    Index("ix_admin_case_notes_subject", "subject_type", "subject_key", "id"),
+)
+
+admin_upload_receipts_table = Table(
+    "admin_upload_receipts",
+    metadata,
+    Column("upload_id", String(36), primary_key=True),
+    Column("digest", String(64), nullable=False),
+    Column("pdf_id", ForeignKey("user_pdfs.id", ondelete="SET NULL"), index=True),
+    Column("saved_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+)
+
 admin_audit_log_table = Table(
     "admin_audit_log",
     metadata,
@@ -262,6 +334,10 @@ admin_audit_log_table = Table(
     Column("admin", String, nullable=False),
     Column("action", String, nullable=False),
     Column("details", String, nullable=False),
+    Column("admin_id", Integer),
+    Column("object_type", String(40)),
+    Column("object_id", Integer),
+    Column("result", String(24)),
     Column(
         "created_at",
         DateTime(timezone=True),
@@ -363,6 +439,28 @@ company_users_table = Table(
         nullable=False,
     ),
     UniqueConstraint("email", "role", name="uq_company_users_email_role"),
+)
+
+admin_company_link_proposals_table = Table(
+    "admin_company_link_proposals",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("person_id", ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("person_version", String(64), nullable=False),
+    Column("company_id", ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("login_id", ForeignKey("company_users.id", ondelete="CASCADE"), nullable=False),
+    Column("target_version", String(64), nullable=False),
+    Column("source_company_id", ForeignKey("companies.id", ondelete="CASCADE"), index=True),
+    Column("source_login_id", ForeignKey("company_users.id", ondelete="CASCADE")),
+    Column(
+        "source_connection_id",
+        ForeignKey("supervisor_connections.id", ondelete="CASCADE"),
+    ),
+    Column("source_version", String(64)),
+    Column("actor_id", Integer, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    UniqueConstraint("person_id", "company_id", name="uq_admin_company_link_proposal"),
+    sqlite_autoincrement=True,
 )
 
 TABLE_REGISTRY: dict[str, Table] = {
@@ -1557,6 +1655,202 @@ def _migration_0025_internal_certificate_imports(conn: Connection) -> None:
     internal_activations_table.create(bind=conn, checkfirst=True)
 
 
+def _migration_0026_admin_identities(conn: Connection) -> None:
+    for table in (admin_accounts_table, admin_write_guard_table, admin_recovery_tokens_table,
+                  admin_saved_views_table):
+        table.create(conn, checkfirst=True)
+    if conn.scalar(select(admin_write_guard_table.c.id).where(admin_write_guard_table.c.id == 1)) is None:
+        conn.execute(admin_write_guard_table.insert().values(id=1))
+    for name, kind in (
+        ("admin_id", "INTEGER"), ("object_type", "VARCHAR(40)"),
+        ("object_id", "INTEGER"), ("result", "VARCHAR(24)"),
+    ):
+        _add_column_if_missing(conn, admin_audit_log_table.name, name, kind)
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_admin_audit_object "
+        "ON admin_audit_log (object_type, object_id, id)"
+    )
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_admin_audit_actor ON admin_audit_log (admin_id, id)"
+    )
+
+
+def _migration_0027_admin_case_notes(conn: Connection) -> None:
+    from services import admin_work_companies, admin_work_people
+
+    admin_case_notes_table.create(conn, checkfirst=True)
+    admin_work_people.migrate(conn)
+    admin_work_companies.migrate(conn)
+
+
+def _migration_0028_admin_upload_receipts(conn: Connection) -> None:
+    admin_upload_receipts_table.create(conn, checkfirst=True)
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_admin_pdf_uploaded ON user_pdfs (uploaded_at, id)"
+    )
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_admin_pdf_expiry ON user_pdfs (expires_on, id)"
+    )
+
+
+def _migration_0029_admin_delivery_history(conn: Connection) -> None:
+    from functions.internal_activation import internal_activations_table
+    from functions.outbound_mail import mail_deliveries_table
+    from functions.reminder_tracking import legacy_reminder_deliveries_table, reminder_runs_table
+
+    mail_deliveries_table.create(conn, checkfirst=True)
+    reminder_runs_table.create(conn, checkfirst=True)
+    legacy_reminder_deliveries_table.create(conn, checkfirst=True)
+    datetime_type = "TIMESTAMP WITH TIME ZONE" if conn.dialect.name == "postgresql" else "DATETIME"
+    for column, sql_type in (
+        ("queued_at", datetime_type),
+        ("last_attempt_at", datetime_type),
+        ("history_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("manual_retries", "INTEGER NOT NULL DEFAULT 0"),
+        ("activated_user_id", "INTEGER REFERENCES users(id) ON DELETE SET NULL"),
+    ):
+        _add_column_if_missing(conn, internal_activations_table.name, column, sql_type)
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_internal_activations_activated_user_id "
+        "ON internal_activations (activated_user_id)"
+    )
+    activation = internal_activations_table
+    conn.execute(
+        activation.update().where(
+            activation.c.state == "koat", activation.c.claim_id.is_not(None),
+        ).values(state="osakert", error_code="smtp_osakert", claim_id=None, claimed_until=None)
+    )
+
+
+def _migration_0030_pending_private_activation_generation(conn: Connection) -> None:
+    _add_column_if_missing(conn, pending_users_table.name, "activation_generation", "VARCHAR(32)")
+
+
+def _migration_0031_expiry_reminder_document_keys(conn: Connection) -> None:
+    from functions.reminder_tracking import (
+        legacy_reminder_deliveries_table,
+        reminder_deliveries_table,
+        reminder_runs_table,
+    )
+
+    pdf = user_pdfs_table.c
+    legacy = legacy_reminder_deliveries_table.c
+    run = reminder_runs_table.c
+    _add_column_if_missing(conn, user_pdfs_table.name, pdf.reminder_key.name, "VARCHAR(32)")
+    if conn.dialect.name == "postgresql":
+        conn.exec_driver_sql(
+            "ALTER TABLE user_pdfs ALTER COLUMN reminder_key "
+            "SET DEFAULT replace(gen_random_uuid()::text, '-', '')"
+        )
+        new_key = func.replace(cast(func.gen_random_uuid(), String), "-", "")
+        upload_time = pdf.uploaded_at
+        run_start = run.started_at
+        receipt_time = legacy.changed_at
+        marker_time = pdf.last_expiry_reminder_sent_at
+        insert_deliveries = postgresql_insert(reminder_deliveries_table)
+    else:
+        conn.exec_driver_sql(
+            "CREATE TRIGGER IF NOT EXISTS trg_user_pdfs_reminder_key "
+            "AFTER INSERT ON user_pdfs WHEN NEW.reminder_key IS NULL "
+            "BEGIN UPDATE user_pdfs SET reminder_key = lower(hex(randomblob(16))) "
+            "WHERE id = NEW.id; END"
+        )
+        new_key = func.lower(func.hex(func.randomblob(16)))
+        # SQLite lagrar ordinarie uppladdningstid med sekundprecision.
+        timestamp_format = "%Y-%m-%d %H:%M:%S"
+        upload_time = func.strftime(timestamp_format, pdf.uploaded_at)
+        run_start = func.strftime(timestamp_format, run.started_at)
+        receipt_time = func.strftime(timestamp_format, legacy.changed_at)
+        marker_time = func.strftime(timestamp_format, pdf.last_expiry_reminder_sent_at)
+        insert_deliveries = sqlite_insert(reminder_deliveries_table)
+
+    legacy_with_run = legacy_reminder_deliveries_table.outerjoin(
+        reminder_runs_table, legacy.run_id == run.id,
+    )
+    # Ändringstiden kan vara från slutet av utskicket, efter att ID:t redan återanvänts.
+    belongs_to_document = (
+        run.id.is_not(None) & (upload_time < run_start) & (run_start <= receipt_time)
+    )
+    has_unbound_delivery = (
+        select(legacy.pdf_id)
+        .select_from(legacy_with_run)
+        .where(
+            legacy.pdf_id == pdf.id,
+            legacy.period == pdf.last_expiry_reminder_month,
+            belongs_to_document.is_not(True),
+        )
+        .exists()
+    )
+    # Ett gammalt jobb kan ha märkt ersättningsintyget trots en senare markeringsklocka.
+    # Giltiga delutskick bevaras i den nya mottagarhistoriken.
+    stale_marker = (marker_time < upload_time) | has_unbound_delivery
+
+    conn.execute(
+        user_pdfs_table.update()
+        .where(pdf.reminder_key.is_(None))
+        .values(reminder_key=new_key)
+    )
+    conn.exec_driver_sql(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ix_user_pdfs_reminder_key "
+        "ON user_pdfs (reminder_key)"
+    )
+    conn.execute(
+        user_pdfs_table.update()
+        .where(stale_marker)
+        .values(last_expiry_reminder_month=None, last_expiry_reminder_sent_at=None)
+    )
+    reminder_deliveries_table.create(conn, checkfirst=True)
+    legacy_deliveries = (
+        select(
+            legacy.period, pdf.reminder_key, legacy.pdf_id, legacy.recipient_type,
+            legacy.recipient_id, legacy.attempts, legacy.status, legacy.changed_at, legacy.run_id,
+        )
+        .select_from(legacy_with_run.join(user_pdfs_table, pdf.id == legacy.pdf_id))
+        .where(belongs_to_document)
+    )
+    # Den gamla tabellen bevaras även när leveransen saknar en säker intygsreferens.
+    conn.execute(
+        insert_deliveries.from_select(
+            (
+                "period", "certificate_key", "pdf_id", "recipient_type",
+                "recipient_id", "attempts", "status", "changed_at", "run_id",
+            ),
+            legacy_deliveries,
+        ).on_conflict_do_nothing()
+    )
+
+
+def _migration_0032_admin_upload_receipt_sqlite_unlink(conn: Connection) -> None:
+    if conn.dialect.name == "sqlite":
+        # Kvittot behöver bryta länken vid radering även utan aktiverade främmande nycklar.
+        conn.exec_driver_sql(
+            "CREATE TRIGGER IF NOT EXISTS trg_admin_upload_receipts_unlink_pdf "
+            "AFTER DELETE ON user_pdfs FOR EACH ROW "
+            "BEGIN UPDATE admin_upload_receipts SET pdf_id = NULL WHERE pdf_id = OLD.id; END"
+        )
+        receipts = admin_upload_receipts_table
+        # Bryt bara länkar där det nuvarande intyget är yngre än kvittot.
+        later_pdf = (
+            select(user_pdfs_table.c.id)
+            .where(
+                user_pdfs_table.c.id == receipts.c.pdf_id,
+                func.julianday(user_pdfs_table.c.uploaded_at) > func.julianday(receipts.c.saved_at),
+            )
+            .exists()
+        )
+        conn.execute(receipts.update().where(later_pdf).values(pdf_id=None))
+
+
+def _migration_0033_admin_company_link_proposals(conn: Connection) -> None:
+    admin_company_link_proposals_table.create(conn, checkfirst=True)
+
+
+def _migration_0034_account_email_changes(conn: Connection) -> None:
+    from services.account_email_changes import migrate
+
+    migrate(conn)
+
+
 MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0001_companies", _migration_0001_companies),
     ("0002_remove_phone_columns", _migration_0002_remove_phone_columns),
@@ -1619,6 +1913,18 @@ MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ),
     ("0024_mark_original_pdf_filenames", _migration_0024_mark_original_pdf_filenames),
     ("0025_internal_certificate_imports", _migration_0025_internal_certificate_imports),
+    ("0026_admin_identities", _migration_0026_admin_identities),
+    ("0027_admin_case_notes", _migration_0027_admin_case_notes),
+    ("0028_admin_upload_receipts", _migration_0028_admin_upload_receipts),
+    ("0029_admin_delivery_history", _migration_0029_admin_delivery_history),
+    (
+        "0030_pending_private_activation_generation",
+        _migration_0030_pending_private_activation_generation,
+    ),
+    ("0031_expiry_reminder_document_keys", _migration_0031_expiry_reminder_document_keys),
+    ("0032_admin_upload_receipt_sqlite_unlink", _migration_0032_admin_upload_receipt_sqlite_unlink),
+    ("0033_admin_company_link_proposals", _migration_0033_admin_company_link_proposals),
+    ("0034_account_email_changes", _migration_0034_account_email_changes),
 ]
 
 

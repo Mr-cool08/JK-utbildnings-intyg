@@ -1,0 +1,13 @@
+{% extends "admin_work_base.html" %}
+{% block title %}Interna intygsimporter{% endblock %}
+{% block content %}
+<p><a href="{{ url_for('admin_advanced') }}">Till avancerad administration</a></p>
+<h1>Interna intygsimporter</h1>
+<section class="panel">
+  <dl class="facts">
+    <div><dt>Registrerade importer</dt><dd>{{ imports or 0 }}</dd></div>
+    <div><dt>Misslyckade interna aktiveringsjobb</dt><dd>{{ failed_activations or 0 }}</dd></div>
+  </dl>
+</section>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

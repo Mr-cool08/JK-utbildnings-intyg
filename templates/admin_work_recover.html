@@ -1,0 +1,12 @@
+{% extends "admin_work_base.html" %}
+{% block title %}Återställ administratörslösenord{% endblock %}
+{% block content %}
+<h1>Återställ administratörslösenord</h1>
+<form class="panel form-stack" method="post">
+  <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+  <label>Användarnamn <input name="username" maxlength="120" autocomplete="username" required></label>
+  <button class="button" type="submit">Begär återställningslänk</button>
+</form>
+<p><a href="{{ url_for('login_admin') }}">Till inloggningen</a></p>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

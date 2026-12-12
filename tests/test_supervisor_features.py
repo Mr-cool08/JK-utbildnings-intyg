@@ -1,22 +1,28 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
 import os
 import sys
+from secrets import token_urlsafe
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 
 import app  # noqa: E402
 import functions  # noqa: E402
 from course_categories import COURSE_CATEGORIES  # noqa: E402
+from services import admin_work_companies, admin_work_people  # noqa: E402
+
+
+from admin_test_helpers import (
+    activate_private_test_account, decide_admin_link_for_test, sign_in_admin, sign_in_private_session,
+)
+from test_e2e_flows import _dashboard_form
 
 
 def _admin_client():
     client = app.app.test_client()
-    with client.session_transaction() as sess:
-        sess["admin_logged_in"] = True
-        sess["admin_username"] = "admin"
+    sign_in_admin(client, "admin", csrf_token="test-token")
     return client
 
 
@@ -32,7 +38,7 @@ def supervisor_setup(empty_db):
 
     assert functions.admin_create_user(user_email, user_name, personnummer)
     pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert functions.user_create_user("Hemligt123", pnr_hash)
+    assert activate_private_test_account("Hemligt123", pnr_hash)
     functions.store_pdf_blob(pnr_hash, "intyg.pdf", b"%PDF-1.4", [])
 
     application_id = functions.create_application_request(
@@ -72,7 +78,7 @@ def second_connected_user(supervisor_setup):
     personnummer = "19850505-4321"
     assert functions.admin_create_user(email, name, personnummer)
     person_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert functions.user_create_user("Hemligt456", person_hash)
+    assert activate_private_test_account("Hemligt456", person_hash)
     pdf_id = functions.store_pdf_blob(
         person_hash,
         "andra-intyget.pdf",
@@ -93,10 +99,18 @@ def second_connected_user(supervisor_setup):
 
 def _supervisor_client(email_hash, name, orgnr=None, csrf_token=None):
     client = app.app.test_client()
+    credential = app.get_supervisor_credential(email_hash)
+    if credential is not None:
+        with app.app.app_context():
+            proof = app._supervisor_session_proof(credential)
+    else:
+        proof = None
     with client.session_transaction() as sess:
         sess["supervisor_logged_in"] = True
         sess["supervisor_email_hash"] = email_hash
         sess["supervisor_name"] = name
+        if proof:
+            sess["supervisor_proof"] = proof
         if orgnr:
             sess["supervisor_orgnr"] = orgnr
         if csrf_token:
@@ -106,9 +120,8 @@ def _supervisor_client(email_hash, name, orgnr=None, csrf_token=None):
 
 def _user_client(personnummer_hash, username):
     client = app.app.test_client()
+    sign_in_private_session(client, personnummer_hash)
     with client.session_transaction() as sess:
-        sess["user_logged_in"] = True
-        sess["personnummer"] = personnummer_hash
         sess["username"] = username
     return client
 
@@ -138,6 +151,87 @@ def test_supervisor_activation_flow(empty_db):
     assert not functions.check_pending_supervisor_hash(email_hash)
     assert functions.get_pending_supervisor_email_by_token(activation_token) is None
     assert functions.supervisor_exists(email)
+
+
+@pytest.mark.parametrize(
+    "database_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgres"],
+)
+@pytest.mark.parametrize("change_kind", ["rotate_token", "replace_pending_account"])
+def test_supervisor_activation_rechecks_the_validated_pending_account(
+    request, database_fixture, monkeypatch, change_kind,
+):
+    engine = request.getfixturevalue(database_fixture)
+    email = "aktivering@example.test"
+    password = token_urlsafe(24)
+    assert functions.admin_create_supervisor(email, "Testkonto")
+    original_token = functions.ensure_pending_supervisor_activation_token(email)
+    current_token = token_urlsafe(32)
+    pending = functions.pending_supervisors_table
+    with engine.connect() as conn:
+        original_id = conn.scalar(select(pending.c.id).where(pending.c.email == email))
+    assert original_id is not None
+
+    get_pending = app.functions.get_pending_supervisor_by_activation_token
+    client = app.app.test_client()
+    original_path = f"/foretagskonto/skapa/{original_token}"
+    page = client.get(original_path)
+    assert page.status_code == 200
+    assert b'name="password"' in page.data
+
+    def lookup_while_pending_changes(activation_token):
+        validated = get_pending(activation_token)
+        assert validated is not None
+        with engine.begin() as conn:
+            if change_kind == "replace_pending_account":
+                conn.execute(pending.delete().where(pending.c.id == original_id))
+                conn.execute(pending.insert().values(
+                    id=original_id + 1, email=email, name="Testkonto", activation_token=current_token,
+                ))
+            else:
+                conn.execute(pending.update().where(pending.c.id == original_id).values(
+                    activation_token=current_token,
+                ))
+        return validated
+
+    credentials = {"password": password, "confirm": password}
+    with monkeypatch.context() as interleaved:
+        interleaved.setattr(
+            app.functions, "get_pending_supervisor_by_activation_token", lookup_while_pending_changes,
+        )
+        rejected = client.post(original_path, data=credentials)
+    assert rejected.status_code == 200
+    assert rejected.location is None
+    assert "Kontot kunde inte aktiveras." in rejected.get_data(as_text=True)
+    assert not functions.supervisor_exists(email)
+    assert functions.check_pending_supervisor_hash(email)
+
+    current_path = f"/foretagskonto/skapa/{current_token}"
+    accepted = client.post(current_path, data=credentials)
+    assert accepted.location == "/foretagskonto/login"
+    assert functions.supervisor_exists(email)
+    assert not functions.check_pending_supervisor_hash(email)
+    used = client.post(current_path, data=credentials)
+    assert used.location is None
+    assert b'name="password"' not in used.data
+
+
+def test_supervisor_activation_requires_the_account_id_from_token_validation(empty_db):
+    email = "aktivering@example.test"
+    password = token_urlsafe(24)
+    assert functions.admin_create_supervisor(email, "Testkonto")
+    token = functions.ensure_pending_supervisor_activation_token(email)
+    account = functions.get_pending_supervisor_by_activation_token(token)
+    assert account is not None
+    account_id, pending_email = account
+
+    assert not functions.supervisor_activate_account(
+        pending_email, password, account_id=account_id + 1, activation_token=token,
+    )
+    assert functions.check_pending_supervisor_hash(email)
+    assert not functions.supervisor_exists(email)
+    assert functions.supervisor_activate_account(
+        pending_email, password, account_id=account_id, activation_token=token,
+    )
 
 
 def test_supervisor_activation_handles_legacy_supervisors_table_without_defaults(
@@ -420,6 +514,7 @@ def test_supervisor_can_approve_organization_request(supervisor_setup, monkeypat
         captured["email"] = email
         captured["company_name"] = company_name
 
+    monkeypatch.setattr(app.email_service, "should_disable_email_sending", lambda: False)
     monkeypatch.setattr(
         app.email_service,
         "send_organization_link_approved_email",
@@ -482,6 +577,7 @@ def test_supervisor_can_reject_organization_request(supervisor_setup, monkeypatc
         captured["email"] = email
         captured["company_name"] = company_name
 
+    monkeypatch.setattr(app.email_service, "should_disable_email_sending", lambda: False)
     monkeypatch.setattr(
         app.email_service,
         "send_organization_link_rejected_email",
@@ -537,7 +633,7 @@ def test_supervisor_can_reject_organization_request(supervisor_setup, monkeypatc
         ("avsla", "send_organization_link_rejected_email"),
     ],
 )
-def test_supervisor_org_request_decision_uses_orgnr_fallback_when_overview_missing(
+def test_supervisor_org_request_decision_uses_orgnr_fallback_when_company_name_missing(
     supervisor_setup,
     monkeypatch,
     empty_db,
@@ -553,10 +649,12 @@ def test_supervisor_org_request_decision_uses_orgnr_fallback_when_overview_missi
         supervisor_setup["orgnr"],
     )
 
-    def _missing_overview(_orgnr):
-        raise ValueError("saknas")
-
-    monkeypatch.setattr(app.functions, "get_public_organization_overview", _missing_overview)
+    with empty_db.begin() as conn:
+        company = functions.companies_table
+        conn.execute(
+            company.update().where(company.c.orgnr == supervisor_setup["orgnr"]).values(name="")
+        )
+    monkeypatch.setattr(app.email_service, "should_disable_email_sending", lambda: False)
     monkeypatch.setattr(
         app.email_service,
         email_attr,
@@ -1167,11 +1265,12 @@ def test_supervisor_share_selection_rechecks_access_before_sending(
     supervisor_setup,
 ):
     pdf_id = functions.get_user_pdfs(supervisor_setup["personnummer_hash"])[0]["id"]
-    access_results = iter([True, False])
+    identity = supervisor_setup["personnummer_hash"]
+    access_results = iter([{identity}, set()])
     sent = []
     monkeypatch.setattr(
         app.functions,
-        "supervisor_has_access",
+        "supervisor_people_with_access",
         lambda *_args: next(access_results),
     )
     monkeypatch.setattr(
@@ -1308,27 +1407,23 @@ def test_supervisor_link_request_and_user_accept(supervisor_setup):
         supervisor_setup["email_hash"], supervisor_setup["personnummer_hash"]
     )
     supervisor_client = _supervisor_client(
-        supervisor_setup["email_hash"], supervisor_setup["name"]
+        supervisor_setup["email_hash"], supervisor_setup["name"], supervisor_setup["orgnr"],
     )
     response = supervisor_client.post(
         "/foretagskonto/kopplingsforfragan",
         data={"personnummer": supervisor_setup["personnummer"]},
     )
     assert response.status_code == 302
-    pending = functions.list_user_link_requests(
+    pending, = functions.list_user_link_requests(
         supervisor_setup["personnummer_hash"]
     )
-    assert any(
-        entry["supervisor_email"] == supervisor_setup["email_hash"]
-        for entry in pending
-    )
+    assert pending["supervisor_email"] == supervisor_setup["email_hash"]
 
     user_client = _user_client(
         supervisor_setup["personnummer_hash"], supervisor_setup["user_name"]
     )
-    response = user_client.post(
-        f"/dashboard/kopplingsforfragan/{supervisor_setup['email_hash']}/godkann"
-    )
+    approve_path = f"/dashboard/kopplingsforfragan/id/{pending['request_id']}/godkann"
+    response = user_client.post(approve_path, data=_dashboard_form(user_client, approve_path))
     assert response.status_code == 302
     assert functions.supervisor_has_access(
         supervisor_setup["email_hash"], supervisor_setup["personnummer_hash"]
@@ -1348,61 +1443,100 @@ def test_user_remove_supervisor_connection(supervisor_setup):
     )
 
 
-def test_admin_create_supervisor_api(empty_db, monkeypatch):
+def test_admin_create_supervisor_and_send_tracked_activation(empty_db, monkeypatch):
     sent = {}
 
     def fake_send(email, link):
         sent["email"] = email
         sent["link"] = link
+        return True
 
+    monkeypatch.setattr(app.email_service, "should_disable_email_sending", lambda: False)
     monkeypatch.setattr(app.email_service, "send_creation_email", fake_send)
 
     client = _admin_client()
-    response = client.post(
+    legacy = client.post(
         "/admin/api/foretagskonto/skapa",
         json={"name": "Chef", "email": "chef@example.com"},
+        headers={"X-CSRF-Token": "test-token"},
     )
-    assert response.status_code == 200
-    data = response.get_json()
-    assert data["status"] == "success"
-    assert "link" in data
+    assert legacy.status_code == 410
+    assert sent == {}
+    created = client.post("/admin/foretag/nytt", data={
+        "csrf_token": "test-token", "name": "Testbolaget AB", "orgnr": "556966-8337",
+        "login_name": "Chef", "email": "chef@example.com",
+        "invoice_address": "Testgatan 1", "invoice_contact": "Testkontakt",
+        "invoice_reference": "TEST-REF",
+    })
+    assert created.status_code == 303
+    assert sent == {}
+    location = created.headers["Location"]
+    company = admin_work_companies.get_company(int(location.split("?")[0].rsplit("/", 1)[-1]))
+    login = company["logins"][0]
+    sent_response = client.post(location, data={
+        "csrf_token": "test-token", "action": "activation", "confirm": "yes",
+        "login_id": login["id"], "version": login["version"], "mail_operation": token_urlsafe(24),
+    })
+    assert sent_response.status_code == 303
     assert sent["email"] == "chef@example.com"
-    assert sent["link"] == data["link"]
+    assert sent["link"] not in sent_response.get_data(as_text=True)
     assert "/foretagskonto/skapa/" in sent["link"]
     assert "chef@example.com" not in sent["link"]
     activation_token = sent["link"].rstrip("/").split("/")[-1]
     assert functions.get_pending_supervisor_email_by_token(activation_token) == "chef@example.com"
 
 
-def test_admin_link_supervisor_api(supervisor_setup):
+def test_admin_link_supervisor_from_company_record(supervisor_setup):
     functions.supervisor_remove_connection(
         supervisor_setup["email_hash"], supervisor_setup["personnummer_hash"]
     )
     client = _admin_client()
-    response = client.post(
+    legacy = client.post(
         "/admin/api/foretagskonto/koppla",
+        headers={"X-CSRF-Token": "test-token"},
         json={
             "orgnr": supervisor_setup["orgnr"],
             "personnummer": supervisor_setup["personnummer"],
         },
     )
-    assert response.status_code == 200
-    payload = response.get_json()
-    assert payload["status"] == "success"
+    assert legacy.status_code == 410
+    assert not functions.supervisor_has_access(
+        supervisor_setup["email_hash"], supervisor_setup["personnummer_hash"],
+    )
+    companies, _ = admin_work_companies.list_companies(q=supervisor_setup["orgnr"])
+    company = admin_work_companies.get_company(companies[0]["id"])
+    login = next(row for row in company["logins"] if row["portal_selected"])
+    person = admin_work_people.lookup_person(supervisor_setup["personnummer"])
+    selection = admin_work_companies.get_link_person(person["id"])
+    assert selection is not None
+    url = f"/admin/foretag/{companies[0]['id']}"
+    form = {
+        "csrf_token": "test-token", "action": "add", "confirm": "yes",
+        "person_id": person["id"], "reason": "Manuellt handlagt kopplingsärende.",
+        "person_version": selection["version"],
+        "target_login_id": login["id"], "target_login_version": login["version"],
+    }
+    assert client.post(url, data={**form, "target_login_version": "inaktuell"}).status_code == 409
+    assert not functions.supervisor_has_access(
+        supervisor_setup["email_hash"], supervisor_setup["personnummer_hash"],
+    )
+    response = client.post(url, data=form)
+    assert response.status_code == 303
+    assert not functions.supervisor_has_access(
+        supervisor_setup["email_hash"], supervisor_setup["personnummer_hash"]
+    )
+    decide_admin_link_for_test(person["id"], company["id"])
     assert functions.supervisor_has_access(
         supervisor_setup["email_hash"], supervisor_setup["personnummer_hash"]
     )
 
 
-def test_admin_supervisor_overview_api(supervisor_setup):
+def test_admin_supervisor_overview_api_is_retired(supervisor_setup):
     client = _admin_client()
     response = client.post(
         "/admin/api/foretagskonto/oversikt",
         json={"orgnr": supervisor_setup["orgnr"]},
+        headers={"X-CSRF-Token": "test-token"},
     )
-    assert response.status_code == 200
-    payload = response.get_json()
-    assert payload["status"] == "success"
-    data = payload["data"]
-    assert data["name"] == supervisor_setup["name"]
-    assert data["connections"]
+    assert response.status_code == 410
+    assert "data" not in response.get_json()

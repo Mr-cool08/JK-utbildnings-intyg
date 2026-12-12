@@ -1,0 +1,154 @@
+{% extends 'admin_work_base.html' %}
+{% from 'admin_work_record_components.html' import banner, field, badge, csrf, confirm, history_section %}
+{% block title %}{{ item.name or 'Privatkonto' }}{% endblock %}
+{% block content %}
+<header class="admin-heading">
+    <div>
+        <a href="{{ url_for('admin_work.people_list', **state) }}">Tillbaka till privatkonton</a>
+        <h1>{{ item.name or 'Privatkonto' }}</h1>
+        <p>Privatkonto · Internt ID {{ item.id }}</p>
+    </div>
+    {{ badge(person_statuses.get(item.status, 'Okänd kontostatus')) }}
+</header>
+
+{{ banner(error|default(none), error_field|default(none)) }}
+
+<div class="overview-grid">
+    <section class="panel" aria-labelledby="person-contact-heading">
+        <h2 id="person-contact-heading">Kontouppgifter</h2>
+        <dl class="facts">
+            <div><dt>E-post</dt><dd>{{ item.email or 'Uppgift saknas' }}</dd></div>
+        </dl>
+        {% if item.conflict %}
+        <p role="status">Identitetsuppgifterna står i konflikt. Kontrollera de ursprungliga uppgifterna innan du ändrar konto eller åtkomst.</p>
+        {% else %}
+        <details class="record-disclosure"{% if failed_action == 'contact' %} open{% endif %}>
+            <summary>Redigera namn</summary>
+            <form class="form-stack" method="post" data-track-changes>
+                {{ csrf(record_csrf) }}
+                <input type="hidden" name="action" value="contact">
+                <input type="hidden" name="version" value="{{ form.get('version') if failed_action == 'contact' else item.version }}">
+                {{ field('name', 'Namn', form.get('name') if failed_action == 'contact' else item.name, required=true, maximum=200, invalid=error_field == 'name') }}
+                <button type="submit" class="button">Spara namn</button>
+            </form>
+        </details>
+        <details class="record-disclosure"{% if failed_action == 'email' %} open{% endif %}>
+            <summary>Starta e-postbyte</summary>
+            <p>Kontoinnehavaren godkänner bytet. Den nya adressen måste också bekräftas.</p>
+            <form class="form-stack" method="post">
+                {{ csrf(record_csrf) }}
+                <input type="hidden" name="action" value="email">
+                <input type="hidden" name="version" value="{{ form.get('version') if failed_action == 'email' else item.version }}">
+                {{ field('email', 'Ny e-postadress', form.get('email') if failed_action == 'email' else '', type='email', required=true, maximum=254, invalid=error_field == 'email') }}
+                <button type="submit" class="button secondary">Starta e-postbyte</button>
+            </form>
+        </details>
+        {% endif %}
+    </section>
+
+    <section class="panel" aria-labelledby="person-mail-heading">
+        <h2 id="person-mail-heading">Aktivering och återställning</h2>
+        {% if tracked_messages or item.messages %}
+        <ul class="event-list">
+            {% for message in tracked_messages %}
+            <li>{{ message.kind_label }} · {{ record_time(message.created_at) }} · {{ message.status_label }}{% if message.error %} · {{ message.error }}{% endif %}</li>
+            {% endfor %}
+            {% for message in item.messages %}
+            <li>{{ message.label }} · {{ record_time(message.created_at) }} · {{ mail_statuses.get(message.status, 'Uppgift saknas') }}</li>
+            {% endfor %}
+        </ul>
+        {% else %}<p>Ingen utskickshistorik finns registrerad för kontot.</p>{% endif %}
+        {% if item.email and not item.conflict %}
+        {% set action = 'activation' if item.status == 'pending' else 'reset' %}
+        <form class="form-stack" method="post">
+            {{ csrf(record_csrf) }}
+            <input type="hidden" name="action" value="{{ action }}">
+            <input type="hidden" name="mail_operation" value="{{ mail_operation }}">
+            <input type="hidden" name="version" value="{{ item.version }}">
+            {{ confirm('Skicka ett aktiveringsmejl till kontots sparade adress.' if action == 'activation' else 'Skicka ett återställningsmejl till kontots sparade adress.') }}
+            <button type="submit" class="button secondary">{{ 'Skicka aktivering' if action == 'activation' else 'Skicka lösenordsåterställning' }}</button>
+        </form>
+        {% elif not item.conflict %}
+        <p>Komplettera en verifierad e-postadress för att skicka mejl.</p>
+        {% endif %}
+    </section>
+</div>
+
+<div class="overview-grid">
+    {% if not item.conflict %}
+    <section class="panel" aria-labelledby="person-upload-heading">
+        <h2 id="person-upload-heading">Uppladdning</h2>
+        <a class="button secondary" href="{{ url_for('admin_work.certificate_upload', owner_id=item.id, owner_kind=item.status) }}">Ladda upp intyg</a>
+    </section>
+    {% endif %}
+    <section class="panel" id="kopplingar" aria-labelledby="person-links-heading">
+        <h2 id="person-links-heading">Företagsåtkomst</h2>
+        {% if item.connections %}
+        <ul>
+            {% for connection in item.connections %}
+            <li>
+                {% if connection.company_id %}
+                    <a href="{{ url_for('admin_work.company_detail', company_id=connection.company_id, person=item.id, person_kind=item.status, _anchor='kopplingar') }}">{{ connection.company_name or 'Företag' }}</a>
+                {% else %}{{ connection.login_name or 'Företagsinloggning' }}{% endif %}
+                {% if item.status == 'active' and connection.access_confirmed and not item.conflict %}
+                · Aktiv åtkomst i företagsportalen
+                {% else %}· Portalåtkomst kan inte bekräftas{% endif %}
+            </li>
+            {% endfor %}
+        </ul>
+        {% else %}<p>Inga företagskopplingar är registrerade.</p>{% endif %}
+        {% set waiting_requests = item.requests|selectattr('status', 'equalto', 'pending')|list + item.supervisor_requests %}
+        {% if waiting_requests %}
+        <h3>Väntande förfrågningar</h3>
+        <ul>
+            {% for request_item in waiting_requests %}
+            <li>{% if request_item.company_id %}<a href="{{ url_for('admin_work.company_detail', company_id=request_item.company_id, person=item.id, person_kind=item.status, _anchor='forfragningar') }}">{{ request_item.company_name or 'Företag' }}</a>{% else %}{{ request_item.login_name or 'Företagsinloggning' }}{% endif %}</li>
+            {% endfor %}
+        </ul>
+        {% endif %}
+        {% if item.link_proposals %}
+        <h3>Väntar på kontoinnehavarens godkännande</h3>
+        <ul>
+            {% for proposal in item.link_proposals %}
+            <li>
+                <a href="{{ url_for('admin_work.company_detail', company_id=proposal.company_id, person=item.id, _anchor='kopplingsforslag') }}">{{ proposal.company_name }}</a>
+                {% if proposal.source_company_name %}· Flytt från {{ proposal.source_company_name }}{% endif %}
+            </li>
+            {% endfor %}
+        </ul>
+        {% endif %}
+        {% if item.status == 'active' and not item.conflict %}
+        <a href="{{ url_for('admin_work.companies_list', person=item.id) }}">Välj företag för en ny koppling</a>
+        {% endif %}
+    </section>
+</div>
+
+{{ history_section(history, record_time, related_url('admin_work.audit', typ='person', post=item.audit_id) if item.audit_id else none) }}
+
+{% if not item.conflict %}
+<section class="panel" aria-labelledby="person-delete-heading">
+    <h2 id="person-delete-heading">Radera privatkonto</h2>
+    <details class="record-disclosure"{% if failed_action == 'delete' %} open{% endif %}>
+        <summary>Visa vad som raderas</summary>
+        <p><strong>Raderingen går inte att ångra.</strong> Kontot, sparade intyg, företagskopplingar och förfrågningar raderas. Kontoinnehavaren och kopplade företag förlorar åtkomst till intygen.</p>
+        <form class="form-stack" method="post">
+            {{ csrf(record_csrf) }}
+            <input type="hidden" name="action" value="delete">
+            <input type="hidden" name="version" value="{{ item.deletion_version }}">
+            {% if item.deletion_notice_email %}
+            <label class="admin-check">
+                <input type="checkbox" name="notify_deletion" value="yes">
+                <span>Skicka raderingsbesked till <strong>{{ item.deletion_notice_email }}</strong></span>
+            </label>
+            <p>Beskedet skickas till den giltiga adress som är entydigt registrerad på privatkontot.</p>
+            {% else %}
+            <p>Privatkontot saknar en giltig och entydigt registrerad e-postadress för raderingsbesked.</p>
+            {% endif %}
+            {{ confirm('Jag har granskat konsekvenserna och vill radera privatkontot.') }}
+            <button type="submit" class="button danger">Radera privatkonto</button>
+        </form>
+    </details>
+</section>
+{% endif %}
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

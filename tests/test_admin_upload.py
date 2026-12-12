@@ -1,17 +1,67 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
 import io
+import re
+
+from werkzeug.datastructures import MultiDict
 
 import app
 import functions
+from admin_test_helpers import sign_in_admin
 from course_categories import COURSE_CATEGORIES
-from werkzeug.datastructures import MultiDict
+
+
+UPLOAD_URL = "/admin/intyg/ladda-upp"
+CSRF_HEADERS = {"X-CSRF-Token": "test-token"}
+FIRST_CATEGORY = COURSE_CATEGORIES[0][0]
+SECOND_CATEGORY = COURSE_CATEGORIES[1][0]
 
 
 def _admin_client():
     client = app.app.test_client()
-    with client.session_transaction() as sess:
-        sess["admin_logged_in"] = True
+    sign_in_admin(client, "testadmin", csrf_token="test-token")
     return client
+
+
+def _rows(engine, table):
+    with engine.connect() as conn:
+        return conn.execute(table.select()).all()
+
+
+def _insert_existing_user(engine):
+    with engine.begin() as conn:
+        return conn.execute(
+            functions.users_table.insert().values(
+                username="Existing",
+                email=functions.hash_value("exist@example.com"),
+                password=functions.hash_password("secret"),
+                personnummer=functions.hash_value("9001011234"),
+            )
+        ).inserted_primary_key[0]
+
+
+def _upload_data(client, files, *, owner_kind, owner_id, common_category=""):
+    target = {"owner_kind": owner_kind, "owner_id": owner_id}
+    page = client.get(UPLOAD_URL, query_string=target)
+    assert page.status_code == 200
+    token = re.search(rb'name="upload_token" value="([^"]+)"', page.data)
+    assert token is not None
+    data = MultiDict(target)
+    data.add("upload_token", token.group(1).decode())
+    data.add("common_category", common_category)
+    for index, (filename, content, category) in enumerate(files):
+        data.add("row", str(index))
+        data.add(f"file_{index}", (io.BytesIO(content), filename))
+        if category:
+            data.add(f"category_{index}", category)
+    return data
+
+
+def _assert_saved_pdf(row, personnummer, filename, content, category):
+    owner_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
+    assert row.personnummer == owner_hash
+    assert row.categories == category
+    assert row.filename == filename
+    assert functions.get_pdf_content(owner_hash, row.id) == (filename, content)
 
 
 def test_request_entity_too_large_treats_admin_prefix_as_json():
@@ -25,256 +75,181 @@ def test_request_entity_too_large_treats_admin_prefix_as_json():
     }
 
 
-def test_admin_upload_existing_user_only_saves_pdf(empty_db):
-    engine = empty_db
-    with engine.begin() as conn:
-        conn.execute(
-            functions.users_table.insert().values(
-                username="Existing",
-                email=functions.hash_value("exist@example.com"),
-                password=functions.hash_password("secret"),
-                personnummer=functions.hash_value("9001011234"),
-            )
-        )
-
-    pdf_bytes = b"%PDF-1.4 test"
+def test_legacy_admin_upload_is_gone_with_valid_admin_csrf(empty_db):
+    owner_id = _insert_existing_user(empty_db)
     data = {
         "email": "exist@example.com",
         "username": "Existing",
         "personnummer": "19900101-1234",
-        "pdf": (io.BytesIO(pdf_bytes), "doc.pdf"),
-        # FIX: only slug, not tuple
-        "categories": COURSE_CATEGORIES[0][0],
+        "pdf": (io.BytesIO(b"%PDF-1.4 test"), "doc.pdf"),
+        "categories": FIRST_CATEGORY,
     }
-
     with _admin_client() as client:
-        response = client.post("/admin", data=data, content_type="multipart/form-data")
-    assert response.status_code == 200
-    assert response.get_json()["status"] == "success"
-
-    pnr_hash = functions.hash_value("9001011234")
-    with engine.connect() as conn:
-        rows = list(
-            conn.execute(
-                functions.user_pdfs_table.select().where(
-                    functions.user_pdfs_table.c.personnummer == pnr_hash
-                )
-            )
+        assert (
+            client.get(
+                UPLOAD_URL, query_string={"owner_kind": "active", "owner_id": owner_id}
+            ).status_code
+            == 200
         )
-    assert len(rows) == 1
-    assert rows[0].categories == COURSE_CATEGORIES[0][0]
-    filename, decrypted = functions.get_pdf_content(pnr_hash, rows[0].id)
-    assert filename == rows[0].filename
-    assert decrypted == pdf_bytes
+        response = client.post("/admin", data=data, headers=CSRF_HEADERS)
+
+    assert response.status_code == 410
+    assert _rows(empty_db, functions.user_pdfs_table) == []
+    assert _rows(empty_db, functions.pending_users_table) == []
 
 
-def test_admin_upload_existing_email(empty_db):
-    engine = empty_db
-    with engine.begin() as conn:
-        conn.execute(
-            functions.users_table.insert().values(
-                username="Existing",
-                email=functions.hash_value("exist@example.com"),
-                password=functions.hash_password("secret"),
-                personnummer=functions.hash_value("9001011234"),
-            )
-        )
-
+def test_admin_upload_existing_user_only_saves_pdf(empty_db):
+    owner_id = _insert_existing_user(empty_db)
     pdf_bytes = b"%PDF-1.4 test"
-    data = {
-        "email": "exist@example.com",
-        "username": "Existing",
-        "personnummer": "20000101-9999",
-        "pdf": (io.BytesIO(pdf_bytes), "doc.pdf"),
-        "categories": COURSE_CATEGORIES[1][0],
-    }
-
     with _admin_client() as client:
-        response = client.post("/admin", data=data, content_type="multipart/form-data")
-    assert response.status_code == 200
-    assert response.get_json()["status"] == "success"
-
-    new_hash = functions.hash_value(functions.normalize_personnummer("20000101-9999"))
-    with engine.connect() as conn:
-        rows = list(
-            conn.execute(
-                functions.user_pdfs_table.select().where(
-                    functions.user_pdfs_table.c.personnummer == new_hash
-                )
-            )
+        data = _upload_data(
+            client,
+            [("doc.pdf", pdf_bytes, "")],
+            owner_kind="active",
+            owner_id=owner_id,
+            common_category=FIRST_CATEGORY,
         )
-    assert len(rows) == 1
-    assert rows[0].categories == COURSE_CATEGORIES[1][0]
-    filename, decrypted = functions.get_pdf_content(new_hash, rows[0].id)
-    assert filename == rows[0].filename
-    assert decrypted == pdf_bytes
+        response = client.post(UPLOAD_URL, data=data, headers=CSRF_HEADERS)
+
+    assert response.status_code == 200
+    assert "Filen sparades." in response.get_data(as_text=True)
+    assert len(_rows(empty_db, functions.users_table)) == 1
+    assert _rows(empty_db, functions.pending_users_table) == []
+    (row,) = _rows(empty_db, functions.user_pdfs_table)
+    _assert_saved_pdf(row, "19900101-1234", "doc.pdf", pdf_bytes, FIRST_CATEGORY)
 
 
-def test_admin_upload_with_duplicate_filename_saves_no_files(user_db):
-    personnummer_hash = functions.hash_value("9001011234")
+def test_admin_upload_rejects_account_creation(empty_db):
+    owner_id = _insert_existing_user(empty_db)
+    with _admin_client() as client:
+        data = {
+            "owner_kind": "new",
+            "email": "exist@example.com",
+            "username": "Existing",
+            "personnummer": "20000101-9999",
+            "row": "0",
+            "file_0": (io.BytesIO(b"%PDF-1.4 test"), "doc.pdf"),
+            "category_0": SECOND_CATEGORY,
+        }
+        response = client.post(UPLOAD_URL, data=data, headers=CSRF_HEADERS)
+
+    assert response.status_code == 400
+    assert "20000101-9999" not in response.text
+    (existing,) = _rows(empty_db, functions.users_table)
+    assert existing.id == owner_id
+    assert existing.personnummer == functions.hash_value("9001011234")
+    assert _rows(empty_db, functions.pending_users_table) == []
+    assert _rows(empty_db, functions.user_pdfs_table) == []
+
+
+def test_admin_upload_keeps_original_and_saves_both_new_files(user_db):
+    (owner,) = _rows(user_db, functions.users_table)
     filename = "Befintligt intyg.pdf"
-    pdf_content = b"%PDF-1.4 original"
-    category = COURSE_CATEGORIES[0][0]
-    pdf_id = functions.store_pdf_blob(personnummer_hash, filename, pdf_content, [category])
-    data = MultiDict(
-        [
-            ("email", "test@example.com"),
-            ("username", "Test"),
-            ("personnummer", "19900101-1234"),
-            ("pdf", (io.BytesIO(b"%PDF-1.4 new"), "annat.pdf")),
-            ("pdf", (io.BytesIO(b"%PDF-1.4 duplicate"), filename)),
-            ("categories", category),
-            ("categories", category),
-        ]
-    )
+    original = b"%PDF-1.4 original"
+    accepted = b"%PDF-1.4 new"
+    collision = b"%PDF-1.4 duplicate"
+    pdf_id = functions.store_pdf_blob(owner.personnummer, filename, original, [FIRST_CATEGORY])
 
     with _admin_client() as client:
-        response = client.post("/admin", data=data)
+        data = _upload_data(
+            client,
+            [("annat.pdf", accepted, ""), (filename, collision, "")],
+            owner_kind="active",
+            owner_id=owner.id,
+            common_category=FIRST_CATEGORY,
+        )
+        response = client.post(UPLOAD_URL, data=data, headers=CSRF_HEADERS)
 
-    assert response.status_code == 409
-    assert response.get_json() == {
-        "status": "error",
-        "message": "Det finns redan ett intyg med det här filnamnet.",
-    }
-    assert functions.count_user_pdfs(personnummer_hash) == 1
-    assert functions.get_pdf_content(personnummer_hash, pdf_id) == (filename, pdf_content)
+    assert response.status_code == 200
+    page = response.get_data(as_text=True)
+    assert page.count("Filen sparades.") == 2
+    assert filename not in page
+    assert functions.count_user_pdfs(owner.personnummer) == 3
+    assert functions.get_pdf_content(owner.personnummer, pdf_id) == (filename, original)
+    rows = {row.filename: row for row in _rows(user_db, functions.user_pdfs_table)}
+    _assert_saved_pdf(rows["annat.pdf"], "19900101-1234", "annat.pdf", accepted, FIRST_CATEGORY)
+    (renamed,) = set(rows) - {filename, "annat.pdf"}
+    _assert_saved_pdf(rows[renamed], "19900101-1234", renamed, collision, FIRST_CATEGORY)
 
 
 def test_admin_upload_pending_user(empty_db):
-    engine = empty_db
-    email = "pending@example.com"
-    username = "Pending"
     personnummer = "19900101-1234"
-
-    assert functions.admin_create_user(email, username, personnummer)
-
+    assert functions.admin_create_user("pending@example.com", "Pending", personnummer)
+    (pending,) = _rows(empty_db, functions.pending_users_table)
     pdf_bytes = b"%PDF-1.4 pending"
-    data = {
-        "email": email,
-        "username": username,
-        "personnummer": personnummer,
-        "pdf": (io.BytesIO(pdf_bytes), "doc.pdf"),
-        "categories": COURSE_CATEGORIES[0][0],
-    }
 
     with _admin_client() as client:
-        response = client.post("/admin", data=data, content_type="multipart/form-data")
+        data = _upload_data(
+            client,
+            [("doc.pdf", pdf_bytes, FIRST_CATEGORY)],
+            owner_kind="pending",
+            owner_id=pending.id,
+        )
+        response = client.post(UPLOAD_URL, data=data, headers=CSRF_HEADERS)
 
     assert response.status_code == 200
-    payload = response.get_json()
-    assert payload["status"] == "success"
-    assert (
-        payload["message"]
-        == "Standardkontot väntar redan på aktivering. PDF:er uppladdade."
-    )
-
-    pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    with engine.connect() as conn:
-        rows = list(
-            conn.execute(
-                functions.user_pdfs_table.select().where(
-                    functions.user_pdfs_table.c.personnummer == pnr_hash
-                )
-            )
-        )
-    assert len(rows) == 1
-    assert rows[0].categories == COURSE_CATEGORIES[0][0]
-    filename, decrypted = functions.get_pdf_content(pnr_hash, rows[0].id)
-    assert filename == rows[0].filename
-    assert decrypted == pdf_bytes
+    page = response.get_data(as_text=True)
+    assert "Väntar på aktivering" in page
+    assert "Filen sparades." in page
+    assert _rows(empty_db, functions.users_table) == []
+    assert _rows(empty_db, functions.pending_users_table) == [pending]
+    (row,) = _rows(empty_db, functions.user_pdfs_table)
+    _assert_saved_pdf(row, personnummer, "doc.pdf", pdf_bytes, FIRST_CATEGORY)
 
 
 def test_admin_upload_multiple_pdfs_with_individual_categories(empty_db):
-    engine = empty_db
-    email = "multi@example.com"
-    username = "Multi"
     personnummer = "19991231-0000"
-
-    assert functions.admin_create_user(email, username, personnummer)
-
-    pdf_first = b"%PDF-1.4 first"
-    pdf_second = b"%PDF-1.4 second"
-
-    data = MultiDict(
-        (
-            ("email", email),
-            ("username", username),
-            ("personnummer", personnummer),
-        )
-    )
-    data.add("pdf", (io.BytesIO(pdf_first), "first.pdf"))
-    data.add("pdf", (io.BytesIO(pdf_second), "second.pdf"))
-    data.add("categories", COURSE_CATEGORIES[0][0])
-    data.add("categories", COURSE_CATEGORIES[1][0])
+    assert functions.admin_create_user("multi@example.com", "Multi", personnummer)
+    (pending,) = _rows(empty_db, functions.pending_users_table)
+    files = [
+        ("first.pdf", b"%PDF-1.4 first", FIRST_CATEGORY),
+        ("second.pdf", b"%PDF-1.4 second", SECOND_CATEGORY),
+    ]
 
     with _admin_client() as client:
-        response = client.post("/admin", data=data, content_type="multipart/form-data")
+        data = _upload_data(client, files, owner_kind="pending", owner_id=pending.id)
+        response = client.post(UPLOAD_URL, data=data, headers=CSRF_HEADERS)
 
     assert response.status_code == 200
-    payload = response.get_json()
-    assert payload["status"] == "success"
-
-    personnummer_hash = functions.hash_value(
-        functions.normalize_personnummer(personnummer)
-    )
-    with engine.connect() as conn:
-        rows = list(
-            conn.execute(
-                functions.user_pdfs_table.select().where(
-                    functions.user_pdfs_table.c.personnummer == personnummer_hash
-                )
-            )
-        )
-
-    assert len(rows) == 2
-    decrypted_by_category = {}
-    for row in rows:
-        filename, decrypted = functions.get_pdf_content(personnummer_hash, row.id)
-        assert filename == row.filename
-        decrypted_by_category[row.categories] = decrypted
-
-    assert decrypted_by_category == {
-        COURSE_CATEGORIES[0][0]: pdf_first,
-        COURSE_CATEGORIES[1][0]: pdf_second,
-    }
+    assert response.get_data(as_text=True).count("Filen sparades.") == 2
+    rows = {row.filename: row for row in _rows(empty_db, functions.user_pdfs_table)}
+    assert set(rows) == {"first.pdf", "second.pdf"}
+    for filename, content, category in files:
+        _assert_saved_pdf(rows[filename], personnummer, filename, content, category)
 
 
 def test_admin_upload_requires_category(empty_db):
-    pdf_bytes = b"%PDF-1.4 test"
-    data = {
-        "email": "new@example.com",
-        "username": "Ny",
-        "personnummer": "19900101-5678",
-        "pdf": (io.BytesIO(pdf_bytes), "doc.pdf"),
-    }
-
+    owner_id = _insert_existing_user(empty_db)
     with _admin_client() as client:
-        response = client.post("/admin", data=data, content_type="multipart/form-data")
+        data = _upload_data(
+            client,
+            [("doc.pdf", b"%PDF-1.4 test", "")],
+            owner_kind="active",
+            owner_id=owner_id,
+        )
+        response = client.post(UPLOAD_URL, data=data, headers=CSRF_HEADERS)
 
-    assert response.status_code == 400
-    payload = response.get_json()
-    assert payload["status"] == "error"
-    assert payload["message"] == "Välj kategori för varje PDF."
+    assert response.status_code == 200
+    assert "Välj en kurskategori." in response.get_data(as_text=True)
+    assert _rows(empty_db, functions.pending_users_table) == []
+    assert _rows(empty_db, functions.user_pdfs_table) == []
 
 
 def test_admin_upload_rejects_request_over_global_limit(empty_db, monkeypatch):
-    monkeypatch.setitem(app.app.config, "MAX_CONTENT_LENGTH", 1)
-    pdf_bytes = b"%PDF-1.4 test"
-    data = {
-        "email": "new@example.com",
-        "username": "Ny",
-        "personnummer": "19900101-5678",
-        "pdf": (io.BytesIO(pdf_bytes), "doc.pdf"),
-        "categories": COURSE_CATEGORIES[0][0],
-    }
-
+    owner_id = _insert_existing_user(empty_db)
     with _admin_client() as client:
-        response = client.post("/admin", data=data, content_type="multipart/form-data")
+        data = _upload_data(
+            client,
+            [("doc.pdf", b"%PDF-1.4 test", FIRST_CATEGORY)],
+            owner_kind="active",
+            owner_id=owner_id,
+        )
+        monkeypatch.setitem(app.app.config, "MAX_CONTENT_LENGTH", 1)
+        response = client.post(UPLOAD_URL, data=data, headers=CSRF_HEADERS)
 
     assert response.status_code == 413
-    payload = response.get_json()
-    assert payload["status"] == "error"
-    assert payload["message"] == "Uppladdningen är för stor. Max 50 MB tillåts."
-
-
-
+    assert response.get_json() == {
+        "status": "error",
+        "message": app.UPLOAD_TOO_LARGE_MESSAGE,
+    }
+    assert _rows(empty_db, functions.user_pdfs_table) == []

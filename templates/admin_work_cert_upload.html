@@ -1,0 +1,200 @@
+{% extends 'admin_work_cert_base.html' %}
+{% block title %}Ladda upp intyg{% endblock %}
+
+{% macro field_alert(key, input_id) %}
+    {% if errors.get(key) %}<span class="work-cert-error" id="{{ input_id }}-error">{{ errors[key] }}</span>{% endif %}
+{% endmacro %}
+
+{% macro upload_row(index, row, required_file=false) %}
+    {% set status = row.status or '' %}
+    {% if status == 'saved' %}
+        <div class="work-cert-file">
+            <strong class="work-cert-title">Fil {{ index + 1 }}</strong>
+            <p class="work-cert-status">{{ row.message }}</p>
+        </div>
+    {% else %}
+        <fieldset class="work-cert-file" data-cert-upload-row>
+            <legend>Fil <span data-cert-row-number>{{ (index + 1) if index is number else '' }}</span></legend>
+            <input type="hidden" name="row" value="{{ index }}">
+            {% if row.message %}
+                <p class="work-cert-status{% if status == 'error' %} work-cert-error{% endif %}" id="cert-file-status-{{ index }}" {% if status == 'error' %}role="alert"{% endif %}>{{ row.message }}</p>
+            {% endif %}
+            <label class="work-cert-field" for="cert-file-{{ index }}">
+                {% if status == 'error' %}Välj fil på nytt{% else %}Välj fil{% endif %}
+                <input id="cert-file-{{ index }}" name="file_{{ index }}" type="file" accept=".pdf,.png,.jpg,.jpeg" {% if required_file %}required{% endif %}
+                       {% if row.message %}aria-describedby="cert-file-status-{{ index }}"{% endif %}>
+            </label>
+            <details {% if row.category or row.note_override or row.expiry_override %}open{% endif %}>
+                <summary>Uppgifter för den här filen</summary>
+                <div class="work-cert-fields">
+                    <label class="work-cert-field" for="cert-row-category-{{ index }}">
+                        Kategori
+                        <select id="cert-row-category-{{ index }}" name="category_{{ index }}">
+                            <option value="">Använd gemensam kategori</option>
+                            {% for slug, label in categories.items() %}
+                                <option value="{{ slug }}" {% if row.category == slug %}selected{% endif %}>{{ label }}</option>
+                            {% endfor %}
+                        </select>
+                    </label>
+                    <div class="work-cert-field">
+                        <label for="cert-row-expiry-{{ index }}">Utgångsdatum</label>
+                        <input id="cert-row-expiry-{{ index }}" name="expires_on_{{ index }}" type="date" value="{{ row.expires_on or '' }}" data-cert-value-override="expiry"
+                               aria-describedby="cert-row-expiry-hint-{{ index }}">
+                        <label class="work-cert-check" for="cert-expiry-override-{{ index }}">
+                            <input id="cert-expiry-override-{{ index }}" type="checkbox" name="expiry_override_{{ index }}" value="1" data-cert-override="expiry" {% if row.expiry_override %}checked{% endif %}>
+                            Ersätt det gemensamma datumet
+                        </label>
+                        <small id="cert-row-expiry-hint-{{ index }}">Markera och lämna datumet tomt om just det här intyget saknar utgångsdatum.</small>
+                    </div>
+                    <div class="work-cert-field">
+                        <label for="cert-row-note-{{ index }}">Anteckning som visas för användaren</label>
+                        <textarea id="cert-row-note-{{ index }}" name="note_{{ index }}" rows="3" maxlength="{{ max_note_chars|default(300) }}" data-cert-value-override="note"
+                                  aria-describedby="cert-row-note-hint-{{ index }}">{{ row.note or '' }}</textarea>
+                        <label class="work-cert-check" for="cert-note-override-{{ index }}">
+                            <input id="cert-note-override-{{ index }}" type="checkbox" name="note_override_{{ index }}" value="1" data-cert-override="note" {% if row.note_override %}checked{% endif %}>
+                            Ersätt den gemensamma anteckningen
+                        </label>
+                        <small id="cert-row-note-hint-{{ index }}">Markera och lämna fältet tomt om just det här intyget ska sakna anteckning.</small>
+                    </div>
+                </div>
+            </details>
+            <div class="work-cert-actions">
+                <button type="button" class="btn btn-secondary" data-cert-remove-row hidden>Ta bort filraden</button>
+            </div>
+        </fieldset>
+    {% endif %}
+{% endmacro %}
+
+{% block certificate_content %}
+    {% set saved_count = upload_rows|selectattr('status', 'equalto', 'saved')|list|length %}
+    {% set complete = upload_rows and saved_count == upload_rows|length %}
+    <header class="work-cert-head">
+        <div>
+            <a href="{{ url_for('admin_accounts') }}">Tillbaka till privatkonton</a>
+            <h1>Ladda upp intyg</h1>
+        </div>
+    </header>
+
+    {% if not recipient %}
+        <section class="work-cert-panel" aria-labelledby="cert-recipient-heading">
+            <h2 id="cert-recipient-heading">Välj mottagare</h2>
+            {% if errors.get('recipient') or errors.get('__all__') %}
+                <p class="work-cert-error" role="alert">{{ errors.get('recipient') or errors.get('__all__') }}</p>
+            {% endif %}
+            <form class="work-cert-form" method="post" action="{{ url_for('admin_work.certificate_upload') }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="action" value="search">
+                <label class="work-cert-field" for="cert-recipient-search">
+                    Namn, e-post eller internt ID
+                    <input type="search" id="cert-recipient-search" name="recipient_q" value="{{ recipient_q or '' }}" maxlength="120" autocomplete="off" required>
+                </label>
+                <div class="work-cert-actions">
+                    <button class="btn" type="submit">Sök mottagare</button>
+                </div>
+            </form>
+            {% if recipients %}
+                <ul class="work-cert-recipients">
+                    {% for account in recipients %}
+                        <li>
+                            <div>
+                                <strong>{{ account.username }}</strong>
+                                <p class="work-cert-status">ID {{ account.id }} · {{ account.email }} · {{ 'Väntar på aktivering' if account.kind == 'pending' else 'Aktivt konto' }}</p>
+                            </div>
+                            <a class="btn btn-secondary" href="{{ account.url }}" aria-label="Välj {{ account.username }} som mottagare">Välj mottagare</a>
+                        </li>
+                    {% endfor %}
+                </ul>
+            {% elif recipient_q %}
+                <p>Inga privatkonton matchar sökningen.</p>
+            {% endif %}
+        </section>
+    {% else %}
+        <section class="work-cert-panel work-cert-list-head" aria-labelledby="cert-target-heading">
+            <div>
+                <h2 id="cert-target-heading">Vald mottagare</h2>
+                <p><strong>{{ recipient.username }}</strong> · ID {{ recipient.id }} · {{ recipient.email }} · {{ 'Väntar på aktivering' if recipient.kind == 'pending' else 'Aktivt konto' }}</p>
+            </div>
+            <a href="{{ url_for('admin_work.certificate_upload') }}">Välj annan mottagare</a>
+        </section>
+
+        {% if complete %}
+            <section class="work-cert-panel" aria-labelledby="cert-upload-complete">
+                <h2 id="cert-upload-complete">Resultat per fil</h2>
+                <p>{{ saved_count }} av {{ upload_rows|length }} filer sparades.</p>
+                <div class="work-cert-files">
+                    {% for row in upload_rows %}{{ upload_row(row.index, row) }}{% endfor %}
+                </div>
+                <p><a class="btn btn-secondary" href="{{ recipient.url }}">Ladda upp fler intyg</a></p>
+            </section>
+        {% else %}
+            <form class="work-cert-form" method="post" action="{{ url_for('admin_work.certificate_upload') }}" enctype="multipart/form-data"
+                  data-cert-watch data-cert-pending="Laddar upp och kontrollerar intygen …" data-cert-upload data-cert-max-rows="{{ max_rows|default(20) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="upload_token" value="{{ upload_token }}">
+                <input type="hidden" name="owner_kind" value="{{ owner_kind }}">
+                {% if owner_id %}<input type="hidden" name="owner_id" value="{{ owner_id }}">{% endif %}
+                {% if errors.get('__all__') or errors.get('batch') or errors.get('recipient') %}
+                    <p class="work-cert-error" role="alert">{{ errors.get('__all__') or errors.get('batch') or errors.get('recipient') }}</p>
+                {% endif %}
+
+                <fieldset class="work-cert-panel">
+                    <legend>Gemensamma uppgifter</legend>
+                    <p>Värdena används för varje fil om du inte anger egna uppgifter på filraden.</p>
+                    <div class="work-cert-fields">
+                        <label class="work-cert-field" for="cert-common-category">
+                            Kategori
+                            <select id="cert-common-category" name="common_category"
+                                    {% if errors.get('common_category') %}aria-invalid="true" aria-describedby="cert-common-category-error"{% endif %}>
+                                <option value="">Välj en kategori här eller per fil</option>
+                                {% for slug, label in categories.items() %}
+                                    <option value="{{ slug }}" {% if values.common_category == slug %}selected{% endif %}>{{ label }}</option>
+                                {% endfor %}
+                            </select>
+                            {{ field_alert('common_category', 'cert-common-category') }}
+                        </label>
+                        <label class="work-cert-field" for="cert-common-expiry">
+                            Utgångsdatum
+                            <input id="cert-common-expiry" name="common_expires_on" type="date" value="{{ values.common_expires_on or '' }}"
+                                   {% if errors.get('common_expires_on') %}aria-invalid="true" aria-describedby="cert-common-expiry-error"{% endif %}>
+                            {{ field_alert('common_expires_on', 'cert-common-expiry') }}
+                        </label>
+                        <label class="work-cert-field" for="cert-common-note">
+                            Anteckning som visas för användaren
+                            <textarea id="cert-common-note" name="common_note" rows="3" maxlength="{{ max_note_chars|default(300) }}"
+                                      {% if errors.get('common_note') %}aria-invalid="true" aria-describedby="cert-common-note-error"{% endif %}>{{ values.common_note or '' }}</textarea>
+                            {{ field_alert('common_note', 'cert-common-note') }}
+                        </label>
+                    </div>
+                </fieldset>
+
+                <section class="work-cert-panel" aria-labelledby="cert-files-heading">
+                    <h2 id="cert-files-heading">{{ 'Resultat per fil' if upload_rows else 'Filer' }}</h2>
+                    {% if upload_rows %}
+                        <p>{{ saved_count }} av {{ upload_rows|length }} filer sparades. Välj vilka återstående filer du vill försöka med igen.</p>
+                    {% else %}
+                        <p>PDF, PNG eller JPG. Bilder sparas som PDF. Högst {{ max_upload_mb|default(50) }} MB per uppladdning.</p>
+                    {% endif %}
+                    <div class="work-cert-files" data-cert-upload-rows>
+                        {% if upload_rows %}
+                            {% for row in upload_rows %}{{ upload_row(row.index, row) }}{% endfor %}
+                        {% else %}
+                            {{ upload_row(0, {}, true) }}
+                        {% endif %}
+                    </div>
+                    {% if not upload_rows %}
+                        <template data-cert-upload-template>{{ upload_row('__index__', {}, true) }}</template>
+                        <div class="work-cert-actions work-cert-add-action">
+                            <button type="button" class="btn btn-secondary" data-cert-add-row hidden>Lägg till en filrad</button>
+                            <span class="work-cert-status" data-cert-upload-status role="status"></span>
+                        </div>
+                    {% endif %}
+                </section>
+                <div class="work-cert-actions">
+                    <button class="btn" type="submit">{{ 'Försök igen med återstående filer' if upload_rows else 'Ladda upp intyg' }}</button>
+                    <span class="work-cert-status" data-cert-pending-status role="status"></span>
+                </div>
+            </form>
+        {% endif %}
+    {% endif %}
+{% endblock %}
+<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->

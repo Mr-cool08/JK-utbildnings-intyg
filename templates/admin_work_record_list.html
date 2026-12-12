@@ -1,0 +1,129 @@
+{% extends 'admin_work_base.html' %}
+{% from 'admin_work_record_components.html' import csrf, badge, field, page_nav %}
+{% block title %}{{ heading }}{% endblock %}
+{% block content %}
+{% set endpoint = {'applications': 'admin_work.applications_list', 'people': 'admin_work.people_list', 'companies': 'admin_work.companies_list', 'billing': 'admin_work.billing_list'}[listing] %}
+<header class="admin-heading">
+    <div>
+        <h1>{{ heading }}</h1>
+        {% if listing == 'billing' %}
+        <p>Aktuellt registerutdrag, hämtat {{ record_time(retrieved_at) }}. Varje unik person i företagets aktiva kopplingar räknas en gång.</p>
+        {% endif %}
+    </div>
+    {% if listing == 'companies' %}
+    <div class="admin-actions">
+        {% if not link_person %}
+        <a class="button secondary" href="{{ url_for('admin_work.legacy_company_logins') }}">Fristående inloggningar</a>
+        {% endif %}
+        <a class="button" href="{{ url_for('admin_work.company_create') }}">Skapa företag</a>
+    </div>
+    {% elif listing == 'billing' %}
+    <a class="button secondary" href="{{ url_for('admin_work.billing_export', **filters) }}">Exportera alla filtrerade företag (CSV)</a>
+    {% endif %}
+</header>
+
+{% if listing == 'companies' and link_person %}
+<p class="notice">Välj vilket företag som ska få åtkomst till intyg för <strong>{{ link_person.name }}</strong> (privatkonto {{ link_person.id }}).</p>
+{% endif %}
+
+<section class="panel" aria-label="Sökning och filter">
+    <form class="admin-filters" method="{{ 'post' if listing == 'people' else 'get' }}" action="{{ url_for('admin_work.people_search' if listing == 'people' else endpoint) }}">
+        {% if listing == 'people' %}{{ csrf(record_csrf) }}{% endif %}
+        {% if listing == 'companies' and link_person %}<input type="hidden" name="person" value="{{ link_person.id }}">{% endif %}
+        {{ field('q', {'applications': 'Sök namn, e-post eller organisation', 'people': 'Sök namn, e-post eller internt ID', 'companies': 'Sök företag eller organisationsnummer', 'billing': 'Sök företag eller organisationsnummer'}[listing], filters.q, type='search', maximum=160) }}
+        {% if listing != 'billing' %}
+        {% set statuses = application_statuses if listing == 'applications' else ({'active': person_statuses.active, 'pending': person_statuses.pending, 'aldre-epost': 'Äldre e-postreferenser'} if listing == 'people' else company_statuses) %}
+        <label class="field" for="status">
+            <span>Status</span>
+            <select id="status" name="status">
+                <option value="">Alla statusar</option>
+                {% for code, label in statuses.items() %}
+                <option value="{{ code }}"{% if filters.status == code %} selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        {% endif %}
+        {% if listing == 'applications' %}
+        <label class="field" for="account_type">
+            <span>Kontotyp</span>
+            <select id="account_type" name="account_type">
+                <option value="">Alla kontotyper</option>
+                {% for code, label in application_types.items() %}
+                <option value="{{ code }}"{% if filters.account_type == code %} selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        {% elif listing == 'billing' %}
+        <label class="admin-check"><input type="checkbox" name="missing" value="yes"{% if filters.missing == 'yes' %} checked{% endif %}> Endast företag med uppgifter som saknas</label>
+        {% endif %}
+        <label class="field" for="sort">
+            <span>Sortering</span>
+            <select id="sort" name="sort">
+                {% for code, label in sorts.items() %}
+                <option value="{{ code }}"{% if filters.sort == code %} selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        <div class="admin-actions">
+            <button type="submit" class="button">Sök</button>
+            <a href="{{ url_for(endpoint) }}">Återställ filter</a>
+        </div>
+    </form>
+</section>
+
+<section class="panel" aria-label="Sökresultat">
+    <p class="admin-count">{{ total }} {{ 'träff' if total == 1 else 'träffar' }}</p>
+    {% if rows %}
+    <div class="table-region" tabindex="0" role="region" aria-label="{{ heading }}">
+        <table class="admin-table">
+            <thead>
+                {% if listing == 'applications' %}
+                <tr><th scope="col">Sökande</th><th scope="col">Kontotyp</th><th scope="col">Inkommen</th><th scope="col">Beslut</th><th scope="col">Utskick</th></tr>
+                {% elif listing == 'people' %}
+                <tr><th scope="col">Namn</th><th scope="col">E-post</th><th scope="col">Kontostatus</th></tr>
+                {% elif listing == 'companies' %}
+                <tr><th scope="col">Företag</th><th scope="col">Organisationsnummer</th><th scope="col">Kontostatus</th><th scope="col">Faktureringsuppgifter</th></tr>
+                {% else %}
+                <tr><th scope="col">Företag</th><th scope="col">Organisationsnummer</th><th scope="col">Fakturaadress</th><th scope="col">Fakturakontakt</th><th scope="col">Referens</th><th scope="col">Företagskonton</th><th scope="col">Personer</th><th scope="col">Uppgifter som saknas</th></tr>
+                {% endif %}
+            </thead>
+            <tbody>
+                {% for row in rows %}
+                <tr>
+                    {% if listing == 'applications' %}
+                    <th scope="row"><a href="{{ url_for('admin_work.application_detail', application_id=row.id, **state) }}">{{ row.company_name or row.name or 'Ansökan' }}</a>{% if row.company_name and row.name %}<small>{{ row.name }}</small>{% endif %}</th>
+                    <td>{{ application_types.get(row.account_type, 'Okänd') }}</td>
+                    <td>{{ record_time(row.created_at) }}</td>
+                    <td>{{ badge(application_statuses.get(row.status, 'Okänd')) }}</td>
+                    <td>{{ mail_statuses.get(row.mail_status, 'Uppgift saknas') }}</td>
+                    {% elif listing == 'people' %}
+                    <th scope="row"><a href="{{ url_for('admin_work.account_detail', kind=row.status, account_id=row.id, **state) }}">{{ row.name or 'Namn saknas' }}</a></th>
+                    <td>{{ row.email or 'Uppgift saknas' }}</td>
+                    <td>{{ badge(person_statuses.get(row.status, 'Okänd')) }}</td>
+                    {% elif listing == 'companies' %}
+                    <th scope="row"><a href="{{ url_for('admin_work.company_detail', company_id=row.id, **state) }}">{{ row.name }}</a></th>
+                    <td>{{ row.orgnr or 'Saknas' }}</td>
+                    <td>{{ badge(company_statuses.get(row.status, 'Okänd')) }}</td>
+                    <td>{{ 'Uppgifter saknas' if row.billing_missing else 'Kompletta' }}</td>
+                    {% else %}
+                    <th scope="row"><a href="{{ url_for('admin_work.billing_detail', company_id=row.id, **state) }}">{{ row.name }}</a></th>
+                    <td>{{ row.orgnr or 'Saknas' }}</td>
+                    <td>{{ row.invoice_address or '–' }}</td>
+                    <td>{{ row.invoice_contact or '–' }}</td>
+                    <td>{{ row.invoice_reference or '–' }}</td>
+                    <td>{{ row.foretagskonto_count }}</td>
+                    <td>{{ row.user_count }}</td>
+                    <td>{{ row.billing_missing|join(', ') if row.billing_missing else 'Inga' }}</td>
+                    {% endif %}
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <p role="status">Inga poster på den här sidan. <a href="{{ url_for(endpoint) }}">Visa listan från början</a>.</p>
+    {% endif %}
+    {{ page_nav(pager) }}
+</section>
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

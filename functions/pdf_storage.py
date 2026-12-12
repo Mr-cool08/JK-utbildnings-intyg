@@ -20,11 +20,12 @@ from functions.logging import configure_module_logger, mask_hash
 
 logger = configure_module_logger(__name__)
 _shared_sqlite_pdf_lock = Lock()
+DUPLICATE_PDF_FILENAME_MESSAGE = "Det finns redan ett intyg med det här filnamnet."
 
 
 class DuplicatePdfFilenameError(ValueError):
     def __init__(self) -> None:
-        super().__init__("Det finns redan ett intyg med det här filnamnet.")
+        super().__init__(DUPLICATE_PDF_FILENAME_MESSAGE)
 
 
 @dataclass(frozen=True)

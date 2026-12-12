@@ -1,0 +1,303 @@
+.work-cert {
+    --cert-line: var(--aw-border, #d6dbe0);
+    --cert-muted: var(--aw-muted, #4c5a68);
+    --cert-danger: var(--aw-danger, #9d2929);
+    --cert-surface: var(--aw-surface, #f8fafc);
+    display: grid;
+    gap: clamp(1rem, 3vw, 1.75rem);
+    min-width: 0;
+}
+
+.work-cert-head,
+.work-cert-actions,
+.work-cert-list-head,
+.work-cert-pagination {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .75rem 1rem;
+}
+
+.work-cert-head,
+.work-cert-list-head,
+.work-cert-pagination {
+    justify-content: space-between;
+}
+
+.work-cert-head h1,
+.work-cert-list-head h2,
+.work-cert-list-head p,
+.work-cert-head p {
+    margin: 0;
+}
+
+.work-cert-head h1 + p,
+.work-cert-list-head h2 + p {
+    margin-top: .35rem;
+}
+
+.work-cert-title {
+    overflow-wrap: anywhere;
+}
+
+.work-cert-panel {
+    min-width: 0;
+    padding: clamp(.85rem, 2.5vw, 1.5rem);
+    border: 1px solid var(--cert-line);
+    border-radius: .75rem;
+    background: var(--cert-surface);
+}
+
+.work-cert-panel > :first-child {
+    margin-top: 0;
+}
+
+.work-cert-panel > :last-child {
+    margin-bottom: 0;
+}
+
+.work-cert-fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+    gap: .85rem 1rem;
+    align-items: start;
+}
+
+.work-cert-form {
+    display: grid;
+    gap: 1rem;
+}
+
+.work-cert-field {
+    display: grid;
+    gap: .3rem;
+    min-width: 0;
+}
+
+.work-cert-field > :is(input, select, textarea) {
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+}
+
+.work-cert-field textarea {
+    resize: vertical;
+}
+
+.work-cert-field small,
+.work-cert-help {
+    color: var(--cert-muted);
+    line-height: 1.45;
+}
+
+.work-cert-form fieldset {
+    min-inline-size: 0;
+    margin: 0;
+}
+
+.work-cert-check {
+    display: flex;
+    align-items: flex-start;
+    gap: .45rem;
+    width: fit-content;
+}
+
+.work-cert-check input {
+    flex-shrink: 0;
+    margin-top: .2em;
+}
+
+.work-cert-form legend {
+    max-width: 100%;
+    padding-inline: .35rem;
+    font-weight: 650;
+    overflow-wrap: anywhere;
+}
+
+.work-cert-filter > summary,
+.work-cert-file > details > summary {
+    width: fit-content;
+    margin-bottom: .75rem;
+    cursor: pointer;
+    font-weight: 650;
+}
+
+.work-cert-filter:not([open]) > summary,
+.work-cert-file > details:not([open]) > summary {
+    margin-bottom: 0;
+}
+
+.work-cert-table-container {
+    width: 100%;
+    margin-block: .85rem;
+    overflow: auto;
+}
+
+.work-cert-table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.work-cert-table--list {
+    min-width: 37rem;
+}
+
+.work-cert-table-hint {
+    display: none;
+}
+
+.work-cert-table caption {
+    text-align: left;
+    font-weight: 650;
+}
+
+.work-cert-table :is(th, td) {
+    padding: .7rem .75rem;
+    border-bottom: 1px solid var(--cert-line);
+    text-align: left;
+    vertical-align: top;
+    overflow-wrap: anywhere;
+}
+
+.work-cert-table th {
+    font-size: .88rem;
+}
+
+.work-cert-table time {
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
+.work-cert-table label {
+    display: inline-flex;
+    align-items: center;
+    min-block-size: 1.5rem;
+}
+
+.work-cert-table .work-cert-state {
+    display: block;
+    margin-top: .25rem;
+    font-size: .84rem;
+}
+
+.work-cert-error {
+    color: var(--cert-danger);
+}
+
+.work-cert-status {
+    margin: .25rem 0;
+}
+
+.work-cert-batch-actions {
+    align-items: flex-end;
+}
+
+.work-cert-pagination {
+    margin-top: 1.15rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--cert-line);
+}
+
+.work-cert-detail {
+    display: grid;
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    gap: inherit;
+    align-items: start;
+}
+
+.work-cert-detail dl {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+    gap: .75rem 1rem;
+    margin: .8rem 0;
+}
+
+.work-cert-detail dt {
+    font-weight: 650;
+}
+
+.work-cert-detail dd {
+    margin: .2rem 0 0;
+    overflow-wrap: anywhere;
+}
+
+.work-cert-files {
+    display: grid;
+    gap: .75rem;
+}
+
+.work-cert-add-action {
+    margin-top: .8rem;
+}
+
+.work-cert-recipients {
+    margin: 1rem 0 0;
+    padding: 0;
+    list-style: none;
+}
+
+.work-cert-active-filters {
+    display: grid;
+    gap: .45rem;
+    padding-left: 1.3rem;
+}
+
+.work-cert-active-filters a {
+    margin-left: .4rem;
+}
+
+.work-cert-recipients li {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .5rem 1rem;
+    padding: .8rem 0;
+    border-top: 1px solid var(--cert-line);
+    overflow-wrap: anywhere;
+}
+
+.work-cert-file {
+    display: grid;
+    gap: .7rem;
+    padding: .85rem;
+    border: 1px solid var(--cert-line);
+    border-radius: .5rem;
+}
+
+.work-cert-confirm {
+    max-width: 44rem;
+}
+
+.work-cert-empty {
+    padding: 1.25rem 0;
+}
+
+.work-cert-sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
+
+.work-cert [hidden] {
+    display: none;
+}
+
+@media (max-width: 52rem) {
+    .work-cert-detail {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
+@media (max-width: 43rem) {
+    .work-cert-table-hint {
+        display: block;
+        margin-bottom: 0;
+    }
+}
+
+/* # Copyright (c) Liam Suorsa and Mika Suorsa */

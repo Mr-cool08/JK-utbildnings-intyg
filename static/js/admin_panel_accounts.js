@@ -586,7 +586,13 @@
       }
       setMessageElement(verifyCertificateMessage, 'Verifierar…', false);
       try {
-        const res = await fetch(`/verify_certificate/${encodeURIComponent(personnummer)}`);
+        const res = await fetch('/admin/api/intyg/verifiera', {
+          method: 'POST',
+          body: new URLSearchParams({
+            personnummer,
+            csrf_token: csrfToken,
+          }),
+        });
         const data = await parseJsonResponse(res, 'Verifierade certifikat');
         if (!data) {
           throw buildUnexpectedFormatError();

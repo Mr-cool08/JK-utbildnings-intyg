@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="csrf-token" content="{{ admin_csrf_token() }}">
+  <title>{% block title %}Administration{% endblock %} · Utbildningsintyg</title>
+  <link rel="icon" href="{{ url_for('favicon') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/admin-work.css') }}">
+  {% block head %}{% endblock %}
+</head>
+<body class="admin-work">
+  <a class="skip-link" href="#admin-main">Hoppa till innehållet</a>
+  {% if admin_identity %}
+    <aside class="admin-sidebar">
+      <a class="admin-brand" href="{{ url_for('admin') }}">Utbildningsintyg <small>Administration</small></a>
+      <details class="admin-menu" open>
+        <summary>Meny</summary>
+        <nav aria-label="Administration">
+          {% for label, links in [
+            ('Handläggning', [('admin', 'Översikt'), ('admin_applications', 'Ansökningar'), ('admin_accounts', 'Konton'), ('admin_company_accounts', 'Företag'), ('admin_work.certificate_upload', 'Ladda upp intyg')]),
+            ('Uppföljning', [('admin_work.mail_history', 'Utskick'), ('admin_work.reminders', 'Påminnelser'), ('admin_invoicing', 'Faktureringsunderlag'), ('admin_work.saved_views', 'Sparade vyer')]),
+            ('Administration', [('admin_work.administrators', 'Administratörer'), ('admin_work.audit', 'Historik'), ('admin_advanced', 'Avancerat'), ('admin_guide', 'Guide')])
+          ] %}
+            <section aria-label="{{ label }}">
+              <p>{{ label }}</p>
+              {% for endpoint, title in links if admin_has_endpoint(endpoint) %}
+                <a href="{{ url_for(endpoint) }}"{% if admin_section == endpoint %} aria-current="{{ 'page' if request.endpoint == endpoint else 'location' }}"{% endif %}>{{ title }}</a>
+              {% endfor %}
+            </section>
+          {% endfor %}
+        </nav>
+      </details>
+      <footer>
+        <span>{{ admin_identity.display_name }}</span>
+        <form method="post" action="{{ url_for('admin_work.logout') }}">
+          <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+          <button type="submit" class="button secondary">Logga ut</button>
+        </form>
+      </footer>
+    </aside>
+  {% endif %}
+  <main id="admin-main" class="admin-main{% if not admin_identity %} admin-signin-content{% endif %}" tabindex="-1">
+    {% if admin_identity and admin_has_endpoint('admin_work.search') and request.endpoint != 'admin_work.search' %}
+      <form class="admin-searchbar" method="post" action="{{ url_for('admin_work.search') }}" role="search" aria-label="Sök i adminpanelen">
+        <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+        <label for="admin-quick-search">Sök i adminpanelen</label>
+        <div><input id="admin-quick-search" name="q" type="search" required minlength="1" maxlength="120" autocomplete="off" placeholder="Namn, e-post eller internt ID"><button class="button secondary" type="submit">Sök</button></div>
+      </form>
+    {% endif %}
+    {% for category, message in get_flashed_messages(with_categories=true) %}
+      <p class="notice notice-{{ category }}" role="{{ 'alert' if category in ['error', 'warning'] else 'status' }}">{{ message }}</p>
+    {% endfor %}
+    {% if admin_search_return and admin_has_endpoint('admin_work.search') %}
+      <p><a href="{{ url_for('admin_work.search', lista=admin_search_return) }}">Till sökresultatet</a></p>
+    {% endif %}
+    {% block content %}{% endblock %}
+  </main>
+  <script src="{{ url_for('static', filename='js/admin-work.js') }}" defer></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->
