@@ -50,6 +50,13 @@ jobs:
           pip install pytest-cov coverage ruff mypy
           python -m pip check
 
+      - name: Installera Chromium för adminpanelens webbläsartester
+        if: matrix.python-version == '3.13'
+        run: |
+          python -m pip install playwright==1.65.2
+          python -m playwright install --with-deps --only-shell chromium
+          python -m pip check
+
       - name: Typkontroll
         run: mypy app.py functions services
 
