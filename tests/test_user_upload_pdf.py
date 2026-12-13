@@ -280,11 +280,25 @@ def test_user_filename_check_returns_only_public_errors(
     assert response.get_json() == {"fel": expected_message}
 
 
-def test_user_upload_hides_unrecognized_expiry_errors(user_db, monkeypatch):
-    def reject_expiry(*args):
-        raise ValueError("Syntetisk intern datumdetalj")
+@pytest.mark.parametrize(
+    "operation, error, status, message",
+    [
+        ("_resolve_certificate_expiry", ValueError, 400, "Ogiltigt utgångsdatum."),
+        (
+            "save_pdf_for_user", app.pdf.UploadAccountChanged, 409,
+            "Kontot har ändrats. Logga in och försök igen.",
+        ),
+        (
+            "save_pdf_for_user", ValueError, 400,
+            "Filen kunde inte laddas upp. Kontrollera filformatet och försök igen.",
+        ),
+    ],
+)
+def test_user_upload_hides_internal_errors(user_db, monkeypatch, operation, error, status, message):
+    def reject_upload(*args, **kwargs):
+        raise error("Syntetisk intern feldetalj")
 
-    monkeypatch.setattr(app, "_resolve_certificate_expiry", reject_expiry)
+    monkeypatch.setattr(app, operation, reject_upload)
     with app.app.test_client() as client:
         csrf_token = _login_user_and_get_csrf(client)
         response = client.post(
@@ -297,8 +311,8 @@ def test_user_upload_hides_unrecognized_expiry_errors(user_db, monkeypatch):
             },
         )
 
-    assert response.status_code == 400
-    assert response.get_json() == {"fel": "Ogiltigt utgångsdatum."}
+    assert response.status_code == status
+    assert response.get_json() == {"fel": message}
 
 
 def test_resolve_certificate_expiry_supports_combined_duration_inputs():

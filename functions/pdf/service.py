@@ -32,6 +32,7 @@ ALLOWED_MIMES = {"application/pdf", "image/png", "image/jpeg", "image/jpg"}
 NO_UPLOAD_FILE_ERROR = "Ingen fil vald."
 INVALID_UPLOAD_FILENAME_ERROR = "Filnamnet innehåller ogiltiga tecken."
 UNSUPPORTED_UPLOAD_FORMAT_ERROR = "Endast PDF, PNG eller JPG tillåts."
+UPLOAD_ACCOUNT_CHANGED_ERROR = "Kontot har ändrats. Logga in och försök igen."
 ALLOWED_PDF_UPLOAD_ERRORS = {
     NO_UPLOAD_FILE_ERROR,
     INVALID_UPLOAD_FILENAME_ERROR,
@@ -270,7 +271,7 @@ def save_pdfs_for_user(
             if credential is None or (
                 credential.id, credential.password_hash
             ) != (expected_credential.id, expected_credential.password_hash):
-                raise UploadAccountChanged("Kontot har ändrats. Logga in och försök igen.")
+                raise UploadAccountChanged(UPLOAD_ACCOUNT_CHANGED_ERROR)
             pdf_ids = store_new_pdf_blobs(pnr_hash, blobs, conn=conn)
     for pdf_id in pdf_ids:
         logger.info("Sparade PDF för %s med id %s", masked_pnr, pdf_id)

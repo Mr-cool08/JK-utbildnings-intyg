@@ -2370,8 +2370,8 @@ def user_upload_pdf_route() -> ResponseReturnValue:
             logger=logger,
             expected_credential=current[1],
         )
-    except pdf.UploadAccountChanged as exc:
-        return _user_pdf_upload_error(str(exc), 409)
+    except pdf.UploadAccountChanged:
+        return _user_pdf_upload_error(pdf.UPLOAD_ACCOUNT_CHANGED_ERROR, 409)
     except pdf.DuplicatePdfFilenameError:
         return _user_pdf_upload_error(DUPLICATE_PDF_FILENAME_MESSAGE, 409)
     except ValueError as exc:
