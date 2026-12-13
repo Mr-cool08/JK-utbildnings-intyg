@@ -73,12 +73,12 @@
         for (const element of row.querySelectorAll('[name], [id]')) {
             for (const key of ['name', 'id', 'value', 'aria-describedby']) {
                 const value = element.getAttribute(key);
-                if (value) element.setAttribute(key, value.replaceAll('__index__', String(index)));
+                if (value) element.setAttribute(key, value.replace(/__index__/g, String(index)));
             }
         }
         row.querySelector('[data-cert-row-number]').textContent = String(index + 1);
         updateExpiry(row);
-        rows.insertBefore(row, active.at(index) ?? null);
+        rows.insertBefore(row, rows.children.item(index));
         return row;
     }
 
@@ -185,7 +185,6 @@
         result.querySelector('[role="status"]').textContent = data.success;
         if (data.mail_url) result.querySelector('[data-account-mail]').href = data.mail_url;
         form.reset();
-        rows.replaceChildren();
         form.remove();
         result.hidden = false;
         result.focus();

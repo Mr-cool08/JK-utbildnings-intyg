@@ -109,12 +109,15 @@ def test_new_account_preserves_selected_files_and_row_errors(admin_page, empty_d
 
 def test_account_form_recovers_from_field_error_and_unreadable_response(admin_page, empty_db):
     page = admin_page
+    # Äldre webbläsare med flerval saknar de här hjälpmetoderna.
+    page.add_init_script("Array.prototype.at = undefined; String.prototype.replaceAll = undefined;")
     page.goto("/admin/konton/nytt")
     page.fill("#name", "Kim Exempel")
     page.fill("#email", "kim@example.com")
     page.fill("#personnummer", "123")
     picker = page.locator("#cert-files")
     picker.set_input_files([_file("Fel.pdf"), _file("Andra.pdf")])
+    assert page.locator("[data-cert-upload-row]").count() == 2
     page.locator("[data-cert-remove-row]").first.click()
     picker.set_input_files([_file("Första.pdf")])
     assert page.locator("[data-cert-filename]").all_text_contents() == [
