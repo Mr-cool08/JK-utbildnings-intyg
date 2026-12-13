@@ -1,18 +1,21 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date
 from hmac import compare_digest
 from uuid import uuid4
 
 from flask import abort, current_app, redirect, render_template, request, url_for
 from flask.typing import ResponseReturnValue
 from itsdangerous import BadData, URLSafeTimedSerializer
+from werkzeug.datastructures import FileStorage
 
 from course_categories import COURSE_CATEGORIES
 from functions import admin_certificate_writes as writes
 from functions.pdf import service as pdf
-from functions.pdf_storage import pdf_read_connection
+from functions.pdf_storage import PdfBlob, pdf_read_connection
 from services import admin_certificate_queries as queries
 
 from .core import actor_id, actor_name, csrf_token, workspace
@@ -61,75 +64,140 @@ def _recipient_payload(recipient: queries.Recipient) -> dict[str, int | str]:
 
 
 @dataclass
-class _UploadRow:
+class UploadRow:
     index: int
     category: str = ""
     note: str = ""
     note_override: bool = False
     expires_on: str = ""
+    expiry_mode: str = ""
+    expiry_years: str = ""
+    expiry_months: str = ""
     expiry_override: bool = False
     message: str = ""
     status: str = ""
 
+    def details(self, values: dict[str, str], today: date) -> writes.UploadDetails:
+        own_expiry = self.expiry_override or bool(self.expiry_mode)
+        return writes.upload_details(
+            self.category or values["common_category"],
+            self.note if self.note_override else values["common_note"],
+            self.expiry_mode if own_expiry else values["common_expiry_mode"],
+            self.expires_on if own_expiry else values["common_expires_on"],
+            self.expiry_years if own_expiry else values["common_expiry_years"],
+            self.expiry_months if own_expiry else values["common_expiry_months"],
+            today=today,
+        )
 
-def _upload_rows() -> list[_UploadRow]:
+
+def upload_context() -> dict:
+    return {
+        "categories": dict(COURSE_CATEGORIES),
+        "csrf_token": csrf_token(),
+        "max_note_chars": writes.MAX_NOTE_LENGTH,
+        "max_rows": writes.MAX_UPLOAD_ROWS,
+        "max_upload_mb": current_app.config["MAX_CONTENT_LENGTH"] // (1024 * 1024),
+    }
+
+
+def common_upload_values() -> dict[str, str]:
+    return {
+        key: request.form.get(key, "")
+        for key in (
+            "common_category", "common_note", "common_expires_on",
+            "common_expiry_mode", "common_expiry_years", "common_expiry_months",
+        )
+    }
+
+
+class InvalidUploadForm(ValueError):
+    pass
+
+
+def upload_rows(*, optional: bool = False) -> list[UploadRow]:
     values = request.form.getlist("row")
     allowed = {str(index): index for index in range(writes.MAX_UPLOAD_ROWS)}
+    if len(values) > writes.MAX_UPLOAD_ROWS:
+        raise InvalidUploadForm(f"Välj högst {writes.MAX_UPLOAD_ROWS} filer.")
     if set(values) - allowed.keys() or len(set(values)) != len(values):
-        abort(400)
+        raise InvalidUploadForm("Kontrollera filraderna och försök igen.")
+    expected = {f"file_{value}" for value in values}
+    if set(request.files) - expected or any(len(files) != 1 for _, files in request.files.lists()):
+        raise InvalidUploadForm("Varje fil behöver en egen filrad.")
+    if optional and values == ["0"]:
+        # Formuläret utan JavaScript har en tom valfri filrad.
+        file = request.files.get("file_0")
+        if file is not None and file.filename == "" and not file.stream.read(1):
+            return []
     return [
-        _UploadRow(
+        UploadRow(
             index,
             category=request.form.get(f"category_{index}", ""),
             note=request.form.get(f"note_{index}", ""),
             note_override=request.form.get(f"note_override_{index}") == "1",
             expires_on=request.form.get(f"expires_on_{index}", ""),
+            expiry_mode=request.form.get(f"expiry_mode_{index}", ""),
+            expiry_years=request.form.get(f"expiry_years_{index}", ""),
+            expiry_months=request.form.get(f"expiry_months_{index}", ""),
             expiry_override=request.form.get(f"expiry_override_{index}") == "1",
         )
         for index in (allowed[value] for value in values)
     ]
 
 
-def _upload_row(
-    row: _UploadRow, values: dict[str, str], batch: str, target: writes.UploadTarget
+def _process_rows(
+    rows: list[UploadRow],
+    values: dict[str, str],
+    process: Callable[[int, FileStorage, writes.UploadDetails], None],
 ) -> None:
-    file = request.files.get(f"file_{row.index}")
-    if not file or not file.filename:
+    today = writes.stockholm_today()
+    for row in rows:
+        file = request.files.get(f"file_{row.index}")
+        try:
+            if not file or not file.filename:
+                raise ValueError(pdf.NO_UPLOAD_FILE_ERROR)
+            process(row.index, file, row.details(values, today))
+        except (writes.CertificateConflict, writes.CertificateFieldError) as exc:
+            row.message = str(exc)
+        except ValueError as exc:
+            row.message = (
+                str(exc) if str(exc) in _UPLOAD_ERROR_MESSAGES else "Filen kunde inte laddas upp."
+            )
+        except Exception as exc:
+            current_app.logger.error("Intygsraden kunde inte behandlas (%s).", type(exc).__name__)
+            row.message = "Filen kunde inte behandlas. Försök igen."
+        else:
+            continue
         row.status = "error"
-        row.message = pdf.NO_UPLOAD_FILE_ERROR
-        return
-    try:
-        writes.save_upload_row(
-            batch, row.index, target, file, row.category or values["common_category"],
-            row.note if row.note_override else values["common_note"],
-            row.expires_on if row.expiry_override else values["common_expires_on"],
-            actor_name(),
-        )
-    except (writes.CertificateConflict, writes.CertificateFieldError) as exc:
-        row.message = str(exc)
-    except ValueError as exc:
-        row.message = (
-            str(exc) if str(exc) in _UPLOAD_ERROR_MESSAGES else "Filen kunde inte laddas upp."
-        )
-    except Exception as exc:
-        current_app.logger.error("Intygsraden kunde inte sparas (%s).", type(exc).__name__)
-        row.message = "Filen kunde inte sparas. Försök igen."
-    else:
-        row.status = "saved"
-        row.message = "Filen sparades."
-        return
-    row.status = "error"
+
+
+def prepare_account_uploads(
+    rows: list[UploadRow], values: dict[str, str], identity: str
+) -> list[PdfBlob]:
+    blobs: list[PdfBlob] = []
+
+    def prepare(index: int, file: FileStorage, details: writes.UploadDetails) -> None:
+        blobs.append(details.prepare(file, identity))
+
+    _process_rows(rows, values, prepare)
+    return blobs
 
 
 def _apply_upload(
     target: writes.UploadTarget, batch: str, values: dict[str, str]
-) -> list[_UploadRow]:
-    rows = {row.index: row for row in _upload_rows()}
-    for row in rows.values():
-        _upload_row(row, values, batch, target)
+) -> list[UploadRow]:
+    submitted = upload_rows()
+    rows = {row.index: row for row in submitted}
+
+    def save(index: int, file: FileStorage, details: writes.UploadDetails) -> None:
+        writes.save_upload_row(batch, index, target, file, details, actor_name())
+        rows[index].status = "saved"
+        rows[index].message = "Filen sparades."
+
+    _process_rows(submitted, values, save)
     for index in writes.saved_upload_indexes(batch, target.personnummer):
         if index not in rows:
-            rows[index] = _UploadRow(index, message="Filen sparades.", status="saved")
+            rows[index] = UploadRow(index, message="Filen sparades.", status="saved")
     try:
         writes.prune_upload_receipts()
     except Exception as exc:
@@ -163,7 +231,7 @@ def certificate_upload() -> ResponseReturnValue:
             abort(404)
     values: dict[str, str] = {}
     errors: dict[str, str] = {}
-    upload_rows: list[_UploadRow] = []
+    results: list[UploadRow] = []
     token: str
     if recipient is None:
         search = form.get("recipient_q", "").strip()
@@ -204,12 +272,12 @@ def certificate_upload() -> ResponseReturnValue:
                     destination=url_for("admin_work.certificate_upload"),
                 ), 409
             batch = signed["batch"]
-            values = {
-                key: form.get(key, "")
-                for key in ("common_category", "common_note", "common_expires_on")
-            }
-            upload_rows = _apply_upload(target, batch, values)
-            if not upload_rows:
+            values = common_upload_values()
+            try:
+                results = _apply_upload(target, batch, values)
+            except InvalidUploadForm as exc:
+                errors["batch"] = str(exc)
+            if not results and not errors:
                 errors["__all__"] = "Lägg till minst en fil att ladda upp."
         else:
             token = signer.dumps({**binding, "batch": uuid4().hex})
@@ -217,9 +285,6 @@ def certificate_upload() -> ResponseReturnValue:
     return render_template(
         "admin_work_cert_upload.html",
         admin_section="admin_work.certificate_upload",
-        categories=dict(COURSE_CATEGORIES),
-        csrf_token=csrf_token(),
-        max_note_chars=writes.MAX_NOTE_LENGTH,
         recipients=[_recipient_payload(row) for row in recipients],
         recipient_q=search,
         recipient=_recipient_payload(recipient) if recipient else None,
@@ -228,8 +293,8 @@ def certificate_upload() -> ResponseReturnValue:
         values=values,
         errors=errors,
         upload_token=token if recipient is not None else None,
-        upload_rows=upload_rows,
-        max_rows=writes.MAX_UPLOAD_ROWS,
+        upload_rows=results,
+        **upload_context(),
     ), 400 if errors else 200
 
 

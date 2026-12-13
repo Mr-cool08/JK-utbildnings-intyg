@@ -10,7 +10,9 @@
         <p>Aktuellt registerutdrag, hämtat {{ record_time(retrieved_at) }}. Varje unik person i företagets aktiva kopplingar räknas en gång.</p>
         {% endif %}
     </div>
-    {% if listing == 'companies' %}
+    {% if listing == 'people' %}
+    <a class="button" href="{{ url_for('admin_work.person_create') }}">Skapa standardkonto</a>
+    {% elif listing == 'companies' %}
     <div class="admin-actions">
         {% if not link_person %}
         <a class="button secondary" href="{{ url_for('admin_work.legacy_company_logins') }}">Fristående inloggningar</a>

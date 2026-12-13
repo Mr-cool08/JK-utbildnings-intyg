@@ -10,6 +10,7 @@ from flask import (
     abort,
     current_app,
     flash,
+    jsonify,
     redirect,
     render_template,
     request,
@@ -31,6 +32,7 @@ from services import (
     admin_work_people as people,
 )
 
+from . import certificates
 from .communications import public_mail_url
 from .core import actor_id, actor_name, csrf_token, local_admin_time, workspace
 
@@ -365,6 +367,65 @@ def people_list() -> str:
         pager=_pager("admin_work.people_list", page, total, **values),
         state=_list_state("people"),
     )
+
+
+@workspace.route("/admin/konton/nytt", methods=["GET", "POST"])
+def person_create() -> Any:
+    values = certificates.common_upload_values()
+    errors: dict[str, str] = {}
+    rows: list[certificates.UploadRow] = []
+    status = 200
+    success = ""
+    mail_url = ""
+    if request.method == "POST":
+        for key in ("name", "email", "personnummer"):
+            values[key] = request.form.get(key, "")
+        try:
+            rows = certificates.upload_rows(optional=True)
+            account = people.validate_standard_account(
+                values["name"], values["email"], values["personnummer"],
+            )
+            blobs = certificates.prepare_account_uploads(rows, values, account.identity)
+            if any(row.status == "error" for row in rows):
+                raise certificates.InvalidUploadForm(
+                    "Inget har sparats. Rätta de markerade filraderna och försök igen."
+                )
+            pending_id, mail_id = people.create_standard_account(
+                account, blobs=blobs, admin=actor_id(),
+            )
+        except certificates.InvalidUploadForm as exc:
+            errors["__all__"] = str(exc)
+            status = 400
+        except people.PeopleError as exc:
+            errors[exc.field or "__all__"] = str(exc)
+            status = exc.status
+        except Exception as exc:
+            current_app.logger.error("Standardkontot kunde inte sparas (%s).", type(exc).__name__)
+            errors["__all__"] = "Kontot kunde inte sparas. Försök igen."
+            status = 500
+        else:
+            # Kontot och utskicket är redan sparade även om e-posttjänsten inte svarar.
+            try:
+                feedback = _mail_feedback(_dispatch(mail_id))
+            except Exception as exc:
+                current_app.logger.error("Okänd utskicksstatus (%s).", type(exc).__name__)
+                feedback = "Kontrollera aktiveringsmejlets status under Utskick."
+            success = f"Standardkontot skapades med {len(blobs)} intyg. {feedback}"
+            mail_url = url_for(
+                "admin_work.mail_history", kind="private_activation", object_id=pending_id,
+            )
+        response_format = request.accept_mimetypes.best_match(["text/html", "application/json"])
+        if response_format == "application/json":
+            if success:
+                return jsonify(success=success, mail_url=mail_url)
+            row_errors = {str(row.index): row.message for row in rows if row.status == "error"}
+            return jsonify(errors=errors, row_errors=row_errors), status
+
+    return render_template(
+        "admin_work_record_person_new.html",
+        values=values, errors=errors, upload_rows=rows, success=success, mail_url=mail_url,
+        **certificates.upload_context(),
+    ), status
 
 
 @workspace.post("/admin/konton/sok")

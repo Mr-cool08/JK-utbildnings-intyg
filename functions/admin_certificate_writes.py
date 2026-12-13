@@ -18,9 +18,11 @@ from course_categories import normalize_category_slugs
 from functions.admin import log_admin_action
 from functions.database import admin_upload_receipts_table as receipts
 from functions.database import pending_users_table, user_pdfs_table as pdfs, users_table
+from functions.dates import add_months_to_date, certificate_duration_months
 from functions.logging import _resolve_timezone
 from functions.pdf import service as pdf
 from functions.pdf_storage import (
+    PdfBlob,
     _check_filenames_available,
     lock_pdf_writes,
     pdf_read_connection,
@@ -361,8 +363,52 @@ def saved_upload_indexes(batch_id: str, personnummer: str) -> list[int]:
         return [row_keys[key] for key in keys]
 
 
+@dataclass(frozen=True)
+class UploadDetails:
+    category: str
+    note: str
+    expires_on: date | None
+    duration: int | None
+    upload_date: date
+
+    def prepare(self, file: FileStorage, identity: str) -> PdfBlob:
+        # Kontrollera datumet först efter en eventuell kvittokontroll vid återförsök.
+        if self.expires_on is not None and self.expires_on < self.upload_date:
+            raise CertificateFieldError(
+                "expires_on", "Utgångsdatum kan inte vara tidigare än idag."
+            )
+        return pdf.prepare_pdf_blob(
+            file, [self.category], identity, note=self.note,
+            expires_on=self.expires_on, logger=current_app.logger,
+        )
+
+
+def upload_details(
+    category: str, note: str, mode: str, expiry: str, years: str, months: str, *, today: date
+) -> UploadDetails:
+    category = category_value(category)
+    note = note_value(note)
+    duration = None
+    if mode == "duration":
+        try:
+            duration = certificate_duration_months(months, years)
+        except ValueError as exc:
+            raise CertificateFieldError("expiry_mode", str(exc)) from exc
+        expires_on = add_months_to_date(today, duration)
+    elif mode == "none":
+        expires_on = None
+    elif mode in {"", "date"}:
+        # Äldre formulär har bara ett valfritt datum, utan separat lägesfält.
+        expires_on = expiry_value(expiry, allow_past=True)
+        if mode == "date" and expires_on is None:
+            raise CertificateFieldError("expires_on", "Välj ett utgångsdatum.")
+    else:
+        raise CertificateFieldError("expiry_mode", "Välj ett giltigt alternativ för utgångsdatum.")
+    return UploadDetails(category, note, expires_on, duration, today)
+
+
 def _upload_fingerprint(
-    file: FileStorage, category: str, note: str, expires_on: date | None
+    file: FileStorage, category: str, note: str, expires_on: date | int | None
 ) -> str:
     digest = hashlib.sha256()
     for chunk in iter(lambda: file.stream.read(64 * 1024), b""):
@@ -379,35 +425,35 @@ def _upload_fingerprint(
     )
 
 
+def store_admin_blob(conn: Connection, identity: str, blob: PdfBlob) -> int:
+    # Två intyg kan få samma namn när en bild konverteras till PDF.
+    try:
+        return store_new_pdf_blobs(identity, [blob], conn=conn)[0]
+    except pdf.DuplicatePdfFilenameError:
+        suffix = f"_{uuid4().hex}.pdf"
+        stem = blob.filename[:-4]
+        filename = stem[:pdf.EDITABLE_PDF_NAME_MAX_LENGTH - len(suffix) + 4] + suffix
+        return store_new_pdf_blobs(identity, [replace(blob, filename=filename)], conn=conn)[0]
+
+
 def save_upload_row(
     batch_id: str,
     index: int,
     target: UploadTarget,
     file: FileStorage,
-    category: str,
-    note: str,
-    expiry: str,
+    details: UploadDetails,
     admin: str,
 ) -> UploadResult:
-    category = category_value(category)
-    note = note_value(note)
-    # Tolka datum innan skanning. Ett redan sparat datum får spelas upp över ett dygnsskifte.
-    expires_on = expiry_value(expiry, allow_past=True)
     owner_key = upload_owner_key(target.personnummer)
-    fingerprint = _upload_fingerprint(file, category, note, expires_on)
+    # En relativ giltighetstid ska ge samma kvitto även efter ett dygnsskifte.
+    fingerprint = _upload_fingerprint(
+        file, details.category, details.note, details.duration or details.expires_on
+    )
     with pdf_read_connection() as conn:
         previous, _ = _prior_upload(conn, batch_id, index, owner_key, fingerprint)
     if previous is not None:
         return previous
-    expires_on = expiry_value(expiry)
-    blob = pdf.prepare_pdf_blob(
-        file,
-        [category],
-        target.personnummer,
-        note=note,
-        expires_on=expires_on,
-        logger=current_app.logger,
-    )
+    blob = details.prepare(file, target.personnummer)
     with pdf_write_transaction() as conn:
         lock_import_operation(conn, f"admin-intyg:{batch_id}")
         previous, existing_batch = _prior_upload(conn, batch_id, index, owner_key, fingerprint)
@@ -415,15 +461,7 @@ def save_upload_row(
             return previous
         lock_private_account_writes(conn, target.personnummer)
         _check_upload_target(conn, target)
-        try:
-            pdf_id = store_new_pdf_blobs(target.personnummer, [blob], conn=conn)[0]
-        except pdf.DuplicatePdfFilenameError:
-            suffix = f"_{uuid4().hex}.pdf"
-            stem = blob.filename[:-4]
-            filename = stem[:pdf.EDITABLE_PDF_NAME_MAX_LENGTH - len(suffix) + 4] + suffix
-            pdf_id = store_new_pdf_blobs(
-                target.personnummer, [replace(blob, filename=filename)], conn=conn
-            )[0]
+        pdf_id = store_admin_blob(conn, target.personnummer, blob)
         conn.execute(
             insert(receipts).values(
                 upload_id=f"{_PROTECTED_RECEIPT_PREFIX}{batch_id}{index:02d}",

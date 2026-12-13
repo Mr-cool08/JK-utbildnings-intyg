@@ -60,6 +60,7 @@ from functions.pdf_storage import DUPLICATE_PDF_FILENAME_MESSAGE
 from functions.notifications import critical_events
 from functions import security as sec
 from functions.dates import add_months_to_date as _add_months_to_date
+from functions.dates import certificate_duration_months
 from functions.requests import as_bool, get_request_ip, register_public_submission
 from functions.supervisors import (
     CompanyLinkApprovalIdentity,
@@ -206,21 +207,6 @@ def _safe_user_error(message: str, allowed: set[str], fallback: str) -> str:
     return fallback
 
 
-def _parse_duration_expiry_value(raw_value: str, field_label: str, maximum: int) -> int:
-    cleaned = (raw_value or "").strip()
-    if not cleaned:
-        return 0
-    try:
-        parsed = int(cleaned)
-    except ValueError as exc:
-        raise ValueError(f"Ange ett giltigt antal {field_label}.") from exc
-    if parsed < 0:
-        raise ValueError(f"Antal {field_label} kan inte vara mindre än 0.")
-    if parsed > maximum:
-        raise ValueError(f"Antal {field_label} får vara högst {maximum}.")
-    return parsed
-
-
 def _resolve_certificate_expiry(
     expiry_mode: str,
     expiry_date_raw: str,
@@ -250,23 +236,10 @@ def _resolve_certificate_expiry(
         return expires_on
 
     if normalized_mode in {"duration", "months", "years"}:
-        month_count = _parse_duration_expiry_value(
-            expiry_months_raw,
-            "månader",
-            1200,
+        months = certificate_duration_months(
+            expiry_months_raw, expiry_years_raw, normalized_mode
         )
-        year_count = _parse_duration_expiry_value(
-            expiry_years_raw,
-            "år",
-            100,
-        )
-        if normalized_mode == "months" and month_count == 0:
-            raise ValueError("Ange hur många månader intyget gäller.")
-        if normalized_mode == "years" and year_count == 0:
-            raise ValueError("Ange hur många år intyget gäller.")
-        if normalized_mode == "duration" and month_count == 0 and year_count == 0:
-            raise ValueError("Ange antal år, månader eller båda.")
-        return _add_months_to_date(today, month_count + (year_count * 12))
+        return _add_months_to_date(today, months)
 
     raise ValueError("Välj ett giltigt alternativ för utgångsdatum.")
 
@@ -3362,6 +3335,12 @@ def request_entity_too_large(_):  # pragma: no cover
     # Visa ett tydligt felmeddelande när uppladdningen överskrider global gräns.
     logger.warning("413 För stor uppladdning: %s", _logging_path())
     endpoint = request.endpoint or ""
+    if endpoint in {"admin_work.person_create", "admin_work.certificate_upload"}:
+        if request.accept_mimetypes.best_match(["application/json", "text/html"]) == "text/html":
+            return render_template(
+                "admin_work_error.html", message=UPLOAD_TOO_LARGE_MESSAGE,
+                destination=url_for(endpoint),
+            ), 413
     if endpoint.startswith("admin") or request.path == "/admin" or request.path.startswith(
         "/admin/"
     ):

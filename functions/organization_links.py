@@ -117,6 +117,48 @@ def _decision_result(
     return result
 
 
+class StandardAccountConflict(ValueError):
+    def __init__(self, field: str, message: str) -> None:
+        super().__init__(message)
+        self.field = field
+
+
+def insert_pending_standard_account(
+    conn: Connection,
+    *,
+    name: str,
+    email: str,
+    personnummer_hash: str,
+    orgnr: str = "",
+) -> Row[Any]:
+    # Kontrollera båda registren under samma lås som används vid kontoändringar.
+    lock_private_account_writes(conn, personnummer_hash, emails=(email,))
+    accounts = (users_table, pending_users_table)
+    for table in accounts:
+        identity = select(table.c.id).where(table.c.personnummer == personnummer_hash)
+        if conn.scalar(identity) is not None:
+            raise StandardAccountConflict(
+                "personnummer", "Det finns redan ett privatkonto med detta personnummer."
+            )
+    email_values = email_lookup_values(email)
+    for table in accounts:
+        address = func.lower(func.trim(table.c.email))
+        if conn.scalar(select(table.c.id).where(address.in_(email_values)).limit(1)) is not None:
+            raise StandardAccountConflict(
+                "email", "E-postadressen används redan för ett befintligt konto."
+            )
+    return conn.execute(
+        insert(pending_users_table)
+        .values(
+            username=name,
+            email=email,
+            personnummer=personnummer_hash,
+            orgnr_normalized=orgnr,
+        )
+        .returning(pending_users_table.c.id, pending_users_table.c.activation_generation)
+    ).one()
+
+
 def register_standard_account(
     name: str,
     email: str,
@@ -133,44 +175,22 @@ def register_standard_account(
     normalized_email = normalize_email(email)
     normalized_personnummer = normalize_personnummer(personnummer)
     normalized_orgnr = validate_orgnr(orgnr) if (orgnr or "").strip() else ""
-    email_values = email_lookup_values(normalized_email)
     personnummer_hash = hash_value(normalized_personnummer)
 
     result: dict[str, Any] = {}
 
     with get_engine().begin() as conn:
-        lock_private_account_writes(conn, personnummer_hash, emails=(normalized_email,))
-        existing_user_by_personnummer = conn.execute(
-            select(users_table.c.id).where(users_table.c.personnummer == personnummer_hash)
-        ).first()
-        existing_pending_by_personnummer = conn.execute(
-            select(pending_users_table.c.id).where(
-                pending_users_table.c.personnummer == personnummer_hash
-            )
-        ).first()
-        if existing_user_by_personnummer or existing_pending_by_personnummer:
-            raise ValueError("Det finns redan ett privatkonto med detta personnummer.")
-
-        existing_user_by_email = conn.execute(
-            select(users_table.c.id).where(users_table.c.email.in_(email_values))
-        ).first()
-        existing_pending_by_email = conn.execute(
-            select(pending_users_table.c.id).where(pending_users_table.c.email.in_(email_values))
-        ).first()
-        if existing_user_by_email or existing_pending_by_email:
-            raise ValueError("E-postadressen används redan för ett befintligt konto.")
-
+        # Serialisera även med konton som skapas samtidigt i adminpanelen.
+        if conn.dialect.name == "sqlite":
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
         try:
-            created = conn.execute(
-                insert(pending_users_table).values(
-                    username=cleaned_name,
-                    email=normalized_email,
-                    personnummer=personnummer_hash,
-                    orgnr_normalized=normalized_orgnr,
-                ).returning(
-                    pending_users_table.c.id, pending_users_table.c.activation_generation,
-                )
-            ).one()
+            created = insert_pending_standard_account(
+                conn,
+                name=cleaned_name,
+                email=normalized_email,
+                personnummer_hash=personnummer_hash,
+                orgnr=normalized_orgnr,
+            )
         except IntegrityError as exc:
             raise ValueError("Kontot kunde inte skapas just nu. Försök igen senare.") from exc
 

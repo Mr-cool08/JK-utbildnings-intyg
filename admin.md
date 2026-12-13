@@ -35,12 +35,43 @@ Läs varningen i privatkontots detaljvy innan du bekräftar att kontot ska
 raderas. Raderingen tar även bort uppgifter och intyg som hör till kontot och
 avslutar företagens åtkomst till intygen.
 
+## Skapa standardkonto
+
+1. Öppna **Konton** och välj **Skapa standardkonto**.
+2. Ange namn, personnummer och e-postadress. Kontrollera adressen noga.
+   Om personnumret eller adressen redan tillhör ett aktivt eller väntande
+   privatkonto behöver du öppna det befintliga kontot.
+3. Klicka på **Välj filer** om du vill lägga till intyg. Du kan också lämna
+   avsnittet tomt.
+4. Välj **Skapa konto och skicka aktiveringsmejl**. Kontrollera antalet
+   sparade intyg och mejlets status i bekräftelsen.
+
+Om en fil underkänns sparas varken kontot eller intygen. Rätta uppgifterna
+på den markerade raden, byt fil eller ta bort den. Med JavaScript aktiverat
+ligger resten av filerna kvar så länge du har formuläret öppet.
+
+Användaren får ett enda aktiveringsmejl, väljer lösenord via länken och
+ser alla intyg vid första inloggningen. Om mejlet inte går fram finns
+kontot och intygen kvar. Välj **Öppna Utskick** i bekräftelsen för att
+granska försöket och vid behov skicka igen. Skapa inte om kontot.
+
 ## Ladda upp intyg
 
-Välj ett befintligt privatkonto och kontrollera mottagarens namn och interna
-ID. Sätt kategori och övriga uppgifter för varje fil. Efter uppladdningen
-visas resultat per filrad. Använd samma formulär för att försöka igen med
-filer som behöver rättas.
+I båda formulären kan du markera flera filer samtidigt med **Välj filer**.
+Välj högst 20 filer i PDF, PNG eller JPG. Hela uppladdningen får vara högst
+50 MB. Bilder konverteras automatiskt till PDF.
+
+Ange en kategori under **Gemensamma uppgifter** eller välj en på varje
+filrad. Välj ingen utgångstid, ett exakt datum eller antal år och månader
+från uppladdningsdagen. Du kan ändra varje rad för sig. Anteckningen visas
+för användaren och får innehålla högst 300 tecken. Markera **Egen anteckning**
+och lämna fältet tomt om en fil ska sakna den gemensamma anteckningen.
+Med **Byt fil** eller **Ta bort** ändrar du bara den valda raden.
+
+För ett befintligt konto väljer du **Ladda upp intyg** och kontrollerar
+mottagarens namn och interna ID. Här sparas de godkända filerna även om
+andra filer underkänns. Granska resultatet och välj bara de återstående
+filerna när du försöker igen i samma formulär.
 
 ## Utskick och påminnelser
 

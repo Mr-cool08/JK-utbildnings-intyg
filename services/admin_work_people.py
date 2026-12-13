@@ -4,6 +4,7 @@ import logging
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from hmac import compare_digest
 from typing import Any, Literal, NamedTuple
 
@@ -28,6 +29,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.sql import ColumnElement
 
 from functions.admin import log_admin_action
+from functions.admin_certificate_writes import store_admin_blob
 from functions.database import (
     admin_case_notes_table,
     admin_company_link_proposals_table,
@@ -54,6 +56,8 @@ from functions.internal_activation import (
     queue_activation,
     request_pending_activation,
 )
+from functions.organization_links import StandardAccountConflict, insert_pending_standard_account
+from functions.pdf_storage import PdfBlob, pdf_write_transaction
 from functions.private_account_lock import lock_private_account_writes
 from functions.security import admin_record_version
 from functions.supervisors import (
@@ -521,6 +525,65 @@ def person_detail(status: str, person_id: int) -> dict[str, Any] | None:
         )
 
 
+def _normalized_contact_name(name: str) -> str:
+    name = name.strip()
+    if not name or len(name) > 200 or not name.isprintable():
+        raise PeopleError("Ange ett giltigt namn på högst 200 tecken.", field="name")
+    return name
+
+
+def _contact_details(name: str, email: str) -> tuple[str, str]:
+    name = _normalized_contact_name(name)
+    try:
+        return name, _normalized_contact_email(email)
+    except ValueError as exc:
+        raise PeopleError("Ange en giltig e-postadress.", field="email") from exc
+
+
+@dataclass(frozen=True, repr=False)
+class StandardAccount:
+    name: str
+    email: str
+    identity: str
+
+
+def validate_standard_account(name: str, email: str, personnummer: str) -> StandardAccount:
+    name, email = _contact_details(name, email)
+    if not query_is_personnummer(personnummer):
+        raise PeopleError("Ogiltigt personnummerformat.", field="personnummer")
+    return StandardAccount(name, email, _hash_personnummer(personnummer))
+
+
+def create_standard_account(
+    account: StandardAccount, *, blobs: list[PdfBlob], admin: int,
+) -> tuple[int, int]:
+    from functions.outbound_mail import queue_account_mail
+
+    # Filerna är redan skannade. Håll kontolåset bara medan allt sparas.
+    with pdf_write_transaction() as conn:
+        try:
+            pending = insert_pending_standard_account(
+                conn, name=account.name, email=account.email, personnummer_hash=account.identity,
+            )
+        except StandardAccountConflict as exc:
+            raise PeopleError(str(exc), field=exc.field, status=409) from exc
+        for blob in blobs:
+            store_admin_blob(conn, account.identity, blob)
+        mail_id = queue_account_mail(
+            conn, "private_activation", pending.id, request_key=pending.activation_generation,
+        )
+        log_admin_action(
+            str(admin),
+            "Skapade standardkonto",
+            f"Sparade {len(blobs)} intyg och köade ett aktiveringsmejl.",
+            conn=conn,
+            object_type="person",
+            object_id=_audit_id(conn, account.identity, create=True),
+            actor_account_id=admin,
+        )
+    return pending.id, mail_id
+
+
 def update_contact(
     status: str,
     person_id: int,
@@ -531,14 +594,7 @@ def update_contact(
     admin: int,
     personnummer: str = "",
 ) -> bool:
-    name = name.strip()
-    if not name or len(name) > 200 or not name.isprintable():
-        raise PeopleError("Ange ett giltigt namn på högst 200 tecken.", field="name")
-    try:
-        email = _normalized_contact_email(email)
-    except ValueError as exc:
-        raise PeopleError("Ange en giltig e-postadress.", field="email") from exc
-
+    name, email = _contact_details(name, email)
     try:
         with _write() as conn:
             row = _writable_account(conn, status, person_id, version)
@@ -608,9 +664,7 @@ def _normalized_contact_email(email: str) -> str:
 def update_contact_name(
     status: str, person_id: int, *, name: str, version: str, admin: int,
 ) -> bool:
-    name = name.strip()
-    if not name or len(name) > 200 or not name.isprintable():
-        raise PeopleError("Ange ett giltigt namn på högst 200 tecken.", field="name")
+    name = _normalized_contact_name(name)
     with _write() as conn:
         row = _writable_account(conn, status, person_id, version)
         if row["name"] == name:

@@ -1,0 +1,125 @@
+{% macro settings(index=none, row=none) %}
+    {% set common = index is none %}
+    {% set prefix = 'common_' if common else '' %}
+    {% set suffix = '' if common else '_' ~ index %}
+    {% set category = values.common_category if common else row.category %}
+    {% set note = values.common_note if common else row.note %}
+    {% set date = values.common_expires_on if common else row.expires_on %}
+    {% set mode = (values.common_expiry_mode if common else row.expiry_mode) or ('date' if date else 'none') %}
+    {% if not common and not (row.expiry_override or row.expiry_mode) %}{% set mode = '' %}{% endif %}
+    <div class="work-cert-fields" data-cert-settings>
+        <label class="work-cert-field">
+            Kategori
+            <select name="{{ prefix }}category{{ suffix }}">
+                <option value="">{{ 'Välj kategori' if common else 'Gemensam kategori' }}</option>
+                {% for slug, label in categories.items() %}
+                    <option value="{{ slug }}"{% if category == slug %} selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        <div class="work-cert-field">
+            <label>
+                Giltighetstid
+                <select name="{{ prefix }}expiry_mode{{ suffix }}" data-cert-mode>
+                    {% if not common %}<option value="">Gemensam giltighetstid</option>{% endif %}
+                    {% for code, label in [('none', 'Ingen utgångstid'), ('date', 'Exakt datum'), ('duration', 'Antal år och månader')] %}
+                        <option value="{{ code }}"{% if mode == code %} selected{% endif %}>{{ label }}</option>
+                    {% endfor %}
+                </select>
+            </label>
+            <label data-cert-date>
+                Utgångsdatum
+                <input type="date" name="{{ prefix }}expires_on{{ suffix }}" value="{{ date or '' }}">
+            </label>
+            <div class="work-cert-duration" data-cert-duration>
+                <label>År
+                    <input type="number" min="0" max="100" name="{{ prefix }}expiry_years{{ suffix }}"
+                           value="{{ (values.common_expiry_years if common else row.expiry_years) or '' }}">
+                </label>
+                <label>Månader
+                    <input type="number" min="0" max="1200" name="{{ prefix }}expiry_months{{ suffix }}"
+                           value="{{ (values.common_expiry_months if common else row.expiry_months) or '' }}">
+                </label>
+            </div>
+        </div>
+        <div class="work-cert-field">
+            <label>
+                Anteckning
+                <textarea name="{{ prefix }}note{{ suffix }}" rows="2" maxlength="{{ max_note_chars }}">{{ note or '' }}</textarea>
+            </label>
+            {% if not common %}
+                <label class="admin-check">
+                    <input type="checkbox" name="note_override_{{ index }}" value="1" data-cert-note-override{% if row.note_override %} checked{% endif %}>
+                    Egen anteckning
+                </label>
+            {% endif %}
+        </div>
+    </div>
+{% endmacro %}
+
+{% macro upload_row(index, row) %}
+    {% if row.status == 'saved' %}
+        <div class="work-cert-file work-cert-actions">
+            <strong>Fil {{ index + 1 }}</strong>
+            <span>{{ row.message }}</span>
+        </div>
+    {% else %}
+        <fieldset class="work-cert-file" data-cert-upload-row>
+            <legend>Fil <span data-cert-row-number>{{ (index + 1) if index is number else '' }}</span></legend>
+            <input type="hidden" name="row" value="{{ index }}">
+            <div class="work-cert-actions">
+                <strong class="work-cert-title" data-cert-filename>Välj fil på nytt</strong>
+                <label class="button secondary work-cert-picker">
+                    <span data-cert-replace>Välj fil</span>
+                    <input type="file" name="file_{{ index }}" accept=".pdf,.png,.jpg,.jpeg"
+                           class="work-cert-sr-only" aria-describedby="cert-file-status-{{ index }}">
+                </label>
+                <button type="button" class="button secondary" data-cert-remove-row hidden>Ta bort</button>
+            </div>
+            <p class="work-cert-error" data-cert-row-error role="alert" tabindex="-1"
+               id="cert-file-status-{{ index }}"{% if not row.message %} hidden{% endif %}>{{ row.message }}</p>
+            {{ settings(index, row) }}
+        </fieldset>
+    {% endif %}
+{% endmacro %}
+
+{% macro upload_fields(optional=false) %}
+    <section class="work-cert-panel" aria-labelledby="cert-files-heading">
+        <h2 id="cert-files-heading">{{ 'Intyg (valfritt)' if optional else ('Resultat per fil' if upload_rows else 'Intyg') }}</h2>
+        {% if upload_rows and not optional %}
+            <p>{{ upload_rows|selectattr('status', 'equalto', 'saved')|list|length }} av {{ upload_rows|length }} filer sparades. Välj vilka återstående filer du vill försöka med igen.</p>
+        {% endif %}
+        <p id="cert-limits">Välj en eller flera filer i PDF, PNG eller JPG. Bilder sparas som PDF. Högst {{ max_rows }} filer och {{ max_upload_mb|default(50) }} MB totalt.</p>
+        <div class="work-cert-actions">
+            <label class="button secondary work-cert-picker" data-cert-add-row hidden>
+                Välj filer
+                <input type="file" id="cert-files" class="work-cert-sr-only" multiple
+                       accept=".pdf,.png,.jpg,.jpeg" aria-describedby="cert-limits">
+            </label>
+            <span class="work-cert-status" data-cert-upload-status role="status"></span>
+        </div>
+        <p class="work-cert-error" data-cert-limit-error role="alert" tabindex="-1" hidden></p>
+        <button type="button" class="button secondary" data-cert-discard hidden>Fortsätt utan de nya filerna</button>
+        {% if not upload_rows %}
+            <noscript>
+                <input type="hidden" name="row" value="0">
+                <label>Välj fil
+                    <input type="file" name="file_0" accept=".pdf,.png,.jpg,.jpeg"{% if not optional %} required{% endif %}>
+                </label>
+                <p>Aktivera JavaScript för att välja flera filer och behålla filerna om du behöver rätta något.</p>
+            </noscript>
+        {% endif %}
+        <details class="work-cert-common" data-cert-common open>
+            <summary>Gemensamma uppgifter</summary>
+            <p>Du kan ändra uppgifterna för varje fil. Anteckningen visas för användaren och får innehålla högst {{ max_note_chars }} tecken.</p>
+            {{ settings() }}
+        </details>
+        <div class="work-cert-files" data-cert-upload-rows>
+            {% for row in upload_rows %}{{ upload_row(row.index, row) }}{% endfor %}
+        </div>
+        {% if optional or not upload_rows %}
+            <template data-cert-upload-template>{{ upload_row('__index__', {}) }}</template>
+        {% endif %}
+    </section>
+{% endmacro %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

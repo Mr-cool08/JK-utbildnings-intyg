@@ -509,6 +509,26 @@ def test_upload_rejects_token_for_different_recipient(empty_db, admin_client):
     assert _pdf_rows(empty_db) == []
 
 
+def test_upload_duration_replay_across_midnight(empty_db, admin_client, monkeypatch):
+    owner_id, _ = _insert_owner(empty_db)
+    form = {
+        **_upload_form(admin_client, owner_id=owner_id),
+        "common_expiry_mode": "duration",
+        "common_expiry_months": "1",
+        "expiry_mode_1": "none",
+    }
+    files = [(PDF_CONTENT, "forsta.pdf"), (PDF_CONTENT, "andra.pdf")]
+    monkeypatch.setattr(certificate_writes, "stockholm_today", lambda: date(2031, 1, 31))
+    assert _post_upload(admin_client, form, files * 11).status_code == 400
+    assert _pdf_rows(empty_db) == []
+    assert "2 av 2 filer sparades" in _post_upload(admin_client, form, files).text
+    monkeypatch.setattr(certificate_writes, "stockholm_today", lambda: date(2031, 2, 1))
+    assert "2 av 2 filer sparades" in _post_upload(admin_client, form, files).text
+    first, second = _pdf_rows(empty_db)
+    assert first.expires_on == date(2031, 2, 28)
+    assert second.expires_on is None
+
+
 def test_upload_obeys_request_size_limit(empty_db, admin_client, monkeypatch):
     owner_id, _owner_hash = _insert_owner(empty_db)
     form = _upload_form(admin_client, owner_id=owner_id)
@@ -517,6 +537,9 @@ def test_upload_obeys_request_size_limit(empty_db, admin_client, monkeypatch):
     response = _post_upload(admin_client, form, [(PDF_CONTENT, "for-stor.pdf")])
 
     assert response.status_code == 413
+    html = admin_client.post(UPLOAD_URL, data=form, headers={"Accept": "text/html"})
+    assert html.status_code == 413
+    assert html.mimetype == "text/html" and "50 MB" in html.text
     assert _pdf_rows(empty_db) == []
 
 

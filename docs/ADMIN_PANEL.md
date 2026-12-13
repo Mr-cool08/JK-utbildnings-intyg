@@ -11,9 +11,9 @@ använder sina befintliga gränssnitt.
   skickas i formulärkroppen.
 - **Ansökningar, Konton och Företag** samlar uppgifter, beslut och beroenden i
   detaljvyer. Administrativa åtkomständringar bekräftas och revisionsloggas.
-- **Intyg** har skyddad filvisning, redigering, valda batchåtgärder och
-  radindelade uppladdningsresultat. Verksamhetens skanning och filvalidering
-  körs även vid administrativ uppladdning.
+- **Ladda upp intyg** tar emot flera filer till ett befintligt konto.
+  Resultatet visas per fil. Godkända filer sparas direkt och ett nytt
+  försök med samma uppladdningskvitto hoppar över redan sparade rader.
 - **Utskick och påminnelser** visar försök och resultat. Bekräftat återförsök
   arbetar med det sparade verksamhetsobjektet. Påminnelseförhandsgranskningen
   använder jobbets urval utan att skicka meddelanden. Om ett raderingsbesked
@@ -26,6 +26,33 @@ använder sina befintliga gränssnitt.
 Använd de aktuella arbetsvyerna för ansökningsbeslut, intygsändringar,
 kontoåtgärder och företagskopplingar. De ersatta skrivvägarna svarar med
 HTTP 410 och hänvisar till arbetsvyn.
+
+## Standardkonton med intyg
+
+Under **Konton** öppnar **Skapa standardkonto** formuläret på
+`/admin/konton/nytt`. Båda uppladdningsvyerna stöder högst 20 filer
+och 50 MB per begäran. Gemensam kategori, anteckning och giltighetstid kan
+ändras per fil. Giltighet i år och månader räknas från uppladdningsdagen
+i Stockholm. Om dagen saknas i slutmånaden används månadens sista dag.
+
+Vid kontoskapande valideras alla rader och bilder konverteras till PDF
+före säkerhetsskanningen. Fel visas på berörd rad. Formuläret använder
+JavaScript för att behålla filerna i webbläsaren medan felet rättas.
+Servern kontrollerar personnummer och e-postadress mot aktiva och väntande
+privatkonton under samma lås som vid registrering.
+
+Det väntande kontot, alla intyg, historikposten och ett utskick av typen
+`private_activation` sparas i en enda transaktion. Först därefter görs
+ett sändningsförsök. Intygen utlöser inga egna mejl. Bekräftelsen länkar
+till kontots aktiveringsmejl under **Utskick**. Om sändningen misslyckas
+finns kontot och intygen kvar för ordinarie återförsök och lösenordsval.
+Flödet använder befintliga tabeller och kräver ingen ny migrering.
+
+Webbläsartesterna i `tests/test_admin_certificate_forms_ui.py` använder
+Playwright och Chromium. Installera dem i testmiljön med
+`python -m pip install playwright` och `python -m playwright install chromium`.
+Kör sedan `pytest tests/test_admin_certificate_forms_ui.py`. Testerna
+använder en lokal testdatabas och sparar skärmbilder i pytest-katalogen.
 
 ## Administratörskonton
 
