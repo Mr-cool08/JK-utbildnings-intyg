@@ -32,6 +32,30 @@ ALLOWED_MIMES = {"application/pdf", "image/png", "image/jpeg", "image/jpg"}
 NO_UPLOAD_FILE_ERROR = "Ingen fil vald."
 INVALID_UPLOAD_FILENAME_ERROR = "Filnamnet innehåller ogiltiga tecken."
 UNSUPPORTED_UPLOAD_FORMAT_ERROR = "Endast PDF, PNG eller JPG tillåts."
+ALLOWED_PDF_UPLOAD_ERRORS = {
+    NO_UPLOAD_FILE_ERROR,
+    INVALID_UPLOAD_FILENAME_ERROR,
+    UNSUPPORTED_UPLOAD_FORMAT_ERROR,
+    "Filen verkar inte vara en giltig PDF.",
+    "Exakt en kurskategori måste väljas.",
+    "Bilden kunde inte konverteras till PDF.",
+    "PDF:en blockerades av säkerhetsskannern.",
+}
+ALLOWED_PDF_EXPIRY_ERRORS = {
+    "Välj ett utgångsdatum.",
+    "Välj ett giltigt utgångsdatum.",
+    "Utgångsdatum kan inte vara tidigare än idag.",
+    "Ange ett giltigt antal månader.",
+    "Antal månader kan inte vara mindre än 0.",
+    "Antal månader får vara högst 1200.",
+    "Ange ett giltigt antal år.",
+    "Antal år kan inte vara mindre än 0.",
+    "Antal år får vara högst 100.",
+    "Ange hur många månader intyget gäller.",
+    "Ange hur många år intyget gäller.",
+    "Ange antal år, månader eller båda.",
+    "Välj ett giltigt alternativ för utgångsdatum.",
+}
 EDITABLE_PDF_NAME_MAX_LENGTH = 120
 LEGACY_PDF_FILENAME_PATTERN = re.compile(r"^(?P<timestamp>\d{10})_(?P<name>.+)$")
 LEGACY_PDF_TIMESTAMP_MIN = 946684800

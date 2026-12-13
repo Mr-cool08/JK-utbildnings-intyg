@@ -14,6 +14,15 @@ _CLEANUP_INTERVAL = 10 * 60
 _last_cleanup: float = 0.0
 
 
+def safe_user_error(message: str, allowed: set[str], fallback: str) -> str:
+    # Svara med programmets text även när undantaget matchar en känd text.
+    cleaned = (message or "").strip()
+    for public_message in allowed:
+        if public_message == cleaned:
+            return public_message
+    return fallback
+
+
 def _trusted_proxy_count() -> int:
     raw_value = os.getenv("TRUSTED_PROXY_COUNT")
     if raw_value is None or raw_value.strip() == "":

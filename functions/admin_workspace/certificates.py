@@ -16,18 +16,22 @@ from course_categories import COURSE_CATEGORIES
 from functions import admin_certificate_writes as writes
 from functions.pdf import service as pdf
 from functions.pdf_storage import PdfBlob, pdf_read_connection
+from functions.requests import safe_user_error
 from services import admin_certificate_queries as queries
 
 from .core import actor_id, actor_name, csrf_token, workspace
 
 
 _UPLOAD_ERROR_MESSAGES = {
-    pdf.NO_UPLOAD_FILE_ERROR,
-    pdf.INVALID_UPLOAD_FILENAME_ERROR,
-    pdf.UNSUPPORTED_UPLOAD_FORMAT_ERROR,
-    "Filen verkar inte vara en giltig PDF.",
-    "Bilden kunde inte konverteras till PDF.",
-    "PDF:en blockerades av säkerhetsskannern.",
+    *pdf.ALLOWED_PDF_UPLOAD_ERRORS,
+    *pdf.ALLOWED_PDF_EXPIRY_ERRORS,
+    "Välj en kurskategori.",
+    f"Anteckningen får vara högst {writes.MAX_NOTE_LENGTH} tecken.",
+    "Anteckningen innehåller ett ogiltigt tecken.",
+    "Välj ett befintligt privatkonto.",
+    "Mottagarens konto har ändrats. Välj mottagare på nytt.",
+    "Uppladdningen hör till en annan mottagare.",
+    "Den här raden har redan sparats med andra uppgifter.",
 }
 _ADMIN_INT_MAX = 2_147_483_647
 
@@ -111,19 +115,27 @@ def common_upload_values() -> dict[str, str]:
 
 
 class InvalidUploadForm(ValueError):
-    pass
+    TOO_MANY = f"Välj högst {writes.MAX_UPLOAD_ROWS} filer."
+    INVALID_ROWS = "Kontrollera filraderna och försök igen."
+    UNMATCHED_FILES = "Varje fil behöver en egen filrad."
+    FAILED_ROWS = "Inget har sparats. Rätta de markerade filraderna och försök igen."
+
+    def public_message(self) -> str:
+        return safe_user_error(
+            str(self), {self.TOO_MANY, self.UNMATCHED_FILES, self.FAILED_ROWS}, self.INVALID_ROWS
+        )
 
 
 def upload_rows(*, optional: bool = False) -> list[UploadRow]:
     values = request.form.getlist("row")
     allowed = {str(index): index for index in range(writes.MAX_UPLOAD_ROWS)}
     if len(values) > writes.MAX_UPLOAD_ROWS:
-        raise InvalidUploadForm(f"Välj högst {writes.MAX_UPLOAD_ROWS} filer.")
+        raise InvalidUploadForm(InvalidUploadForm.TOO_MANY)
     if set(values) - allowed.keys() or len(set(values)) != len(values):
-        raise InvalidUploadForm("Kontrollera filraderna och försök igen.")
+        raise InvalidUploadForm(InvalidUploadForm.INVALID_ROWS)
     expected = {f"file_{value}" for value in values}
     if set(request.files) - expected or any(len(files) != 1 for _, files in request.files.lists()):
-        raise InvalidUploadForm("Varje fil behöver en egen filrad.")
+        raise InvalidUploadForm(InvalidUploadForm.UNMATCHED_FILES)
     if optional and values == ["0"]:
         # Formuläret utan JavaScript har en tom valfri filrad.
         file = request.files.get("file_0")
@@ -157,11 +169,9 @@ def _process_rows(
             if not file or not file.filename:
                 raise ValueError(pdf.NO_UPLOAD_FILE_ERROR)
             process(row.index, file, row.details(values, today))
-        except (writes.CertificateConflict, writes.CertificateFieldError) as exc:
-            row.message = str(exc)
         except ValueError as exc:
-            row.message = (
-                str(exc) if str(exc) in _UPLOAD_ERROR_MESSAGES else "Filen kunde inte laddas upp."
+            row.message = safe_user_error(
+                str(exc), _UPLOAD_ERROR_MESSAGES, "Filen kunde inte laddas upp."
             )
         except Exception as exc:
             current_app.logger.error("Intygsraden kunde inte behandlas (%s).", type(exc).__name__)
@@ -276,7 +286,7 @@ def certificate_upload() -> ResponseReturnValue:
             try:
                 results = _apply_upload(target, batch, values)
             except InvalidUploadForm as exc:
-                errors["batch"] = str(exc)
+                errors["batch"] = exc.public_message()
             if not results and not errors:
                 errors["__all__"] = "Lägg till minst en fil att ladda upp."
         else:

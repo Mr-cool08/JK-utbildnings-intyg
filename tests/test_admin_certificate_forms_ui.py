@@ -107,6 +107,40 @@ def test_new_account_preserves_selected_files_and_row_errors(admin_page, empty_d
     assert [row.note for row in files] == ["Grundutbildning", "Praktiskt prov godkänt"]
 
 
+def test_account_form_recovers_from_field_error_and_unreadable_response(admin_page, empty_db):
+    page = admin_page
+    page.goto("/admin/konton/nytt")
+    page.fill("#name", "Kim Exempel")
+    page.fill("#email", "kim@example.com")
+    page.fill("#personnummer", "123")
+    picker = page.locator("#cert-files")
+    picker.set_input_files([_file("Fel.pdf"), _file("Andra.pdf")])
+    page.locator("[data-cert-remove-row]").first.click()
+    picker.set_input_files([_file("Första.pdf")])
+    assert page.locator("[data-cert-filename]").all_text_contents() == [
+        "Första.pdf", "Andra.pdf",
+    ]
+    page.select_option("[name=common_category]", COURSE_CATEGORIES[0][0])
+    submit = page.get_by_role("button", name="Skapa konto och skicka aktiveringsmejl")
+    submit.click()
+    page.locator("#personnummer-error").wait_for(state="visible")
+    assert page.get_attribute("#personnummer", "aria-invalid") == "true"
+    assert page.is_hidden("#email-error")
+    page.fill("#personnummer", "19900101-1239")
+    page.route("**/admin/konton/nytt", lambda route: route.fulfill(status=502), times=1)
+    submit.click()
+    page.get_by_text("Svaret kunde inte läsas.", exact=False).wait_for()
+    assert submit.is_enabled()
+    assert page.is_hidden("#personnummer-error")
+    assert page.locator("[data-cert-upload-row]").count() == 2
+    submit.click()
+    page.locator("[data-account-result]").wait_for(state="visible")
+    with empty_db.connect() as conn:
+        assert sorted(conn.scalars(select(user_pdfs_table.c.filename))) == [
+            "Andra.pdf", "Första.pdf",
+        ]
+
+
 def test_existing_recipient_keeps_partial_success(admin_page, empty_db, tmp_path):
     page = admin_page
     with empty_db.begin() as conn:

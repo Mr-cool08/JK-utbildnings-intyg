@@ -15,6 +15,7 @@ from admin_test_helpers import PDF_CONTENT, FormInputs, sign_in_admin
 from app import app
 from course_categories import COURSE_CATEGORIES
 from functions import admin_certificate_writes, outbound_mail
+from functions.admin_workspace import certificates
 from functions.database import (
     admin_audit_log_table,
     pending_users_table,
@@ -23,6 +24,8 @@ from functions.database import (
 )
 from functions.emails import service as email_service
 from functions.hashing import hash_value
+from functions.pdf import service as pdf
+from services import admin_work_people as people
 from services.pdf_scanner import ScanVerdict
 
 
@@ -298,6 +301,39 @@ def _assert_nothing_saved(engine, outbox):
         ):
             assert conn.scalar(select(table.c.id)) is None
     outbox.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "module, method, error, field, message",
+    [
+        (
+            certificates, "upload_rows", certificates.InvalidUploadForm("Intern testdetalj"),
+            "__all__", "Kontrollera filraderna och försök igen.",
+        ),
+        (
+            people, "validate_standard_account", people.PeopleError("Intern testdetalj", field="email"),
+            "email", "Ange en giltig e-postadress.",
+        ),
+        (
+            people, "validate_standard_account", people.PeopleError("Fel", field="Intern testdetalj"),
+            "__all__", "Kontrollera kontouppgifterna och försök igen.",
+        ),
+        (
+            pdf, "prepare_pdf_blob",
+            admin_certificate_writes.CertificateFieldError("expires_on", "Intern testdetalj"),
+            "0", "Filen kunde inte laddas upp.",
+        ),
+    ],
+)
+def test_creation_returns_only_public_errors(
+    empty_db, admin_client, outbox, monkeypatch, module, method, error, field, message,
+):
+    monkeypatch.setattr(module, method, Mock(side_effect=error))
+    result = _create(admin_client, [PDF])
+    assert result.status_code == 400
+    assert "Intern testdetalj" not in result.get_data(as_text=True)
+    assert result.json["row_errors" if field == "0" else "errors"] == {field: message}
+    _assert_nothing_saved(empty_db, outbox)
 
 
 def test_invalid_files_and_scanner_errors_are_reported_per_row(

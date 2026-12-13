@@ -65,7 +65,8 @@
     discard.addEventListener('click', updateFiles);
 
     function appendRow() {
-        const used = new Set(editableRows().map(row => row.querySelector('[name="row"]').value));
+        const active = editableRows();
+        const used = new Set(active.map(row => row.querySelector('[name="row"]').value));
         let index = 0;
         while (used.has(String(index))) index++;
         const row = template.content.firstElementChild.cloneNode(true);
@@ -77,7 +78,7 @@
         }
         row.querySelector('[data-cert-row-number]').textContent = String(index + 1);
         updateExpiry(row);
-        rows.insertBefore(row, editableRows()[index] || null);
+        rows.insertBefore(row, active.at(index) ?? null);
         return row;
     }
 
@@ -155,45 +156,51 @@
         pending.textContent = busy ? form.dataset.certPending : '';
     }
 
-    function displayErrors(errors, rowErrors) {
+    function displayErrors(errors, rowErrors = {}) {
+        const fields = new Map(Object.entries(errors));
+        const files = new Map(Object.entries(rowErrors));
         showMessage(form.querySelector('[data-account-error]'), errors.__all__);
         for (const field of form.querySelectorAll('[data-account-field]')) {
             const key = field.dataset.accountField;
-            showMessage(field, errors[key]);
-            form.elements[key].setAttribute('aria-invalid', String(Boolean(errors[key])));
+            const message = fields.get(key);
+            showMessage(field, message);
+            form.elements.namedItem(key).setAttribute('aria-invalid', String(Boolean(message)));
         }
         for (const row of editableRows()) {
             const index = row.querySelector('[name="row"]').value;
-            showMessage(row.querySelector('[data-cert-row-error]'), rowErrors[index]);
+            showMessage(row.querySelector('[data-cert-row-error]'), files.get(index));
         }
         const firstError = form.querySelector('[aria-invalid="true"], [data-cert-row-error]:not([hidden])');
         (firstError || form.querySelector('[data-account-error]')).focus();
     }
 
-    async function createAccount() {
-        try {
-            const response = await fetch(form.action, {
-                method: 'POST', body: new FormData(form), headers: {Accept: 'application/json'}
-            });
-            const data = await response.json();
-            if (response.ok && data.success) {
-                window.removeEventListener('beforeunload', warnBeforeLeaving);
-                const result = document.querySelector('[data-account-result]');
-                result.querySelector('[role="status"]').textContent = data.success;
-                if (data.mail_url) result.querySelector('[data-account-mail]').href = data.mail_url;
-                form.reset();
-                rows.replaceChildren();
-                form.remove();
-                result.hidden = false;
-                result.focus();
-                return;
-            }
+    function showAccountResult(ok, data) {
+        if (!ok || !data.success) {
             setBusy(false);
-            displayErrors(data.errors || {__all__: data.message || 'Kontot kunde inte skapas.'}, data.row_errors || {});
-        } catch {
-            setBusy(false);
-            displayErrors({__all__: 'Svaret kunde inte läsas. Kontrollera under Konton om kontot skapades innan du försöker igen.'}, {});
+            displayErrors(data.errors || {__all__: data.message || 'Kontot kunde inte skapas.'}, data.row_errors);
+            return;
         }
+        window.removeEventListener('beforeunload', warnBeforeLeaving);
+        const result = document.querySelector('[data-account-result]');
+        result.querySelector('[role="status"]').textContent = data.success;
+        if (data.mail_url) result.querySelector('[data-account-mail]').href = data.mail_url;
+        form.reset();
+        rows.replaceChildren();
+        form.remove();
+        result.hidden = false;
+        result.focus();
+    }
+
+    function createAccount() {
+        fetch(form.action, {
+            method: 'POST', body: new FormData(form), headers: {Accept: 'application/json'}
+        }).then(response => response.json().then(data => showAccountResult(response.ok, data)))
+            .catch(() => {
+                setBusy(false);
+                displayErrors({
+                    __all__: 'Svaret kunde inte läsas. Kontrollera under Konton om kontot skapades innan du försöker igen.'
+                });
+            });
     }
 
     form.addEventListener('submit', event => {

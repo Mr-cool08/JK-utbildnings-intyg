@@ -62,6 +62,7 @@ from functions import security as sec
 from functions.dates import add_months_to_date as _add_months_to_date
 from functions.dates import certificate_duration_months
 from functions.requests import as_bool, get_request_ip, register_public_submission
+from functions.requests import safe_user_error as _safe_user_error
 from functions.supervisors import (
     CompanyLinkApprovalIdentity,
     SupervisorCredential,
@@ -115,32 +116,8 @@ def _render_create_supervisor_page(error: str | None = None, invalid: bool = Fal
     return render_template("create_supervisor.html", **common)
 
 
-ALLOWED_PDF_UPLOAD_ERRORS = {
-    pdf.NO_UPLOAD_FILE_ERROR,
-    pdf.INVALID_UPLOAD_FILENAME_ERROR,
-    pdf.UNSUPPORTED_UPLOAD_FORMAT_ERROR,
-    "Filen verkar inte vara en giltig PDF.",
-    "Exakt en kurskategori måste väljas.",
-    "Bilden kunde inte konverteras till PDF.",
-    "PDF:en blockerades av säkerhetsskannern.",
-}
-ALLOWED_PDF_EXPIRY_ERRORS = {
-    "Välj ett utgångsdatum.",
-    "Välj ett giltigt utgångsdatum.",
-    "Utgångsdatum kan inte vara tidigare än idag.",
-    "Ange ett giltigt antal månader.",
-    "Antal månader kan inte vara mindre än 0.",
-    "Antal månader får vara högst 1200.",
-    "Ange ett giltigt antal år.",
-    "Antal år kan inte vara mindre än 0.",
-    "Antal år får vara högst 100.",
-    "Ange hur många månader intyget gäller.",
-    "Ange hur många år intyget gäller.",
-    "Ange antal år, månader eller båda.",
-    "Välj ett giltigt alternativ för utgångsdatum.",
-}
 ALLOWED_PDF_METADATA_UPDATE_ERRORS = {
-    *ALLOWED_PDF_EXPIRY_ERRORS,
+    *pdf.ALLOWED_PDF_EXPIRY_ERRORS,
     "Intygsnamnet kan inte vara tomt.",
     "Intygsnamnet innehåller inga tillåtna tecken.",
     f"Intygsnamnet får vara högst {pdf.EDITABLE_PDF_NAME_MAX_LENGTH} tecken.",
@@ -196,15 +173,6 @@ SUPERVISOR_SHARE_TOO_LARGE_MESSAGE = (
 class SafeUserPayloadError(ValueError):
     # Markerar valideringsfel som redan är säkra att visa direkt för användaren.
     pass
-
-
-def _safe_user_error(message: str, allowed: set[str], fallback: str) -> str:
-    # Svara med programmets text även när undantaget matchar en känd text.
-    cleaned = (message or "").strip()
-    for public_message in allowed:
-        if public_message == cleaned:
-            return public_message
-    return fallback
 
 
 def _resolve_certificate_expiry(
@@ -2311,7 +2279,7 @@ def _user_pdf_upload_error(message: str, status: int = 400) -> ResponseReturnVal
 def _pdf_upload_error_message(exc: ValueError) -> str:
     return _safe_user_error(
         str(exc),
-        ALLOWED_PDF_UPLOAD_ERRORS,
+        pdf.ALLOWED_PDF_UPLOAD_ERRORS,
         "Filen kunde inte laddas upp. Kontrollera filformatet och försök igen.",
     )
 
@@ -2389,7 +2357,7 @@ def user_upload_pdf_route() -> ResponseReturnValue:
         )
     except ValueError as exc:
         return _user_pdf_upload_error(
-            _safe_user_error(str(exc), ALLOWED_PDF_EXPIRY_ERRORS, "Ogiltigt utgångsdatum.")
+            _safe_user_error(str(exc), pdf.ALLOWED_PDF_EXPIRY_ERRORS, "Ogiltigt utgångsdatum.")
         )
 
     try:

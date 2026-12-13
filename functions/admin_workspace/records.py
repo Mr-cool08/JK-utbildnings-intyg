@@ -54,6 +54,13 @@ _PERSON_STATUSES = {
     "pending": "Väntar på aktivering",
     "missing": "Konto saknas",
 }
+_ACCOUNT_FIELD_ERRORS = {
+    (400, "name"): {"name": "Ange ett giltigt namn på högst 200 tecken."},
+    (400, "email"): {"email": "Ange en giltig e-postadress."},
+    (400, "personnummer"): {"personnummer": "Ogiltigt personnummerformat."},
+    (409, "email"): {"email": "E-postadressen används redan för ett befintligt konto."},
+    (409, "personnummer"): {"personnummer": "Det finns redan ett privatkonto med detta personnummer."},
+}
 _DELETION_NOTICE_FEEDBACK = {
     "accepted": "E-posttjänsten accepterade raderingsbeskedet.",
     "disabled": "E-postutskick är avstängda.",
@@ -387,18 +394,19 @@ def person_create() -> Any:
             )
             blobs = certificates.prepare_account_uploads(rows, values, account.identity)
             if any(row.status == "error" for row in rows):
-                raise certificates.InvalidUploadForm(
-                    "Inget har sparats. Rätta de markerade filraderna och försök igen."
-                )
+                raise certificates.InvalidUploadForm(certificates.InvalidUploadForm.FAILED_ROWS)
             pending_id, mail_id = people.create_standard_account(
                 account, blobs=blobs, admin=actor_id(),
             )
         except certificates.InvalidUploadForm as exc:
-            errors["__all__"] = str(exc)
+            errors["__all__"] = exc.public_message()
             status = 400
         except people.PeopleError as exc:
-            errors[exc.field or "__all__"] = str(exc)
             status = exc.status
+            errors.update(_ACCOUNT_FIELD_ERRORS.get(
+                (status, exc.field or ""),
+                {"__all__": "Kontrollera kontouppgifterna och försök igen."},
+            ))
         except Exception as exc:
             current_app.logger.error("Standardkontot kunde inte sparas (%s).", type(exc).__name__)
             errors["__all__"] = "Kontot kunde inte sparas. Försök igen."
