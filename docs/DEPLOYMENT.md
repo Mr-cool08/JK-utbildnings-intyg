@@ -156,6 +156,33 @@ skriptet först `sudo -n -v`. Om kontrollen misslyckas visas en varning och
 appuppdateringen fortsätter utan att köra `apt-get`. Fel när själva
 paketkommandona körs avbryter fortfarande uppdateringen.
 
+### Tester vid uppdatering i devläge
+
+Med `DEV_MODE=true` förbereder `jkupdate` (`scripts/update_app.py`) hela
+testsviten innan appens containrar stoppas. Kör kommandot som samma användare
+varje gång för att återanvända webbläsaren.
+
+- Skriptet provstartar Chromium utan grafiskt gränssnitt. Vid behov installerar
+  det Playwright i projektets virtuella Python-miljö och hämtar motsvarande
+  Chromium. På Debian och Ubuntu installerar skriptet vid behov `libatomic1`
+  och Chromiums systembibliotek när behörighet finns. Detta gäller även om
+  `ENABLE_OS_UPGRADE=false`. Om installationen kräver lösenord avbryts
+  uppdateringen och skriptet visar vilket kommando du behöver köra.
+- Docker startar en tillfällig PostgreSQL 16-server med ett slumpat lösenord
+  och en ledig port på `127.0.0.1`. Endast pytest får den tillfälliga
+  `TEST_ADMIN_POSTGRES_URL`. Du behöver inte lägga till den i `.env`.
+  Testerna skapar egna databaser och skriptet tar bort containern även vid
+  testfel. Appens databas och volymer används inte av testservern.
+- Pytest körs med `-n auto -q -rs` så att orsaken visas om ett test hoppas
+  över. Testmiljön har fortfarande `DEV_MODE=false` och SQLite som standard.
+  Det påverkar inte appens devläge.
+
+Om förberedelserna eller testerna misslyckas avbryts uppdateringen före
+omstart. Utan `DEV_MODE=true` körs det vanliga teststeget utan att starta
+en testcontainer eller installera webbläsaren.
+
+### Efter testkörningen
+
 I slutet av uppdateringen rensar skriptet stoppade containrar med samma
 Compose-projektnamn som används för `docker-compose.yml`. Använd samma
 `COMPOSE_PROJECT_NAME` vid uppdatering som när stacken startades, om du

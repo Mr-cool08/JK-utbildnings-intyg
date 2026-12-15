@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Helper script for performing an update workflow.
 
-This script is intentionally self-contained and does **not** import from
-``scripts.manage_compose``; all of the steps listed in the README have
-been implemented inline so the module can be invoked independently.
+The updater can be invoked directly or as a module.
 
 The sequence executed by :func:`main` is:
 
@@ -14,7 +12,7 @@ The sequence executed by :func:`main` is:
 5. locate virtualenv commands
 6. find Python requirements
 7. install Python requirements found in the repo tree
-8. run the test suite with pytest
+8. prepare PostgreSQL and Chromium in dev mode and run pytest
 9. pull latest images and read the Compose configuration
 10. stop main compose containers
 11. rebuild and bring up the main compose services without cache
@@ -32,15 +30,24 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import secrets
 import shlex
 import shutil
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable, List
+from tempfile import TemporaryDirectory
+from typing import Any, Iterable, Iterator, List
 
 from dotenv import load_dotenv
+
+if __package__:
+    from .dev_browser import ensure_browser
+else:
+    from dev_browser import ensure_browser
 
 COMPOSE_FILE = "docker-compose.yml"
 DEBUG_COMPOSE_FILE = "docker-compose.debug.yml"
@@ -190,6 +197,92 @@ def _build_pytest_environment(root: Path) -> dict[str, str]:
         }
     )
     return env
+
+
+def _wait_for_postgres(container: str) -> None:
+    # Under initieringen svarar en tillfällig server enbart på Unix-socket.
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        result = subprocess.run(
+            [
+                "docker", "exec", container, "pg_isready",
+                "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres",
+            ],
+            capture_output=True,
+            timeout=10,
+        )
+        if result.returncode == 0:
+            return
+        time.sleep(1)
+    raise RuntimeError("PostgreSQL för testerna blev inte redo inom 60 sekunder.")
+
+
+def _test_postgres_port(container: str) -> int:
+    result = _run(
+        ["docker", "port", container, "5432/tcp"],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    match = re.fullmatch(r"127\.0\.0\.1:(\d{1,5})", result.stdout.strip())
+    if not match or not 1 <= int(match[1]) <= 65535:
+        raise RuntimeError("Ogiltig lokal port för PostgreSQL-testservern.")
+    return int(match[1])
+
+
+@contextmanager
+def _temporary_test_postgres() -> Iterator[str]:
+    # Docker skriver id:t redan när containern skapas, även om starten avbryts.
+    password = secrets.token_hex(24)
+    with TemporaryDirectory(prefix="jk-pytest-") as directory:
+        cidfile = Path(directory) / "postgres.cid"
+        try:
+            _run(
+                [
+                    "docker", "run", "--detach", "--rm", "--cidfile", str(cidfile),
+                    "--publish", "127.0.0.1::5432", "--env", "POSTGRES_PASSWORD",
+                    "--tmpfs", "/var/lib/postgresql/data", "postgres:16",
+                ],
+                # Skicka aldrig lösenordet i kommandologgen.
+                env={**os.environ, "POSTGRES_PASSWORD": password},
+            )
+            container = cidfile.read_text(encoding="ascii").strip()
+            port = _test_postgres_port(container)
+            _wait_for_postgres(container)
+            yield f"postgresql+psycopg2://postgres:{password}@127.0.0.1:{port}/postgres"
+        finally:
+            if cidfile.is_file():
+                container = cidfile.read_text(encoding="ascii").strip()
+                if re.fullmatch(r"[a-f0-9]{64}", container):
+                    _remove_test_postgres(container)
+
+
+def _remove_test_postgres(container: str) -> None:
+    # Ett städfel får inte dölja varför uppdateringen redan avbröts.
+    failed = sys.exc_info()[0] is not None
+    try:
+        _run(["docker", "rm", "--force", container])
+    except (OSError, subprocess.CalledProcessError):
+        if not failed:
+            raise
+        print(f"Kontrollera att testcontainern {container} är borttagen.", file=sys.stderr)
+
+
+def _run_tests(root: Path, compose_env: dict[str, str]) -> None:
+    test_env = _build_pytest_environment(root)
+    if not _is_debug_environment(compose_env):
+        pytest = _build_venv_command(root, "pytest", "pytest.exe")
+        _run([*pytest, "-n", "auto", "-q"], cwd=root, env=test_env)
+        return
+
+    python = _build_venv_command(root, "python", "python.exe")[0]
+    ensure_browser(python, root)
+    with _temporary_test_postgres() as address:
+        test_env["TEST_ADMIN_POSTGRES_URL"] = address
+        _run(
+            [python, "-m", "pytest", "-n", "auto", "-q", "-rs"],
+            cwd=root,
+            env=test_env,
+        )
 
 
 def _get_expiry_reminder_cron_schedule() -> str:
@@ -344,7 +437,6 @@ def main() -> None:
     _run(["docker", "system", "df"])
 
     pip_cmd = _build_venv_command(root, "pip", "pip.exe")
-    pytest_cmd = [*_build_venv_command(root, "pytest", "pytest.exe"), "-n", "auto", "-q"]
 
     # 7. install requirements
     reqs = _find_requirements(root)
@@ -356,7 +448,7 @@ def main() -> None:
             _run([*pip_cmd, "install", "-r", str(r)], cwd=root)
 
     # 8. run pytest
-    _run([*pytest_cmd], cwd=root, env=_build_pytest_environment(root))
+    _run_tests(root, compose_env)
 
     # 8.5 pull images
     _run(_compose_command("pull", env=compose_env), cwd=root, env=compose_env)
