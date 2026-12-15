@@ -201,7 +201,12 @@ def test_legacy_standard_application_approval_sends_private_activation(admin_cli
     assert functions.get_application_request(application_id)["status"] == "approved"
     with functions.get_engine().connect() as conn:
         assert conn.scalar(select(functions.pending_users_table.c.email)) == email
+        account_id = conn.scalar(select(functions.pending_users_table.c.id))
         assert conn.execute(select(functions.pending_supervisors_table.c.id)).first() is None
+    person = admin_client.get(f"/admin/konton/pending/{account_id}")
+    assert person.status_code == 200
+    assert "Godkännande och privat aktivering" in person.get_data(as_text=True)
+    assert "Accepterat av e-postservern" in person.get_data(as_text=True)
 
 
 def test_person_view_respects_uncertain_activation_from_legacy_approval(admin_client, monkeypatch):
@@ -224,6 +229,8 @@ def test_person_view_respects_uncertain_activation_from_legacy_approval(admin_cl
     details_url = f"/admin/konton/pending/{before.account_id}"
     page = admin_client.get(details_url)
     assert page.status_code == 200
+    assert "Godkännande och privat aktivering" in page.get_data(as_text=True)
+    assert "Osäkert utfall" in page.get_data(as_text=True)
     version = re.search(r'name="version" value="([^"]+)"', page.get_data(as_text=True))
     assert version is not None
     resend = admin_client.post(details_url, data={

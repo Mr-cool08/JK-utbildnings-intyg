@@ -133,7 +133,7 @@ Ett sparat beslut gäller även om mejlet misslyckas.
 ### Hur skapar jag ett företag och skickar en aktivering?
 
 1. Sök på organisationsnumret under **Företag** så att du inte skapar en dubblett. Välj **Skapa företag**.
-2. Ange företagsnamn, organisationsnummer, fakturakontakt, fakturaadress och fakturareferens.
+2. Ange företagsnamn och organisationsnummer. Fakturakontakt, fakturaadress och fakturareferens är valfria här. De krävs när företaget självt ansöker om konto.
 3. Fyll i kontaktperson och e-postadress för inloggningen. Välj **Spara företag och inloggning**.
 4. Öppna **Företagsinloggningar** på företaget. Kontrollera adressen, bekräfta och välj **Skicka aktivering**.
 
@@ -253,8 +253,9 @@ Kontrollera om kontot redan har aktiverats innan du skickar igen.
 ### Hur skickar jag påminnelser om intyg som snart går ut?
 
 1. Öppna **Påminnelser**. I **Förhandsgranskning** ser du datumgränsen och antalet intyg och mottagare. Inget skickas när du öppnar sidan.
-2. Kontrollera antalet mottagare under **Utskick vid manuell körning**. Välj **Bekräfta manuell körning** för att skicka.
-3. Läs **Resultat av manuell körning**. Systemet kontrollerar urvalet igen innan mejlen skickas.
+2. Om du vill ändra framförhållningen anger du **Antal månader före intygets utgångsdatum** och väljer **Spara**. Då uppdateras urvalet direkt. Inga mejl skickas och månadsschemat är oförändrat.
+3. Kontrollera antalet mottagare under **Utskick vid manuell körning**. Välj **Bekräfta manuell körning** för att skicka.
+4. Läs **Resultat av manuell körning**. Systemet kontrollerar urvalet igen innan mejlen skickas.
 
 ### Varför kan jag inte starta en manuell påminnelsekörning?
 

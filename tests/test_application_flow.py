@@ -374,8 +374,19 @@ def test_foretagskonto_application_rejects_duplicate_orgnr(fresh_app_db):
         )
 
 
-def test_missing_invoice_fields_for_foretagskonto_raises(fresh_app_db):
-    with pytest.raises(ValueError):
+@pytest.mark.parametrize(("missing", "message"), [
+    ("invoice_address", "Fakturaadress krävs"),
+    ("invoice_contact", "Kontaktperson för fakturering krävs"),
+    ("invoice_reference", "Märkning för fakturering krävs"),
+])
+def test_missing_invoice_fields_for_foretagskonto_raises(fresh_app_db, missing, message):
+    invoice = {
+        "invoice_address": "Testgatan 1",
+        "invoice_contact": "Kontakt",
+        "invoice_reference": "Ref",
+    }
+    invoice[missing] = None
+    with pytest.raises(ValueError, match=message):
         functions.create_application_request(
             account_type="foretagskonto",
             name="Test",
@@ -383,9 +394,7 @@ def test_missing_invoice_fields_for_foretagskonto_raises(fresh_app_db):
             orgnr="5569668337",
             company_name="Bolaget",
             comment=None,
-            invoice_address=None,
-            invoice_contact="Kontakt",
-            invoice_reference="Ref",
+            **invoice,
         )
 
 

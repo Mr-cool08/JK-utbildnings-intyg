@@ -239,6 +239,35 @@ def test_person_activation_rejects_claimed_or_uncertain_mail(queued_account, mon
     assert attempts == ([EMAIL] if state == "osakert" else [])
 
 
+@pytest.mark.parametrize(("state", "minutes_left", "label"), [
+    ("skickar", 5, "Sändning pågår"),
+    ("skickar", -5, "Osäkert utfall"),
+    ("skickar", None, "Osäkert utfall"),
+    ("osakert", None, "Osäkert utfall"),
+])
+def test_person_and_activation_queue_show_same_delivery_status(
+    queued_account, state, minutes_left, label,
+):
+    engine, job_id = queued_account
+    storage = internal_activation.internal_activations_table
+    deadline = (
+        datetime.now(timezone.utc) + timedelta(minutes=minutes_left)
+        if minutes_left is not None else None
+    )
+    with engine.begin() as conn:
+        conn.execute(
+            update(storage).where(storage.c.id == job_id).values(state=state, claimed_until=deadline)
+        )
+
+    client = app.app.test_client()
+    sign_in_admin(client)
+    for path in (_pending_person_path(engine, job_id), "/admin/utskick/aktiveringsko"):
+        page = client.get(path)
+        assert page.status_code == 200
+        assert label in page.get_data(as_text=True)
+        assert "Inte längre aktuellt" not in page.get_data(as_text=True)
+
+
 def test_person_activation_shares_retry_cap_until_address_changes(
     queued_account, monkeypatch, email_change_mail,
 ):
@@ -485,6 +514,32 @@ def _seed_legacy_pending_account(engine):
             activation_generation=None,
         ))
         return conn.execute(select(pending)).one()
+
+
+@pytest.mark.allow_public_rate_limited
+def test_person_history_shows_only_current_generation_after_registration(
+    empty_db, ordinary_activation_mail, email_change_mail,
+):
+    admin = app.app.test_client()
+    sign_in_admin(admin)
+    account = _register_ordinary_private_account(app.app.test_client(), empty_db)
+    person_path = f"/admin/konton/pending/{account.id}"
+    assert _request_activation_from_person_detail(admin, person_path).status_code == 303
+    history = admin.get(person_path).get_data(as_text=True)
+    assert "Aktivering vid privat registrering" in history
+    assert "Aktivering av privatkonto" in history
+    assert history.count("Accepterat av e-postservern") == 2
+
+    _correct_email(
+        admin, person_path, email_change_mail, old_email=EMAIL, new_email="ny@example.com",
+    )
+    corrected = admin.get(person_path).get_data(as_text=True)
+    assert "Ingen utskickshistorik finns registrerad för kontot." in corrected
+    assert "Accepterat av e-postservern" not in corrected
+    assert _request_activation_from_person_detail(admin, person_path).status_code == 303
+    current = admin.get(person_path).get_data(as_text=True)
+    assert "Aktivering vid privat registrering" not in current
+    assert current.count("Accepterat av e-postservern") == 1
 
 
 @pytest.mark.allow_public_rate_limited

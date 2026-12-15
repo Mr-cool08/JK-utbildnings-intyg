@@ -126,6 +126,7 @@
     width: 100%;
 }
 .admin-work textarea { min-height: 5rem; resize: vertical; }
+.admin-work #reminder-months { max-width: 6rem; }
 .admin-work .checkbox, .admin-work .admin-check { align-items: start; display: flex; gap: .5em; }
 .admin-work input[type="checkbox"] { accent-color: var(--accent); margin: .3em 0; }
 .admin-work :is(.button, .btn, button) {

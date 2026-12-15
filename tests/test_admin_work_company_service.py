@@ -1,5 +1,6 @@
 import csv
 import io
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from secrets import token_urlsafe
@@ -157,6 +158,100 @@ def test_company_status_pagination_keeps_tied_rows_across_batches(
         rows, total = companies.list_companies(status="missing", sort=sort, page=page, per_page=3)
         assert total == len(expected)
         assert [row["id"] for row in rows] == expected[(page - 1) * 3 : page * 3]
+
+
+def test_company_status_hashes_only_unresolved_aliases_across_pages(empty_db, monkeypatch):
+    addresses = [f"kontakt{index}@example.test" for index in range(6)]
+    credential = token_urlsafe(32)
+    with empty_db.begin() as conn:
+        for index, address in enumerate(addresses):
+            company_id = conn.execute(companies_table.insert().values(
+                name=f"Företag {index}", orgnr=f"55696683{index:02}",
+            )).inserted_primary_key[0]
+            conn.execute(company_users_table.insert().values(
+                role="foretagskonto", company_id=company_id, name="Kontakt", email=address,
+            ))
+            conn.execute(supervisors_table.insert().values(
+                name="Kontakt", email=address, password=credential,
+            ))
+
+    hashed = []
+
+    def count_hash(address):
+        hashed.append(address)
+        return hash_value(address)
+
+    monkeypatch.setattr(companies, "_BATCH", 2)
+    monkeypatch.setattr(companies, "_status_hashes", OrderedDict())
+    monkeypatch.setattr("functions.hashing.hash_value", count_hash)
+
+    def assert_active_pages(expected):
+        names = []
+        for page in range(1, 4):
+            rows, total = companies.list_companies(status="active", page=page, per_page=2)
+            assert total == len(expected)
+            names.extend(row["name"] for row in rows)
+        assert names == expected
+
+    all_names = [f"Företag {index}" for index in range(6)]
+    assert_active_pages(all_names)
+    assert hashed == []
+
+    with empty_db.begin() as conn:
+        conn.execute(supervisors_table.update().where(
+            supervisors_table.c.email == addresses[-1]
+        ).values(email=hash_value(addresses[-1])))
+    assert_active_pages(all_names)
+    assert hashed == [addresses[-1]]
+
+    # En direktträff får inte dölja en andra inloggning i den andra tabellen.
+    with empty_db.begin() as conn:
+        conn.execute(pending_supervisors_table.insert().values(
+            name="Väntande", email=hash_value(addresses[0]),
+        ))
+    assert_active_pages(all_names[1:])
+    rows, total = companies.list_companies(status="review")
+    assert total == 1 and rows[0]["name"] == all_names[0]
+    assert hashed == [addresses[-1], addresses[0]]
+
+    with empty_db.begin() as conn:
+        conn.execute(pending_supervisors_table.update().values(
+            email=hash_value("fristående@example.test")
+        ))
+    assert_active_pages(all_names)
+    assert sorted(hashed) == sorted(addresses)
+
+
+def test_company_search_matches_swedish_case_in_names_and_email(empty_db):
+    with empty_db.begin() as conn:
+        company_id = conn.execute(companies_table.insert().values(
+            name="ÅKERÖ ÄNG", orgnr=FIRST_ORG,
+        )).inserted_primary_key[0]
+        conn.execute(company_users_table.insert().values(
+            company_id=company_id, role="foretagskonto", name="ÖRJAN ÅSÄNG",
+            email="RÄKOR@EXAMPLE.TEST",
+        ))
+    for query in ("åkerö äng", "ÅKERÖ ÄNG", "örjan åsäng", "räkor@"):
+        rows, total = companies.list_companies(q=query)
+        assert total == 1 and rows[0]["id"] == company_id
+        billing, count = companies.list_billing(q=query)
+        assert count == 1 and billing[0]["id"] == company_id
+
+
+def test_swedish_contact_search_with_hashed_pending_login(empty_db):
+    company_id = _company_without_login(empty_db)
+    with empty_db.begin() as conn:
+        conn.execute(company_users_table.insert().values(
+            company_id=company_id, role="foretagskonto", name="ÖRJAN ÅSÄNG",
+            email="kontakt@example.test",
+        ))
+        conn.execute(pending_supervisors_table.insert().values(
+            name="Kontakt", email=hash_value("kontakt@example.test"),
+        ))
+
+    rows, total = companies.list_companies(q="örjan åsäng", status="pending")
+    assert total == 1 and rows[0]["id"] == company_id
+    assert companies.list_companies(q="örjan åsäng", status="missing") == ([], 0)
 
 
 @pytest.mark.parametrize(
@@ -1009,6 +1104,36 @@ def test_update_company_contact_does_not_restore_dormant_access(company_db):
     assert audits == audit_before
     assert get_supervisor_login_details_for_orgnr(FIRST_ORG) == selected
     assert companies.get_company(company_id)["connections"] == detail["connections"]
+
+
+def test_request_decision_rejects_replaced_generation_with_unchanged_details(company_db):
+    engine, _ = company_db
+    company_id = _company(FIRST_ORG, "first@example.com")
+    _, identity = _person(engine)
+    requests = organization_link_requests_table
+    with engine.begin() as conn:
+        request_id = conn.execute(requests.insert().values(
+            orgnr_normalized=FIRST_ORG, user_personnummer=identity,
+            user_name="Testperson", user_email="person@example.com",
+        )).inserted_primary_key[0]
+    original, = companies.get_company(company_id)["requests"]
+    with engine.begin() as conn:
+        conn.execute(
+            requests.update().where(requests.c.id == request_id)
+            .values(request_generation="b" * 32, updated_at=requests.c.updated_at)
+        )
+
+    with pytest.raises(companies.CompanyError, match="Förfrågan har ändrats") as error:
+        companies.resolve_request(
+            company_id, "person", request_id, actor=ACTOR, decision="reject",
+            reason="Fel företag", request_version=original["request_version"],
+        )
+    assert error.value.status == 409
+    detail = companies.get_company(company_id)
+    current, = detail["requests"]
+    assert current["status"] == "pending"
+    assert current["request_version"] != original["request_version"]
+    assert detail["link_history"] == []
 
 
 def test_request_decision_cannot_be_overwritten_by_stale_admin_or_public_action(company_db):

@@ -52,11 +52,12 @@ from functions.hashing import _hash_personnummer, _is_valid_hash, email_lookup_v
 from functions.internal_activation import (
     ActivationResendBlocked,
     has_internal_activation,
-    internal_activations_table,
+    pending_activation_item,
     queue_activation,
     request_pending_activation,
 )
 from functions.organization_links import StandardAccountConflict, insert_pending_standard_account
+from functions.outbound_mail import person_mail_history
 from functions.pdf_storage import PdfBlob, pdf_write_transaction
 from functions.private_account_lock import lock_private_account_writes
 from functions.security import admin_record_version
@@ -469,25 +470,15 @@ def _message_rows(conn: Connection, row: RowMapping) -> list[dict[str, Any]]:
         ).mappings()
     ]
     if row["status"] == "pending":
-        activation = internal_activations_table.c
-        job = (
-            conn.execute(
-                select(activation.state, activation.attempts, activation.next_attempt_at).where(
-                    activation.pending_user_id == row["id"]
-                )
-            )
-            .mappings()
-            .one_or_none()
-        )
+        job = pending_activation_item(conn, row["id"])
         if job is not None:
-            states = {"koat": "queued", "accepterat_av_smtp": "accepted", "misslyckat": "failed"}
             messages.insert(
                 0,
                 dict(
-                    job,
                     label="Intern kontoaktivering",
-                    created_at=None,
-                    status=states.get(job["state"], "obsolete"),
+                    created_at=job.queued_at,
+                    attempts=job.attempts,
+                    status=job.status,
                 ),
             )
     return messages
@@ -522,6 +513,10 @@ def person_detail(status: str, person_id: int) -> dict[str, Any] | None:
             link_proposals=person_link_proposals(conn, person_id) if status == "active" else [],
             requests=_organization_rows(conn, identity),
             messages=_message_rows(conn, row),
+            tracked_messages=person_mail_history(
+                conn, person_id, identity, pending=status == "pending",
+                generation=row["deletion_generation"] if status == "pending" else None,
+            ) if valid_identity else [],
         )
 
 

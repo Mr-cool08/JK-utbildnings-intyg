@@ -22,6 +22,12 @@ använder sina befintliga gränssnitt.
   arbetar med det sparade verksamhetsobjektet. Påminnelseförhandsgranskningen
   använder jobbets urval utan att skicka meddelanden. Om ett raderingsbesked
   begärs kan resultatet följas i den administrativa historiken efter raderingen.
+- **Påminnelser** låter dig spara hur många månader före utgångsdatum som
+  intyg tas med. Ange ett positivt heltal. När du sparar uppdateras urvalet
+  direkt. Inga mejl skickas och månadsschemat och dublettskyddet behålls.
+  Granska det nya urvalet innan du bekräftar ett manuellt utskick.
+- **Skapa företag** låter administratören lämna fakturakontakt, fakturaadress
+  och fakturareferens tomma. I den publika företagsansökan krävs alla tre.
 - **Faktureringsunderlag** visar aktuella personkopplingar och fakturauppgifter.
   Listan, detaljvyn och CSV-exporten räknar varje person en gång per företag.
   De använder företagsvyns regler för att avgöra vilket företag en äldre
@@ -146,6 +152,18 @@ eller företagsinloggning och en utgångstid. Vid ny aktivitet flyttas
 utgångstiden fram. Kontot slutar räknas efter 15 minuter och utgångna
 poster rensas vid nästa registrerade kontoaktivitet. Översikten hämtar
 bara antalen.
+
+Migration 0036 lägger till en ärendegeneration i `organization_link_requests`.
+Nya och återöppnade förfrågningar får ett eget värde. Ett gammalt utskick kan
+därför inte knytas till en ny förfrågan som råkar få samma radnummer.
+Befintliga förfrågningar får sin identitet när ett beslut köas. Låt därför
+pågående utskick gå klart före uppgraderingen. Äldre beslutsmejl utan säker
+koppling till ett ärende finns kvar i historiken men kan inte skickas om.
+
+Migration 0037 skapar `certificate_expiry_reminder_settings`. Förhandsgranskning,
+manuella utskick och schemalagda utskick använder den sparade framförhållningen
+även efter omstart eller uppdatering. Innan första sparningen gäller
+`CERTIFICATE_EXPIRY_REMINDER_MONTHS` med sex månader som standard.
 
 Vid återgång till äldre kod behöver appen och utskicksjobben hanteras
 tillsammans. En gammal revision använder sin tidigare inloggningsmodell

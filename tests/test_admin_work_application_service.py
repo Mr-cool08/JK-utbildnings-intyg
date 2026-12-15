@@ -436,6 +436,17 @@ def test_search_escapes_wildcards_and_paginates(empty_db):
     assert [item["id"] for item in matches] == [application_id]
 
 
+def test_application_search_matches_swedish_case_in_names_and_email(empty_db):
+    application_id = _create_application()
+    with empty_db.begin() as conn:
+        conn.execute(application_requests_table.update().where(
+            application_requests_table.c.id == application_id
+        ).values(name="ÅSA ÖSTÄNG", company_name="ÖRNSKÖLD AB", email="MÅL@EXAMPLE.TEST"))
+    for query in ("åsa östäng", "ÅSA ÖSTÄNG", "örnsköld", "mål@"):
+        matches, count = applications.list_applications(query=query)
+        assert count == 1 and matches[0]["id"] == application_id
+
+
 @pytest.mark.parametrize("orgnr", ["5566778899", "556677-8899", "556677 8899", " 556677 - 8899 "])
 def test_search_accepts_common_organization_number_formats(_empty_db, orgnr):
     application_id = _create_application()

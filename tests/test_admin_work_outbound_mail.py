@@ -11,7 +11,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import OperationalError
 
 import functions
-from functions import outbound_mail
+from functions import database, outbound_mail
 from functions.database import (
     application_requests_table,
     companies_table,
@@ -570,6 +570,27 @@ def _approved_organization_link(engine, *, legacy_connection=False):
         return outbound_mail.queue_organization_link_mail(conn, request_id, approved=True)
 
 
+@pytest.mark.parametrize("engine_fixture", ["empty_db", "admin_postgres"])
+def test_link_decision_upgrade_never_retargets_legacy_jobs(request, engine_fixture):
+    engine = request.getfixturevalue(engine_fixture)
+    _, request_id = _organization_link_request(engine, approved=True)
+    versions = database.schema_migrations_table
+    with engine.begin() as conn:
+        conn.exec_driver_sql("ALTER TABLE organization_link_requests DROP COLUMN request_generation")
+        conn.execute(delete(versions).where(
+            versions.c.version == "0036_organization_request_generation",
+        ))
+        old_job = outbound_mail._insert_job(conn, "organization_link_approved", request_id, "decision")
+
+    database.run_migrations(engine)
+    assert _selected(old_job)["status"] == "obsolete"
+    with engine.begin() as conn:
+        new_job = outbound_mail.queue_organization_link_mail(conn, request_id, approved=True)
+    database.run_migrations(engine)
+    assert _selected(old_job)["recipient"] is None
+    assert _selected(new_job)["retryable"] is True
+
+
 def test_approval_mail_requires_a_relation_the_selected_portal_can_read(
     empty_db, monkeypatch,
 ):
@@ -642,6 +663,105 @@ def test_organization_link_retry_requires_confirmation_of_new_private_address(
     assert new_preflight["recipient_version"] != old_preflight["recipient_version"]
     assert _retry(job_id, new_preflight).state == "accepted"
     assert messages == ["test@example.test", "ny@example.test"]
+
+
+def test_mail_for_legacy_request_remains_valid_until_request_is_replaced(empty_db, monkeypatch):
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    sent_to = []
+
+    def send(email, _company):
+        sent_to.append(email)
+        if len(sent_to) == 1:
+            raise email_service.EmailDeliveryError("smtp_mottagare_avvisad", "avvisat")
+        return True
+
+    monkeypatch.setattr(email_service, "send_organization_link_rejected_email", send)
+    _, request_id = _organization_link_request(empty_db)
+    requests = organization_link_requests_table
+    kind = "organization_link_rejected"
+    with empty_db.begin() as conn:
+        conn.execute(
+            requests.update().where(requests.c.id == request_id)
+            .values(status="rejected", request_generation=None)
+        )
+        # Återskapa ett köat mejl med samma nyckel som före migreringen.
+        unbound = conn.execute(outbound_mail.mail_deliveries_table.insert().values(
+            kind=kind, object_id=request_id, account_binding=None, state="queued", attempts=0,
+            operation_key=hash_value(f"outbound-mail:{kind}:{request_id}:decision"),
+        )).inserted_primary_key[0]
+        old_job = outbound_mail.queue_organization_link_mail(conn, request_id, approved=False)
+        assert old_job != unbound
+        assert old_job == outbound_mail.queue_organization_link_mail(
+            conn, request_id, approved=False,
+        )
+
+    assert _selected(unbound)["status"] == "obsolete"
+    assert _selected(unbound)["recipient"] is None
+    assert not _selected(unbound)["retryable"]
+    database.run_migrations(empty_db)
+    assert outbound_mail.dispatch_mail(old_job, _url).state == "failed"
+    previous = _selected(old_job)
+    assert previous["retryable"]
+    with empty_db.begin() as conn:
+        conn.execute(
+            requests.update().where(requests.c.id == request_id)
+            .values(request_generation="b" * 32, updated_at=requests.c.updated_at)
+        )
+        new_job = outbound_mail.queue_organization_link_mail(conn, request_id, approved=False)
+    assert new_job != old_job
+    assert _retry(old_job, previous).state == "changed"
+    assert _selected(old_job)["status"] == "obsolete"
+    assert outbound_mail.dispatch_mail(new_job, _url).state == "accepted"
+    assert sent_to == ["test@example.test", "test@example.test"]
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_link_mail_follows_the_request_when_sqlite_reuses_an_id(
+    empty_db, monkeypatch, accepted,
+):
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    sent_to = []
+
+    def send(email, _company):
+        sent_to.append(email)
+        if not accepted and len(sent_to) == 1:
+            raise email_service.EmailDeliveryError("smtp_mottagare_avvisad", "avvisat")
+        return True
+
+    monkeypatch.setattr(email_service, "send_organization_link_rejected_email", send)
+    table = organization_link_requests_table
+
+    def queue(name, email):
+        with empty_db.begin() as conn:
+            conn.execute(users_table.insert().values(
+                username=name, email=email, password="testhash", personnummer=name,
+            ))
+            request_id = conn.execute(table.insert().values(
+                orgnr_normalized="5569668337", user_personnummer=name, user_name=name,
+                user_email=email, status="rejected",
+            )).inserted_primary_key[0]
+            job_id = outbound_mail.queue_organization_link_mail(conn, request_id, approved=False)
+            assert job_id == outbound_mail.queue_organization_link_mail(
+                conn, request_id, approved=False,
+            )
+        return request_id, job_id
+
+    first, old_job = queue("Anna", "anna@example.test")
+    result = outbound_mail.dispatch_mail(old_job, _url)
+    assert result.state == ("accepted" if accepted else "failed")
+    previous = _selected(old_job)
+    with empty_db.begin() as conn:
+        conn.execute(delete(table).where(table.c.id == first))
+    second, new_job = queue("Bo", "bo@example.test")
+    assert second == first
+    assert old_job != new_job
+    assert _selected(old_job)["recipient"] is None
+    if not accepted:
+        assert _retry(old_job, previous).state == "changed"
+        assert not _selected(old_job)["retryable"]
+    assert outbound_mail.dispatch_mail(new_job, _url).state == "accepted"
+    assert outbound_mail.dispatch_mail(new_job, _url).state == "accepted"
+    assert sent_to == ["anna@example.test", "bo@example.test"]
 
 
 def test_admin_organization_link_mail_requires_the_matching_approval_event(empty_db, monkeypatch):

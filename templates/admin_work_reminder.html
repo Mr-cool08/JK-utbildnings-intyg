@@ -133,6 +133,18 @@
     {% endif %}
 </section>
 
+<form class="panel" method="post" action="{{ url_for('admin_work.reminders_settings') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <h2><label for="reminder-months">Antal månader före intygets utgångsdatum</label></h2>
+    <div class="admin-actions">
+        <input id="reminder-months" name="reminder_months" type="number" min="1" step="1" required
+               value="{{ preview.reminder_months|default('') }}" aria-describedby="reminder-months-help">
+        <span>{{ 'månad' if preview.reminder_months == 1 else 'månader' }}</span>
+        <button class="button" type="submit">Spara</button>
+    </div>
+    <p id="reminder-months-help">När du sparar uppdateras förhandsgranskningen utan att några mejl skickas. Månadsschemat ändras inte.</p>
+</form>
+
 <section class="panel" aria-labelledby="reminder-preview-heading">
     <h2 id="reminder-preview-heading">Förhandsgranskning</h2>
     <p>Urvalet använder ordinarie mottagarregler, påminnelseintervall och dublettskydd.</p>

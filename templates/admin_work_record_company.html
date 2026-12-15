@@ -148,7 +148,7 @@
                         {{ field('target_company_id__move' ~ connection.id, 'Internt ID för mottagande företag', form.get('target_company_id') if submitted else '', required=true, maximum=10) }}
                         <button class="button secondary" type="submit">Granska flytt</button>
                         {% else %}
-                        {{ field('reason__' ~ action ~ connection.id, 'Motivering', form.get('reason') if submitted else '', type='textarea', required=true, maximum=1000) }}
+                        {{ field('reason__' ~ action ~ connection.id, 'Motivering', form.get('reason') if submitted else '', type='textarea', required=true, maximum=link_reason_max_length) }}
                         {{ confirm('Jag vill ta bort den här inloggningens koppling till privatkontot.') }}
                         <button class="button secondary" type="submit">Ta bort koppling</button>
                         {% endif %}
@@ -192,7 +192,7 @@
             <input type="hidden" name="target_login_id" value="{{ portal_login.id }}">
             <input type="hidden" name="target_login_version" value="{{ portal_login.version }}">
             <p>Mottagande portalinloggning <strong>{{ portal_login.name }}</strong> · ID {{ portal_login.id }}</p>
-            {{ field('reason__add', 'Motivering', form.get('reason') if submitted else '', type='textarea', required=true, maximum=1000) }}
+            {{ field('reason__add', 'Motivering', form.get('reason') if submitted else '', type='textarea', required=true, maximum=link_reason_max_length) }}
             {{ confirm('Jag vill be privatkontots innehavare godkänna kopplingen.') }}
             <button type="submit" class="button secondary">Skicka kopplingsförslag</button>
         </form>
@@ -259,7 +259,7 @@
                     {% else %}
                     <p>Kontrollera privatkontot och den portalinloggning som hör till förfrågan före godkännande.</p>
                     {% endif %}
-                    {{ field('reason__' ~ link_request.source ~ link_request.id, 'Motivering', form.get('reason') if submitted else '', type='textarea', required=true, maximum=1000) }}
+                    {{ field('reason__' ~ link_request.source ~ link_request.id, 'Motivering', form.get('reason') if submitted else '', type='textarea', required=true, maximum=link_reason_max_length) }}
                     {{ confirm('Jag har granskat förfrågan och vill spara mitt beslut.') }}
                     <div class="admin-actions">
                         {% if can_approve %}<button class="button" type="submit" name="action" value="approve">Godkänn</button>{% endif %}

@@ -1,5 +1,6 @@
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from secrets import token_urlsafe
 from threading import Barrier
 from types import ModuleType
@@ -10,9 +11,14 @@ from sqlalchemy import insert, select, update
 from admin_test_helpers import sign_in_admin
 from app import app
 from admin_test_helpers import activate_private_test_account
-from functions import database, users
+from functions import applications, database, outbound_mail, users
 from functions.hashing import hash_value
-from functions.internal_activation import internal_activations_table, queue_activation
+from functions.internal_activation import (
+    internal_activations_table,
+    list_activation_history,
+    queue_activation,
+)
+from functions.organization_links import register_standard_account
 from functions.password_resets import create_password_reset_token, reset_password_with_token
 from functions.supervisors import get_supervisor_login_details_for_orgnr, supervisor_has_access
 from services import admin_work_companies, admin_work_people as people
@@ -734,6 +740,108 @@ def test_note_updates_are_scoped_to_company(people_db):
     with engine.begin() as conn:
         assert people.delete_company_notes(conn, first) == 1
     assert people.list_notes("company", first) == []
+
+
+def test_active_person_history_ignores_reset_for_another_person_with_same_id(people_db):
+    person_id = _account(people_db)
+    users = database.users_table
+    with people_db.begin() as conn:
+        old = outbound_mail.queue_account_mail(
+            conn, "private_reset", person_id, request_key=token_urlsafe(16),
+        )
+        conn.execute(update(users).where(users.c.id == person_id).values(
+            personnummer=hash_value(OTHER_PERSONNUMMER),
+        ))
+        current = outbound_mail.queue_account_mail(
+            conn, "private_reset", person_id, request_key=token_urlsafe(16),
+        )
+    assert current != old
+    detail = people.person_detail("active", person_id)
+    assert [item["id"] for item in detail["tracked_messages"]] == [current]
+
+
+def test_person_page_distinguishes_registration_and_application_activations(people_db):
+    register_standard_account("Testperson", EMAIL, PERSONNUMMER, before_commit=lambda _: True)
+    application_id = applications.create_application_request(
+        "standard", "Annan person", NEW_EMAIL, "", None, None, personnummer=OTHER_PERSONNUMMER,
+    )
+    with people_db.begin() as conn:
+        applications.approve_application_request(application_id, "Handläggare", conn=conn)
+        outbound_mail.queue_application_mail(conn, application_id, activated_account_needed=True)
+        pending = database.pending_users_table.c
+        accounts = dict(conn.execute(select(pending.email, pending.id)).all())
+
+    # Ansökans ID och det väntande kontots ID är olika.
+    assert application_id != accounts[NEW_EMAIL]
+    client = app.test_client()
+    sign_in_admin(client)
+    registration = client.get(f"/admin/konton/pending/{accounts[EMAIL]}")
+    application = client.get(f"/admin/konton/pending/{accounts[NEW_EMAIL]}")
+    assert registration.status_code == application.status_code == 200
+    first = registration.get_data(as_text=True)
+    second = application.get_data(as_text=True)
+    assert "Aktivering vid privat registrering" in first
+    assert "Accepterat av e-postservern" in first
+    assert "Godkännande och privat aktivering" not in first
+    assert "Godkännande och privat aktivering" in second
+    assert "Väntar på sändning" in second
+    assert "Aktivering vid privat registrering" not in second
+
+
+@pytest.mark.parametrize("change_identity", [False, True])
+def test_person_history_requires_current_identity_and_generation(people_db, change_identity):
+    person_id = _account(people_db, pending=True)
+    pending = database.pending_users_table
+    with people_db.begin() as conn:
+        outbound_mail.record_registration_activation(conn, person_id, sent=True)
+        # Samma rad-ID och antingen en ny person eller en ny länkgeneration.
+        changes = (
+            {"personnummer": hash_value(OTHER_PERSONNUMMER)}
+            if change_identity else {"activation_generation": token_urlsafe(16)}
+        )
+        conn.execute(update(pending).where(pending.c.id == person_id).values(**changes))
+        current = outbound_mail.queue_account_mail(
+            conn, "private_activation", person_id, request_key=token_urlsafe(16),
+        )
+    detail = people.person_detail("pending", person_id)
+    assert [item["id"] for item in detail["tracked_messages"]] == [current]
+
+
+@pytest.mark.parametrize(
+    ("state", "minutes_left", "label"),
+    [
+        ("skickar", 5, "Sändning pågår"),
+        ("skickar", None, "Osäkert utfall"),
+        ("skickar", -5, "Osäkert utfall"),
+        ("osakert", None, "Osäkert utfall"),
+        ("misslyckat", None, "Misslyckat"),
+        ("ej_aktuellt", None, "Inte längre aktuellt"),
+    ],
+)
+def test_person_page_uses_activation_queue_status(people_db, state, minutes_left, label):
+    person_id = _account(people_db, pending=True)
+    deadline = (
+        datetime.now(timezone.utc) + timedelta(minutes=minutes_left)
+        if minutes_left is not None else None
+    )
+    with people_db.begin() as conn:
+        job_id = queue_activation(conn, person_id)
+        conn.execute(
+            update(internal_activations_table)
+            .where(internal_activations_table.c.id == job_id)
+            .values(state=state, claimed_until=deadline)
+        )
+
+    (queued,), _ = list_activation_history(pending_user_id=person_id)
+    (message,) = people.person_detail("pending", person_id)["messages"]
+    assert message["status"] == queued.status
+    client = app.test_client()
+    sign_in_admin(client)
+    response = client.get(f"/admin/konton/pending/{person_id}")
+    assert response.status_code == 200
+    body = response.get_data(as_text=True)
+    assert "Intern kontoaktivering" in body
+    assert f" · {label}</li>" in body
 
 
 def test_internal_activation_reuses_worker_and_suppresses_duplicate_request(people_db):

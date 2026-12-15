@@ -288,6 +288,13 @@ def _activation_history_item(
     )
 
 
+def pending_activation_item(conn: Connection, pending_user_id: int) -> ActivationHistoryItem | None:
+    row = conn.execute(
+        _activation_history_query().where(activation.pending_user_id == pending_user_id)
+    ).one_or_none()
+    return _activation_history_item(row, datetime.now(timezone.utc)) if row is not None else None
+
+
 def list_activation_history(
     *,
     page: int = 1,

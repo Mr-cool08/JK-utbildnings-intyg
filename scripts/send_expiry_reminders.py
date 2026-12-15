@@ -11,7 +11,7 @@ import os
 from typing import TypedDict
 
 from sqlalchemy import or_, select, update
-from sqlalchemy.engine import Row
+from sqlalchemy.engine import Connection, Row
 
 from config_loader import load_environment
 from course_categories import labels_for_slugs
@@ -27,8 +27,10 @@ from functions.reminder_tracking import (
     finish_deliveries,
     finish_expiry_reminder_run,
     load_delivery_states,
+    reminder_settings_table,
     start_expiry_reminder_run,
 )
+from functions.supervisors import company_email_reference_matches
 
 
 load_environment()
@@ -131,6 +133,7 @@ class CompanyReminderRecipient:
     id: int
     name: str
     email: str | None
+    company_id: int | None
 
 
 class SupervisorReminderGroup(TypedDict):
@@ -146,6 +149,7 @@ class ReminderRecipient:
     recipient_name: str
     resolved_email: str | None
     certificates: list[ReminderCertificate]
+    company_id: int | None = None
 
     def ready_certificates(
         self, states: dict[tuple[str, str, int], DeliveryState],
@@ -227,17 +231,24 @@ def _reminders_enabled() -> bool:
     return os.getenv("CERTIFICATE_EXPIRY_REMINDERS_ENABLED", "").strip().lower() == "true"
 
 
-def _get_reminder_months() -> int:
-    raw_value = os.getenv("CERTIFICATE_EXPIRY_REMINDER_MONTHS", "6").strip() or "6"
+def parse_reminder_months(raw_value: str) -> int:
     try:
         months = int(raw_value)
-    except ValueError as exc:
-        raise ReminderConfigurationError(
-            "CERTIFICATE_EXPIRY_REMINDER_MONTHS måste vara ett heltal."
-        ) from exc
-    if months <= 0:
-        raise ReminderConfigurationError("CERTIFICATE_EXPIRY_REMINDER_MONTHS måste vara större än 0.")
+    except ValueError:
+        months = 0
+    if not raw_value.isdecimal() or months <= 0:
+        raise ReminderConfigurationError("Ange antalet månader som ett positivt heltal.")
+    today = date.today()
+    if months > (date.max.year - today.year) * 12 + date.max.month - today.month:
+        raise ReminderConfigurationError("Antalet månader ger ett datum för långt fram i tiden.")
     return months
+
+
+def _get_reminder_months() -> int:
+    with get_engine().connect() as conn:
+        saved = conn.scalar(select(reminder_settings_table.c.reminder_months))
+    value = str(saved) if saved is not None else os.getenv("CERTIFICATE_EXPIRY_REMINDER_MONTHS", "")
+    return parse_reminder_months(value.strip() or "6")
 
 
 def _get_duplicate_guard_minutes() -> int:
@@ -762,15 +773,39 @@ def _fetch_connection_rows(personnummer_hashes: set[str]) -> list:
         return list(conn.execute(query))
 
 
-def _fetch_company_rows(supervisor_references: set[str]) -> list:
-    if not supervisor_references:
-        return []
-
-    lookup_references: set[str] = set()
+def _company_lookup_references(
+    conn: Connection, supervisor_references: set[str],
+) -> set[str]:
+    # En enskild intygskoppling kan bara innehålla den äldre hashen.
+    # Slå upp kvarvarande adresser tillsammans, oberoende av övriga intyg.
+    references: set[str] = set()
+    known_hashes: set[str] = set()
     for reference in supervisor_references:
-        lookup_references.update(_iter_reference_lookup_keys(reference))
+        aliases = _iter_reference_lookup_keys(reference)
+        references.update(aliases)
+        if len(aliases) == 2:
+            known_hashes.add(aliases[1])
+    missing = {ref for ref in references if _is_valid_hash(ref)} - known_hashes
+    if missing:
+        login = company_users_table.c
+        candidates = select(login.email).where(
+            login.role == "foretagskonto", login.email.contains("@"),
+        ).execution_options(yield_per=100)
+        with conn.execute(candidates) as rows:
+            for address in rows.scalars():
+                aliases = _iter_email_reference_values(address)
+                if len(aliases) == 2 and aliases[1] in missing:
+                    references.add(aliases[0])
+                    missing.remove(aliases[1])
+                    if not missing:
+                        break
+    return references
 
-    if not lookup_references:
+
+def _fetch_company_rows(
+    supervisor_references: set[str], *, recheck: ReminderRecipient | None = None,
+) -> list:
+    if not supervisor_references:
         return []
 
     query = (
@@ -797,13 +832,29 @@ def _fetch_company_rows(supervisor_references: set[str]) -> list:
                 company_users_table.c.company_id == companies_table.c.id,
             )
         )
-        .where(
-            company_users_table.c.role == "foretagskonto",
-            company_users_table.c.email.in_(tuple(lookup_references)),
-        )
+        .where(company_users_table.c.role == "foretagskonto")
     )
     with get_engine().connect() as conn:
-        return list(conn.execute(query))
+        if recheck is None:
+            references = _company_lookup_references(conn, supervisor_references)
+        else:
+            # Läs om den ursprungliga inloggningen och alla möjliga ägare
+            # av samma adress, även om delurvalet bara innehåller en hash.
+            references = set(_iter_email_reference_values(recheck.resolved_email))
+        matches = company_email_reference_matches(
+            conn, company_users_table.c.email, tuple(references), include_legacy_spellings=True,
+        )
+        if recheck is not None:
+            matches = or_(company_users_table.c.id == recheck.recipient_id, matches)
+
+        # Både en klartextadress och dess hash har hashen som sista nyckel.
+        # Låt aldrig radordningen avgöra vilken av flera inloggningar som får intygen.
+        by_reference: dict[str, list[Row]] = defaultdict(list)
+        for row in conn.execute(query.where(matches)):
+            keys = _iter_reference_lookup_keys(row.email)
+            if keys:
+                by_reference[keys[-1]].append(row)
+        return [rows[0] for rows in by_reference.values() if len(rows) == 1]
 
 
 def _index_company_rows(company_rows: list) -> dict[str, CompanyReminderRecipient]:
@@ -813,6 +864,7 @@ def _index_company_rows(company_rows: list) -> dict[str, CompanyReminderRecipien
             id=row.company_user_id,
             name=(row.company_name or row.name or "Företagskonto").strip() or "Företagskonto",
             email=_normalize_delivery_email(row.email),
+            company_id=row.company_id,
         )
         for reference in _iter_email_reference_values(row.email):
             indexed[reference] = base_record
@@ -922,6 +974,7 @@ def _build_reminder_selection(
     reminder_months: int,
     duplicate_guard_minutes: int,
     pdf_ids: tuple[int, ...] | None = None,
+    recheck: ReminderRecipient | None = None,
 ) -> ReminderSelection:
     duplicate_guard_window = timedelta(minutes=duplicate_guard_minutes)
     cutoff_date = _add_months_to_date(today, reminder_months)
@@ -938,12 +991,13 @@ def _build_reminder_selection(
 
     connections_by_owner: dict[str, set[str]] = defaultdict(set)
     owners_by_supervisor: dict[str, set[str]] = defaultdict(set)
-    for row in _fetch_connection_rows(set(expiring_rows_by_owner)):
-        connections_by_owner[row.user_personnummer].add(row.supervisor_email)
-        owners_by_supervisor[row.supervisor_email].add(row.user_personnummer)
+    if recheck is None or recheck.recipient_type == "supervisor":
+        for row in _fetch_connection_rows(set(expiring_rows_by_owner)):
+            connections_by_owner[row.user_personnummer].add(row.supervisor_email)
+            owners_by_supervisor[row.supervisor_email].add(row.user_personnummer)
 
     supervisor_references = set(owners_by_supervisor)
-    company_rows = _fetch_company_rows(supervisor_references)
+    company_rows = _fetch_company_rows(supervisor_references, recheck=recheck)
     indexed_company_rows = _index_company_rows(company_rows)
     company_rows_by_reference = _build_company_rows_by_reference(
         supervisor_references, company_rows,
@@ -981,11 +1035,11 @@ def _build_reminder_selection(
         seen_supervisors: set[int | str] = set()
         for reference in sorted(connections_by_owner.get(row.personnummer, ())):
             company = company_recipients[reference]
-            company_id = company.id if company else None
+            login_id = company.id if company else None
             email = company.email if company else None
             # A legacy plain-text reference and its hashed alias both identify
             # the same recipient. Consolidate them into their one account.
-            supervisor_key = company_id if email and company_id is not None else reference
+            supervisor_key = login_id if email and login_id is not None else reference
             if supervisor_key in seen_supervisors:
                 continue
             seen_supervisors.add(supervisor_key)
@@ -993,8 +1047,9 @@ def _build_reminder_selection(
             recipient = recipients.get(key)
             if recipient is None:
                 recipient = ReminderRecipient(
-                    "supervisor", company_id, reference,
+                    "supervisor", login_id, reference,
                     company.name if company else "Företagskonto", email, [],
+                    company_id=company.company_id if company else None,
                 )
                 recipients[key] = recipient
                 if email is None:
@@ -1045,6 +1100,7 @@ def _manual_confirmation(
             (
                 recipient.recipient_type,
                 recipient.recipient_id,
+                recipient.company_id,
                 recipient.resolved_email,
                 recipient.recipient_name,
                 tuple(sorted(
@@ -1110,16 +1166,17 @@ def preview_expiry_reminder_job(
     page = max(1, page)
     page_size = min(50, max(1, page_size))
     sending_enabled = not email_service.should_disable_email_sending()
+    reminder_months = _get_reminder_months()
     if not _reminders_enabled():
         return ReminderPreview(
-            False, sending_enabled, None, None, 0, 0, 0, 0, (), None, page, page_size,
+            False, sending_enabled, reminder_months, None, 0, 0, 0, 0, (), None, page, page_size,
             "Utgångspåminnelser är avstängda i driftmiljön.",
         )
 
     selection = _build_reminder_selection(
         today=today or date.today(),
         now=now or datetime.now(timezone.utc),
-        reminder_months=_get_reminder_months(),
+        reminder_months=reminder_months,
         duplicate_guard_minutes=_get_duplicate_guard_minutes(),
     )
     confirmation, block_reason, confirmation_recipients = _manual_confirmation(
@@ -1270,10 +1327,12 @@ def _recipient_is_current(
             reminder_months=selection.reminder_months,
             duplicate_guard_minutes=selection.duplicate_guard_minutes,
             pdf_ids=chunk,
+            recheck=recipient,
         )
         if not any(
             current_recipient.recipient_type == recipient.recipient_type
             and current_recipient.recipient_id == recipient.recipient_id
+            and current_recipient.company_id == recipient.company_id
             and current_recipient.resolved_email == recipient.resolved_email
             and current_recipient.recipient_name == recipient.recipient_name
             and {item.preview.id: item for item in current_recipient.certificates}

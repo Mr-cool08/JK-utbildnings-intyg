@@ -5,16 +5,25 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, Column, DateTime, Index, Integer, String, Table
+from sqlalchemy import JSON, CheckConstraint, Column, DateTime, Index, Integer, String, Table
 from sqlalchemy import insert, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.engine import RowMapping
+from sqlalchemy.engine import Connection, RowMapping
 
 from functions.database import get_engine, metadata, user_pdfs_table
 
 
 MAX_DELIVERY_ATTEMPTS = 3
+
+reminder_settings_table = Table(
+    "certificate_expiry_reminder_settings",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=False),
+    Column("reminder_months", Integer, nullable=False),
+    CheckConstraint("id = 1"),
+    CheckConstraint("reminder_months > 0"),
+)
 
 reminder_runs_table = Table(
     "certificate_expiry_reminder_runs",
@@ -65,6 +74,14 @@ reminder_deliveries_table = Table(
 class DeliveryState:
     status: str
     attempts: int
+
+
+def save_reminder_months(conn: Connection, months: int) -> None:
+    dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
+    settings = dialect_insert(reminder_settings_table).values(id=1, reminder_months=months)
+    conn.execute(settings.on_conflict_do_update(
+        index_elements=[reminder_settings_table.c.id], set_={"reminder_months": months},
+    ))
 
 
 def latest_expiry_reminder_run(*, scheduled_only: bool = False) -> RowMapping | None:

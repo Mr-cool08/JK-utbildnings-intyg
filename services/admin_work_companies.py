@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from hashlib import sha256
 from hmac import compare_digest
 from itertools import groupby, takewhile
+from threading import Lock
 from typing import Any
 
 from functions.admin_csv import csv_line
@@ -34,6 +36,7 @@ from sqlalchemy.engine import Connection, Row
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql import ColumnElement
 
+from functions import hashing
 from functions.admin import log_admin_action
 from functions.outbound_mail import sqlite_company_application_mail_running
 from functions.database import (
@@ -70,6 +73,7 @@ from functions.supervisors import (
     portal_access_references,
     remove_connection_rows,
 )
+from services.admin_certificate_queries import contains_swedish
 
 
 link_history = Table(
@@ -94,7 +98,11 @@ _INVOICE_FIELDS = {
     "invoice_contact": "Fakturakontakt",
     "invoice_reference": "Fakturareferens",
 }
+LINK_REASON_MAX_LENGTH = 500
 _BATCH = 50
+_STATUS_HASH_LIMIT = 32_768
+_status_hashes: OrderedDict[bytes, str] = OrderedDict()
+_status_hash_lock = Lock()
 _LINK_APPROVED = "Godkände kopplingsförfrågan"
 _LINK_REJECTED = "Avslog kopplingsförfrågan"
 _PROPOSAL_PENDING = "Begärde privatkontots godkännande"
@@ -162,11 +170,11 @@ def _field(
     return value
 
 
-def _company_values(data: Mapping[str, str], *, require_invoice: bool) -> dict[str, str]:
+def _company_values(data: Mapping[str, str]) -> dict[str, str]:
     return {
         "name": _field(data, "name", "Företagsnamn", length=200),
         **{
-            key: _field(data, key, label, length=500, required=require_invoice)
+            key: _field(data, key, label, length=500, required=False)
             for key, label in _INVOICE_FIELDS.items()
         },
     }
@@ -240,8 +248,79 @@ def _accounts(
     return groups[0], groups[1]
 
 
-def _login_details(conn: Connection, all_logins: list[Row[Any]]) -> list[dict[str, Any]]:
-    references = {row.id: _available_references(row.email) for row in all_logins}
+def _status_email_hash(address: str) -> str:
+    # Spara bara beräkningen, aldrig klartexten eller kontots status. En lång
+    # resultatlista kan annars tränga ut sin egen början ur den vanliga cachen.
+    inputs = (hashing.SALT, hashing._pbkdf2_iterations(), address)
+    key = sha256(repr(inputs).encode()).digest()
+    with _status_hash_lock:
+        if key in _status_hashes:
+            _status_hashes.move_to_end(key)
+            return _status_hashes[key]
+    digest = hashing.hash_value(address)
+    with _status_hash_lock:
+        _status_hashes[key] = digest
+        if len(_status_hashes) > _STATUS_HASH_LIMIT:
+            _status_hashes.popitem(last=False)
+    return digest
+
+
+def _status_aliases(conn: Connection, query: Select) -> dict[str, str]:
+    # Endast en lagrad hash i någon av kontotabellerna kan ge en extra träff.
+    active = supervisors_table.c.email
+    pending = pending_supervisors_table.c.email
+    credentials = union_all(
+        select(active).where(func.length(active) == 64),
+        select(pending).where(func.length(pending) == 64),
+    )
+    unresolved = {value for value in conn.scalars(credentials) if _is_valid_hash(value)}
+    if not unresolved:
+        return {}
+
+    # Börja med medlemskap utan direktträff. Om en hash återstår måste
+    # även direktträffar prövas, eftersom dubbla konton kräver granskning.
+    members = company_users_table.c
+    direct = or_(members.email.in_(select(active)), members.email.in_(select(pending)))
+    candidates = (
+        select(members.email)
+        .where(
+            members.role == "foretagskonto",
+            members.company_id.in_(query.with_only_columns(companies_table.c.id).order_by(None)),
+            members.email.contains("@"),
+        )
+        .order_by(direct, members.id)
+        .execution_options(yield_per=_BATCH)
+    )
+    aliases = {}
+    with conn.execute(candidates) as rows:
+        for value in rows.scalars():
+            try:
+                address = normalize_email_reference(value)
+            except ValueError:
+                continue
+            digest = _status_email_hash(address)
+            if digest in unresolved:
+                aliases[address] = digest
+                unresolved.remove(digest)
+                if not unresolved:
+                    break
+    return aliases
+
+
+def _status_references(value: str, aliases: Mapping[str, str] | None) -> tuple[str, ...]:
+    if aliases is None:
+        return _available_references(value)
+    try:
+        address = normalize_email_reference(value)
+    except ValueError:
+        return ()
+    return (address, aliases[address]) if address in aliases else (address,)
+
+
+def _login_details(
+    conn: Connection, all_logins: list[Row[Any]], aliases: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    references = {row.id: _status_references(row.email, aliases) for row in all_logins}
     active, pending = _accounts(
         conn, tuple({ref for values in references.values() for ref in values})
     )
@@ -289,10 +368,6 @@ def _company_details(row: Row[Any], logins: list[dict[str, Any]]) -> dict[str, A
     }
 
 
-def _contains(column, value: str):
-    return func.lower(column).contains(value, autoescape=True)
-
-
 def _company_sort(sort: str):
     field, descending = {
         "orgnr": (companies_table.c.orgnr, False),
@@ -306,17 +381,18 @@ def _company_sort(sort: str):
 def _company_query(q: str, sort: str):
     query = select(companies_table)
     if term := q.strip().lower()[:200]:
+        engine = get_engine()
         normalized_orgnr = term.replace("-", "").replace(" ", "")
         login_match = _login_query_for_company().where(
             or_(
-                _contains(company_users_table.c.name, term),
-                _contains(company_users_table.c.email, term),
+                contains_swedish(engine, company_users_table.c.name, term),
+                contains_swedish(engine, company_users_table.c.email, term),
             )
         )
         query = query.where(
             or_(
-                _contains(companies_table.c.name, term),
-                _contains(companies_table.c.orgnr, normalized_orgnr or term),
+                contains_swedish(engine, companies_table.c.name, term),
+                contains_swedish(engine, companies_table.c.orgnr, normalized_orgnr or term),
                 login_match.exists(),
             )
         )
@@ -341,9 +417,11 @@ def _login_query_for_company():
     )
 
 
-def _filtered_company_rows(conn: Connection, rows) -> Iterator[dict[str, Any]]:
+def _filtered_company_rows(
+    conn: Connection, rows, aliases: Mapping[str, str] | None = None,
+) -> Iterator[dict[str, Any]]:
     logins = _logins(conn, tuple(row.id for row in rows))
-    details = _login_details(conn, [login for group in logins.values() for login in group])
+    details = _login_details(conn, [login for group in logins.values() for login in group], aliases)
     by_id = {login["id"]: login for login in details}
     for row in rows:
         yield _company_details(row, [by_id[login.id] for login in logins[row.id]])
@@ -364,8 +442,7 @@ def list_companies(
         if status not in {"active", "pending", "missing", "review"}:
             rows = conn.execute(query.offset(offset).limit(limit)).all()
             return list(_filtered_company_rows(conn, rows)), _count(conn, query)
-        # Older login rows can contain a PBKDF2 reference or an address. Classify them
-        # with the same matcher in bounded batches to avoid losing older accounts.
+        aliases = _status_aliases(conn, query)
         matches = []
         total = 0
         sort_field, _ = _company_sort(sort)
@@ -373,7 +450,7 @@ def list_companies(
         boundary = None
         while True:
             batch = conn.execute(_after_position(query, sort, boundary).limit(_BATCH)).all()
-            for company in _filtered_company_rows(conn, batch):
+            for company in _filtered_company_rows(conn, batch, aliases):
                 if company["status"] == status:
                     if offset <= total < offset + limit:
                         matches.append(company)
@@ -499,7 +576,7 @@ def _touch(conn: Connection, *company_ids: int) -> None:
 
 
 def create_company(data: Mapping[str, str], *, actor: int) -> int:
-    values = _company_values(data, require_invoice=True)
+    values = _company_values(data)
     address = _email(data.get("email", ""))
     login_name = _field(data, "login_name", "Kontaktperson", length=200)
     try:
@@ -549,7 +626,7 @@ def add_login(company_id: int, data: Mapping[str, str], *, actor: int) -> int:
 
 
 def update_company(company_id: int, data: Mapping[str, str], *, actor: int, version: str) -> None:
-    values = _company_values(data, require_invoice=False)
+    values = _company_values(data)
     with _write() as conn:
         row = _lock_companies(conn, company_id)[company_id]
         _check_version(row, version, "updated_at")
@@ -1160,6 +1237,7 @@ def _request_selection(source: str):
             person.orgnr_normalized.label("request_orgnr"),
             person.user_name.label("request_name"),
             person.user_email.label("request_email"),
+            person.request_generation,
         )
     return select(
         literal(source).label("source"),
@@ -1173,6 +1251,7 @@ def _request_selection(source: str):
         literal(None).label("request_orgnr"),
         literal(None).label("request_name"),
         literal(None).label("request_email"),
+        literal(None).label("request_generation"),
     )
 
 
@@ -1180,6 +1259,7 @@ def _request_version(company_id: int, row: Row[Any], people: Sequence[Row[Any]])
     fields = (
         "source", "status", "created_at", "handled_at", "supervisor_email",
         "request_updated_at", "request_orgnr", "request_name", "request_email",
+        "request_generation",
     )
     values = (
         "request",
@@ -1399,7 +1479,7 @@ def _event(
 
 
 def _reason(text: str) -> str:
-    return _field({"reason": text}, "reason", "Motivering", length=500)
+    return _field({"reason": text}, "reason", "Motivering", length=LINK_REASON_MAX_LENGTH)
 
 
 def _connection_target(

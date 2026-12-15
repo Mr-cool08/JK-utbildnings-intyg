@@ -4,19 +4,21 @@ import logging
 import re
 from typing import Any
 
-from flask import abort, current_app, redirect, render_template, request, url_for
+from flask import abort, current_app, flash, redirect, render_template, request, url_for
 from itsdangerous import BadData, URLSafeTimedSerializer
 from sqlalchemy.exc import SQLAlchemyError
 
 from functions import internal_activation, outbound_mail
 from functions.admin import log_admin_action
+from functions.database import get_engine
 from functions.emails.service import build_app_url
-from functions.reminder_tracking import latest_expiry_reminder_run
+from functions.reminder_tracking import latest_expiry_reminder_run, save_reminder_months
 from functions.security import validate_csrf_token
 from scripts.send_expiry_reminders import (
     ReminderConfigurationError,
     ReminderJobResult,
     ReminderSelectionChanged,
+    parse_reminder_months,
     preview_expiry_reminder_job,
     run_expiry_reminder_job,
 )
@@ -371,6 +373,30 @@ def reminders():
             "admin_work_error.html", message="Åtgärden är inte längre tillgänglig."
         ), 410
     return _render_reminders()
+
+
+@workspace.post("/admin/paminnelser/installningar")
+def reminders_settings():
+    _require_post()
+    try:
+        months = parse_reminder_months(request.form.get("reminder_months", "").strip())
+    except ReminderConfigurationError as exc:
+        return _render_reminders(error=str(exc), status_code=400)
+
+    period = "1 månad" if months == 1 else f"{months} månader"
+    try:
+        with get_engine().begin() as conn:
+            save_reminder_months(conn, months)
+            log_admin_action(
+                actor_name(), "ändrade framförhållningen för utgångspåminnelser",
+                f"Framförhållningen är nu {period}.", conn=conn, object_type="utgångspåminnelse",
+            )
+    except SQLAlchemyError as exc:
+        logger.warning("Framförhållningen kunde inte sparas (%s).", type(exc).__name__)
+        return _render_reminders(error="Det gick inte att spara framförhållningen.", status_code=500)
+
+    flash(f"Framförhållningen har sparats som {period}.", "success")
+    return redirect(url_for("admin_work.reminders"))
 
 
 @workspace.post("/admin/paminnelser/kor")

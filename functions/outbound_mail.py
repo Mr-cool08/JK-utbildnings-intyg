@@ -178,23 +178,22 @@ def mask_recipient(email: str) -> str:
     return f"{local[:1]}•••@{domain[:1]}•••.{suffix}"
 
 
-def _private_activation_binding(account_id: int, identity: str, generation: str | None) -> str:
+def _person_binding(
+    table: Table, account_id: int, identity: str, generation: str | None = None,
+) -> str:
     if generation is not None:
         identity = f"{identity}:{generation}"
-    return hash_value(f"mail-account:{pending_users_table.name}:{account_id}:{identity}")
+    return hash_value(f"mail-account:{table.name}:{account_id}:{identity}")
 
 
 def _binding(account: Row, table: Table) -> str:
     if table is pending_users_table:
-        return _private_activation_binding(
-            account.id, account.personnummer, account.activation_generation,
-        )
+        return _person_binding(table, account.id, account.personnummer, account.activation_generation)
     if table is users_table:
-        identity = account.personnummer
-    else:
-        # These tables lack a durable person identity. Require a new explicit send
-        # if the account address changed since this dispatch was reserved.
-        identity = f"{_utc(account.created_at).isoformat()}:{account.email}"
+        return _person_binding(table, account.id, account.personnummer)
+    # These tables lack a durable person identity. Require a new explicit send
+    # if the account address changed since this dispatch was reserved.
+    identity = f"{_utc(account.created_at).isoformat()}:{account.email}"
     return hash_value(f"mail-account:{table.name}:{account.id}:{identity}")
 
 
@@ -214,6 +213,7 @@ def _insert_job(
     key: str,
     *,
     account: Row | None = None,
+    link_generation: str | None = None,
 ) -> int:
     operation_key = hash_value(f"outbound-mail:{kind}:{object_id}:{key}")
     upsert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
@@ -224,7 +224,9 @@ def _insert_job(
             object_id=object_id,
             operation_key=operation_key,
             account_id=account.id if account is not None else None,
-            account_binding=_binding(account, ACCOUNT_KINDS[kind]) if account is not None else None,
+            account_binding=(
+                _binding(account, ACCOUNT_KINDS[kind]) if account is not None else link_generation
+            ),
             state="queued",
             attempts=0,
         )
@@ -283,15 +285,31 @@ def queue_application_received_mail(conn: Connection, application_id: int) -> in
 
 
 def queue_organization_link_mail(conn: Connection, request_id: int, *, approved: bool) -> int:
-    kind = "organization_link_approved" if approved else "organization_link_rejected"
-    return _insert_job(conn, kind, request_id, "decision")
+    status = "approved" if approved else "rejected"
+    requests = organization_link_requests_table.c
+    # Äldre ärenden får sin generation vid beslutet. Samma beslut behåller sin nyckel.
+    generation = conn.scalar(
+        update(organization_link_requests_table)
+        .where(requests.id == request_id, requests.status == status)
+        .values(
+            request_generation=func.coalesce(requests.request_generation, uuid4().hex),
+            updated_at=requests.updated_at,
+        )
+        .returning(requests.request_generation)
+    )
+    if not generation:
+        raise ValueError("Kopplingsärendet saknar ett motsvarande beslut.")
+    return _insert_job(
+        conn, f"organization_link_{status}", request_id, f"decision:{generation}",
+        link_generation=generation,
+    )
 
 
 def retarget_failed_private_activation(
     conn: Connection, account_id: int, identity: str, old_generation: str | None, generation: str,
 ) -> None:
     # Ett definitivt uteblivet utskick kan återförsökas med den nya länken.
-    old_binding = _private_activation_binding(account_id, identity, old_generation)
+    old_binding = _person_binding(pending_users_table, account_id, identity, old_generation)
     conn.execute(
         update(mail_deliveries_table)
         .where(
@@ -301,7 +319,7 @@ def retarget_failed_private_activation(
             delivery.state.in_(("failed", "disabled")),
             delivery.attempts < MAX_ATTEMPTS,
         )
-        .values(account_binding=_private_activation_binding(account_id, identity, generation))
+        .values(account_binding=_person_binding(pending_users_table, account_id, identity, generation))
     )
 
 
@@ -471,6 +489,7 @@ def _resolve_target(conn: Connection, row: Row) -> Target:
         org_request = conn.execute(
             select(
                 requests.id,
+                requests.request_generation,
                 requests.status,
                 requests.user_email,
                 requests.user_personnummer,
@@ -479,7 +498,12 @@ def _resolve_target(conn: Connection, row: Row) -> Target:
                 requests.handled_at,
             ).where(requests.id == row.object_id)
         ).one_or_none()
-        if org_request is None or row.kind != f"organization_link_{org_request.status}":
+        if (
+            org_request is None
+            or row.kind != f"organization_link_{org_request.status}"
+            or not org_request.request_generation
+            or row.account_binding != org_request.request_generation
+        ):
             raise UnavailableTarget("object_changed")
         company = conn.execute(
             select(companies_table.c.id, companies_table.c.name).where(
@@ -862,6 +886,25 @@ def _mail_problem_filter():
 
 def mail_problem_count_query() -> Select:
     return select(func.count()).select_from(mail_deliveries_table).where(_mail_problem_filter())
+
+
+def person_mail_history(
+    conn: Connection, account_id: int, identity: str, *, pending: bool, generation: str | None,
+) -> list[dict[str, Any]]:
+    # Ansökningsmejl har ansökans id som objekt. Knyt alla utskick till samma kontogeneration.
+    table = pending_users_table if pending else users_table
+    kinds = [kind for kind, account_table in ACCOUNT_KINDS.items() if account_table is table]
+    rows = conn.execute(
+        select(mail_deliveries_table)
+        .where(
+            delivery.kind.in_(kinds),
+            delivery.account_id == account_id,
+            delivery.account_binding == _person_binding(table, account_id, identity, generation),
+        )
+        .order_by(delivery.id.desc())
+        .limit(PAGE_SIZE)
+    )
+    return [_history_item(conn, row) for row in rows]
 
 
 def list_mail_history(

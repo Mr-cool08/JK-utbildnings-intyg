@@ -13,7 +13,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 
 ## Nuvarande omfattning
 
-- Totalt antal tester: **1642**
+- Totalt antal tester: **1688**
 - Antal testfiler: **99**
 - Testerna täcker publika flöden, adminpanel, användardashboard, företagskonton, PDF-hantering, PDF-skanning, loggning, säkerhet, Docker, statussida, prestanda och drift.
 
@@ -44,25 +44,25 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - `tests/test_admin_standard_account.py` - 35 tester
 - `tests/test_admin_upload.py` - 9 tester
 - `tests/test_admin_work_activation_history.py` - 8 tester
-- `tests/test_admin_work_application_service.py` - 39 tester
+- `tests/test_admin_work_application_service.py` - 40 tester
 - `tests/test_admin_work_certificates.py` - 13 tester
 - `tests/test_admin_work_company_login_email_change.py` - 32 tester
-- `tests/test_admin_work_company_service.py` - 128 tester
+- `tests/test_admin_work_company_service.py` - 132 tester
 - `tests/test_admin_work_deletion_notice.py` - 17 tester
 - `tests/test_admin_work_legacy_company_history.py` - 2 tester
 - `tests/test_admin_work_legacy_company_logins.py` - 33 tester
 - `tests/test_admin_work_legacy_company_routes.py` - 11 tester
 - `tests/test_admin_work_link_form_identity.py` - 13 tester
-- `tests/test_admin_work_outbound_mail.py` - 35 tester
-- `tests/test_admin_work_people.py` - 35 tester
-- `tests/test_admin_work_records.py` - 8 tester
-- `tests/test_admin_work_reminder_run.py` - 19 tester
+- `tests/test_admin_work_outbound_mail.py` - 40 tester
+- `tests/test_admin_work_people.py` - 45 tester
+- `tests/test_admin_work_records.py` - 11 tester
+- `tests/test_admin_work_reminder_run.py` - 33 tester
 - `tests/test_admin_workspace_company_session.py` - 2 tester
 - `tests/test_admin_workspace_identity.py` - 9 tester
 - `tests/test_admin_workspace_operations.py` - 15 tester
 - `tests/test_app_additional.py` - 20 tester
 - `tests/test_app_coverage_boost.py` - 7 tester
-- `tests/test_application_flow.py` - 18 tester
+- `tests/test_application_flow.py` - 20 tester
 - `tests/test_backend_logic_additional.py` - 12 tester
 - `tests/test_certificate_verification.py` - 1 test
 - `tests/test_config_loader_additional.py` - 13 tester
@@ -80,14 +80,14 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - `tests/test_email_env.py` - 11 tester
 - `tests/test_email_templates.py` - 10 tester
 - `tests/test_error_notifications.py` - 1 test
-- `tests/test_expiry_reminders.py` - 17 tester
+- `tests/test_expiry_reminders.py` - 19 tester
 - `tests/test_functions_additional.py` - 17 tester
 - `tests/test_functions_extra.py` - 14 tester
 - `tests/test_functions_more.py` - 7 tester
 - `tests/test_functions_text_utils.py` - 2 tester
 - `tests/test_hash_value_deterministic.py` - 200 tester
 - `tests/test_health.py` - 1 test
-- `tests/test_internal_activation.py` - 28 tester
+- `tests/test_internal_activation.py` - 33 tester
 - `tests/test_internal_api.py` - 35 tester
 - `tests/test_legacy_company_email_compatibility.py` - 3 tester
 - `tests/test_legacy_login_deletion_history.py` - 2 tester

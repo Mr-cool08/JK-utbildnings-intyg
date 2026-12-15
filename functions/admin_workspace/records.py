@@ -33,7 +33,7 @@ from services import (
 )
 
 from . import certificates
-from .communications import public_mail_url
+from .communications import ACTIVATION_LABELS, public_mail_url
 from .core import actor_id, actor_name, csrf_token, local_admin_time, workspace
 
 
@@ -73,6 +73,7 @@ _DELETION_NOTICE_FEEDBACK = {
 }
 _APPLICATION_TYPES = {"foretagskonto": "Företag", "standard": "Äldre privatansökan"}
 _MAIL_STATUSES = {
+    **ACTIVATION_LABELS,
     "pending": "Väntar på försök",
     "queued": "Kölagt",
     "sending": "Pågående försök",
@@ -139,6 +140,7 @@ def _render(name: str, **context: Any) -> str:
         record_csrf=csrf_token(),
         mail_operation=token_urlsafe(24),
         record_time=_record_time,
+        link_reason_max_length=companies.LINK_REASON_MAX_LENGTH,
         related_url=_related_url,
         admin_section=_NAVIGATION.get(context.get("listing", name)),
         application_statuses=_APPLICATION_STATUSES,
@@ -463,11 +465,9 @@ def _person_detail(status: str, person_id: int, **context: Any) -> str:
     item = people.person_detail(status, person_id)
     if item is None:
         abort(404)
-    kind = "private_activation" if status == "pending" else "private_reset"
-    latest, _ = outbound_mail.list_mail_history(kind=kind, account_id=person_id)
     return _render(
         "person", item=item, history=_history("person", item.get("audit_id")),
-        tracked_messages=latest,
+        tracked_messages=item["tracked_messages"],
         state=_list_state("people"), **context,
     )
 
@@ -748,9 +748,12 @@ def _move_signer() -> URLSafeTimedSerializer:
     return URLSafeTimedSerializer(current_app.secret_key, salt="admin-foretagskoppling-flytt")
 
 
-def _preview_company_move(company_id: int) -> str:
-    connection_id = _form_id("connection_id")
-    target_id = _form_id("target_company_id")
+def _preview_company_move(
+    company_id: int, *, move: dict[str, Any] | None = None, **context: Any
+) -> str:
+    connection_id = move["connection_id"] if move else _form_id("connection_id")
+    target_id = move["target_company_id"] if move else _form_id("target_company_id")
+    version = move["connection_version"] if move else request.form.get("connection_version")
     people_page, requests_page = _page("people_page"), _page("requests_page")
     state = _list_state("companies")
     person = state.get("person")
@@ -763,13 +766,13 @@ def _preview_company_move(company_id: int) -> str:
     connection = next(
         (row for row in company["connections"] if row["id"] == connection_id), None
     )
-    if connection is None or connection["version"] != request.form.get("connection_version"):
+    if connection is None or connection["version"] != version:
         raise companies.CompanyError("Kopplingen har ändrats. Öppna den igen.", 409)
 
     destination = companies.get_connection_destination(target_id)
     if connection["login_id"] == destination["login_id"]:
         raise _FormError("Välj ett företag med en annan portalinloggning.")
-    confirmation = _move_signer().dumps({
+    selection = {
         "actor": actor_id(),
         "company": company_id,
         "connection_id": connection_id,
@@ -777,11 +780,18 @@ def _preview_company_move(company_id: int) -> str:
         "target_company_id": destination["company_id"],
         "target_login_id": destination["login_id"],
         "target_login_version": destination["login_version"],
-    })
+    }
+    if move is not None:
+        # Behåll tidsgräns och mottagare även när bara motiveringen behöver rättas.
+        if move != selection:
+            raise companies.CompanyError("Mottagaren har ändrats. Granska flytten på nytt.", 409)
+        confirmation = request.form["move_confirmation"]
+    else:
+        confirmation = _move_signer().dumps(selection)
     return _render(
         "company_move", item=company, connection=connection, destination=destination,
         confirmation=confirmation, state=state,
-        people_page=people_page, requests_page=requests_page,
+        people_page=people_page, requests_page=requests_page, **context,
     )
 
 
@@ -815,6 +825,25 @@ def _send_company_message(
     return _dispatch(job)
 
 
+def _submit_company_move(company_id: int) -> tuple[str, int] | None:
+    move = _confirmed_company_move(company_id)
+    try:
+        _require_confirmation()
+        companies.change_connection(
+            company_id, actor=actor_id(), operation="move",
+            reason=request.form.get("reason", ""),
+            connection_id=move["connection_id"], connection_version=move["connection_version"],
+            target_company_id=move["target_company_id"], target_login_id=move["target_login_id"],
+            target_login_version=move["target_login_version"],
+        )
+    except (companies.CompanyError, _FormError) as error:
+        if isinstance(error, companies.CompanyError) and error.field != "reason":
+            raise
+        return _preview_company_move(company_id, move=move, **_error_fields(error)), error.status
+    flash("Flyttförslaget väntar på privatkontots godkännande.", "status")
+    return None
+
+
 def _company_action(company_id: int, action: str) -> None:
     actor = actor_id()
     version = request.form.get("version", "")
@@ -844,17 +873,6 @@ def _company_action(company_id: int, action: str) -> None:
         _require_confirmation()
         companies.delete_login(company_id, _form_id("login_id"), actor=actor, version=version)
         flash("Företagsinloggningen och dess åtkomst har tagits bort.", "status")
-    elif action == "move":
-        _require_confirmation()
-        move = _confirmed_company_move(company_id)
-        companies.change_connection(
-            company_id, actor=actor, operation=action,
-            reason=request.form.get("reason", ""),
-            connection_id=move["connection_id"], connection_version=move["connection_version"],
-            target_company_id=move["target_company_id"], target_login_id=move["target_login_id"],
-            target_login_version=move["target_login_version"],
-        )
-        flash("Flyttförslaget väntar på privatkontots godkännande.", "status")
     elif action in {"add", "remove"}:
         _require_confirmation()
         companies.change_connection(
@@ -926,7 +944,12 @@ def company_detail(company_id: int) -> Any:
                 return redirect(url_for(
                     "admin_work.companies_list", **_list_state("companies"),
                 ), code=303)
-            _company_action(company_id, action)
+            if action == "move":
+                invalid_move = _submit_company_move(company_id)
+                if invalid_move:
+                    return invalid_move
+            else:
+                _company_action(company_id, action)
         except (companies.CompanyError, people.PeopleError, email_changes.EmailChangeError, _FormError) as error:
             if error.status == 404:
                 abort(404)

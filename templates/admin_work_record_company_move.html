@@ -1,5 +1,5 @@
 {% extends 'admin_work_base.html' %}
-{% from 'admin_work_record_components.html' import csrf, confirm, field %}
+{% from 'admin_work_record_components.html' import banner, csrf, confirm, field %}
 {% block title %}Granska flytt av företagsåtkomst{% endblock %}
 {% block content %}
 {% set back = url_for('admin_work.company_detail', company_id=item.id, people_page=people_page, requests_page=requests_page, _anchor='kopplingar', **state) %}
@@ -9,6 +9,7 @@
         <h1>Granska flytt av företagsåtkomst</h1>
     </div>
 </header>
+{{ banner(error|default(none), error_field|default(none)) }}
 <section class="panel" aria-labelledby="move-scope">
     <h2 id="move-scope">Kopplingen efter flytten</h2>
     <dl class="facts">
@@ -22,7 +23,7 @@
         {{ csrf(record_csrf) }}
         <input type="hidden" name="action" value="move">
         <input type="hidden" name="move_confirmation" value="{{ confirmation }}">
-        {{ field('reason', 'Motivering', type='textarea', required=true, maximum=1000) }}
+        {{ field('reason', 'Motivering', form.get('reason') if form else '', type='textarea', required=true, maximum=link_reason_max_length, invalid=error_field == 'reason') }}
         {{ confirm('Jag har granskat mottagaren och vill skicka flyttförslaget.') }}
         <div class="admin-actions">
             <button type="submit" class="button">Skicka flyttförslag</button>

@@ -204,6 +204,7 @@ organization_link_requests_table = Table(
     "organization_link_requests",
     metadata,
     Column("id", Integer, primary_key=True),
+    Column("request_generation", String(32), default=lambda: uuid4().hex),
     Column("orgnr_normalized", String, nullable=False, index=True),
     Column("user_personnummer", String, nullable=False, index=True),
     Column("user_name", String, nullable=False),
@@ -1860,6 +1861,19 @@ def _migration_0035_overview_statistics(conn: Connection) -> None:
     active_accounts_table.create(conn, checkfirst=True)
 
 
+def _migration_0036_organization_request_generation(conn: Connection) -> None:
+    # Äldre utskick saknar säker bindning när ett ärende-id har återanvänts.
+    _add_column_if_missing(
+        conn, organization_link_requests_table.name, "request_generation", "VARCHAR(32)"
+    )
+
+
+def _migration_0037_expiry_reminder_settings(conn: Connection) -> None:
+    from functions.reminder_tracking import reminder_settings_table
+
+    reminder_settings_table.create(conn, checkfirst=True)
+
+
 MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0001_companies", _migration_0001_companies),
     ("0002_remove_phone_columns", _migration_0002_remove_phone_columns),
@@ -1935,6 +1949,8 @@ MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0033_admin_company_link_proposals", _migration_0033_admin_company_link_proposals),
     ("0034_account_email_changes", _migration_0034_account_email_changes),
     ("0035_overview_statistics", _migration_0035_overview_statistics),
+    ("0036_organization_request_generation", _migration_0036_organization_request_generation),
+    ("0037_expiry_reminder_settings", _migration_0037_expiry_reminder_settings),
 ]
 
 

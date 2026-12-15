@@ -6,6 +6,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, InternalError
 
 import functions
+import functions.database as database
 import functions.organization_links as organization_links_module
 from services.admin_work_companies import create_company
 
@@ -244,6 +245,9 @@ def test_register_standard_account_sets_org_request_fields_without_db_defaults(e
             )
         )
 
+        database._migration_0036_organization_request_generation(conn)
+        database._migration_0036_organization_request_generation(conn)
+
     registration = functions.register_standard_account(
         "Status Person",
         "status.person@example.com",
@@ -262,6 +266,7 @@ def test_register_standard_account_sets_org_request_fields_without_db_defaults(e
     assert request_row is not None
     assert request_row.status == "pending"
     assert request_row.user_email == "status.person@example.com"
+    assert len(request_row.request_generation) == 32
     assert request_row.created_at is not None
     assert request_row.updated_at is not None
 
@@ -279,6 +284,7 @@ def test_register_standard_account_recovers_after_duplicate_org_request(
                 orgnr_normalized=normalized_orgnr,
                 user_personnummer=personnummer_hash,
                 user_name="Gammalt Namn",
+                request_generation="a" * 32,
                 user_email="gammal@example.com",
                 status="rejected",
                 handled_by_supervisor_email=functions.hash_value("chef@example.com"),
@@ -371,6 +377,8 @@ def test_register_standard_account_recovers_after_duplicate_org_request(
     assert len(request_rows) == 1
     assert pending_user is not None
     assert request_rows[0].user_name == "Nytt Namn"
+    assert len(request_rows[0].request_generation) == 32
+    assert request_rows[0].request_generation != "a" * 32
     assert request_rows[0].user_email == "nytt.namn@example.com"
     assert request_rows[0].status == "pending"
     assert request_rows[0].handled_by_supervisor_email is None

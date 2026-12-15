@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Callable, TypedDict
+from uuid import uuid4
 
 from sqlalchemy import Connection, func, insert, select, update
 from sqlalchemy.engine import Row
@@ -194,6 +195,8 @@ def register_standard_account(
                 "user_personnummer": personnummer_hash,
             }
             organization_request_updates = {
+                # Samma rad kan få en ny ansökan efter ett tidigare avslag.
+                "request_generation": uuid4().hex,
                 "user_name": cleaned_name,
                 "user_email": normalized_email,
                 "status": "pending",

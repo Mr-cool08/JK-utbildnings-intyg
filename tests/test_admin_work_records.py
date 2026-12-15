@@ -139,6 +139,40 @@ def test_account_search_and_name_update_keep_personal_details_private(records_db
         assert all("testperson@example.com" not in text and number not in text for text in audit_details)
 
 
+def test_invoice_fields_are_optional_only_in_admin_company_form(records_db):
+    client = app.test_client()
+    public_form = client.get("/ansok/foretagskonto").get_data(as_text=True)
+    sign_in_admin(client)
+    admin_form = client.get("/admin/foretag/nytt").get_data(as_text=True)
+
+    for key in ("invoice_address", "invoice_contact", "invoice_reference"):
+        field = re.compile(rf'<(?:input|textarea)\b[^>]*\bname="{key}"[^>]*>')
+        public = field.search(public_form)
+        admin = field.search(admin_form)
+        assert public and "required" in public.group()
+        assert admin and "required" not in admin.group()
+
+
+@pytest.mark.parametrize("invoice", [{}, {"invoice_contact": "Ekonomiavdelningen"}])
+def test_admin_can_create_company_with_incomplete_invoice_details(records_db, invoice):
+    client = app.test_client()
+    sign_in_admin(client)
+    response = client.post("/admin/foretag/nytt", data={
+        "csrf_token": "test-token", "name": "Testbolag", "orgnr": "5566778899",
+        "login_name": "Kontaktperson", "email": "kontakt@example.com",
+        **invoice,
+    })
+
+    assert response.status_code == 303
+    with records_db.connect() as conn:
+        company = conn.execute(select(companies_table)).one()
+        login = conn.execute(select(company_users_table)).one()
+    assert login.company_id == company.id
+    assert company.invoice_contact == invoice.get("invoice_contact", "")
+    assert company.invoice_address == ""
+    assert company.invoice_reference == ""
+
+
 def test_company_detail_offers_login_creation_only_without_login(records_db):
     with records_db.begin() as conn:
         company_id = conn.execute(companies_table.insert().values(
@@ -250,6 +284,33 @@ def test_company_move_confirms_current_portal_recipient(records_db, recipient_ch
     assert not supervisor_has_access(addresses[1], identity)
     move = re.search(r'name="move_confirmation"\s+value="([^"]+)"', body)
     assert move is not None
+    assert re.search(r'<textarea[^>]+name="reason"[^>]+maxlength="500"', body)
+    detail = client.get(detail_url).get_data(as_text=True)
+    limits = re.findall(r'name="reason"[^>]+maxlength="(\d+)"', detail)
+    assert limits and set(limits) == {"500"}
+    reason = "Privatkontot har bytt arbetsgivare. Överför åtkomsten till Målbolaget."
+    unconfirmed = client.post(detail_url, data={
+        "action": "move", "move_confirmation": move.group(1), "csrf_token": "test-token",
+        "reason": reason,
+    })
+    assert unconfirmed.status_code == 400
+    assert "Bekräfta åtgärden" in unconfirmed.get_data(as_text=True)
+    assert f">{reason}</textarea>" in unconfirmed.get_data(as_text=True)
+
+    long_reason = "å" * 501
+    rejected = client.post(detail_url, data={
+        "action": "move", "move_confirmation": move.group(1), "csrf_token": "test-token",
+        "confirm": "yes", "reason": long_reason,
+    })
+    assert rejected.status_code == 400
+    correction = rejected.get_data(as_text=True)
+    assert "Motivering får innehålla högst 500 tecken." in correction
+    assert 'aria-invalid="true"' in correction
+    assert f'aria-describedby="record-error">{long_reason}</textarea>' in correction
+    assert f'name="move_confirmation" value="{move.group(1)}"' in correction
+    assert "Målbolaget" in correction
+    assert supervisor_has_access(addresses[0], identity)
+    assert not supervisor_has_access(addresses[1], identity)
 
     if recipient_changes:
         login = admin_work_companies.get_company(target_id)["logins"][0]
@@ -259,7 +320,7 @@ def test_company_move_confirms_current_portal_recipient(records_db, recipient_ch
         )
     saved = client.post(detail_url, data={
         "action": "move", "move_confirmation": move.group(1), "csrf_token": "test-token",
-        "confirm": "yes", "reason": "En verifierad rättning",
+        "confirm": "yes", "reason": "å" * 500,
     })
 
     assert saved.status_code == (409 if recipient_changes else 303)
