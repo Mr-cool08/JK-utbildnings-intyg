@@ -11,6 +11,7 @@ from email import policy
 from email.message import EmailMessage
 from email.utils import format_datetime, make_msgid
 from html import escape
+from pathlib import Path
 from smtplib import (
     SMTP,
     SMTPAuthenticationError,
@@ -26,6 +27,8 @@ from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
 
 from flask import has_request_context, request
+from jinja2 import Environment, FileSystemLoader, StrictUndefined
+from markupsafe import Markup
 
 from config_loader import is_dev_mode, load_environment
 from functions.database import debug_directory
@@ -40,6 +43,13 @@ load_environment()
 
 SUPPORT_EMAIL = "support@utbildningsintyg.se"
 SMTP_CONNECT_MAX_ATTEMPTS = 3
+
+# Bakgrundsjobb skickar också mejl och har ingen Flask-kontext.
+_MAIL_TEMPLATES = Environment(
+    loader=FileSystemLoader(Path(__file__).with_name("templates")),
+    autoescape=True,
+    undefined=StrictUndefined,
+)
 
 
 @dataclass(frozen=True)
@@ -352,55 +362,17 @@ def format_email_html(
         "Svara inte på detta e-postmeddelande."
     ),
 ) -> str:
-    """Wrap HTML content in a shared, styled email layout."""
-    safe_title = escape(title)
-    safe_footer = escape(footer_text)
-    return f"""
-        <html>
-            <body style='margin:0;padding:0;background-color:#f4f7fb;'>
-                <table role='presentation' cellpadding='0' cellspacing='0' width='100%' style='background-color:#f4f7fb;padding:24px 0;'>
-                    <tr>
-                        <td align='center'>
-                            <table role='presentation' cellpadding='0' cellspacing='0' width='600' style='width:600px;max-width:100%;background-color:#ffffff;border-radius:12px;overflow:hidden;box-shadow:0 6px 18px rgba(15,23,42,0.08);'>
-                                <tr>
-                                    <td style='background-color:{accent_color};padding:24px 32px;'>
-                                        <h1 style='margin:0;font-family:Arial,sans-serif;font-size:22px;line-height:1.3;color:#ffffff;'>{safe_title}</h1>
-                                    </td>
-                                </tr>
-                                <tr>
-                                    <td style='padding:28px 32px;font-family:Arial,sans-serif;color:#1f2937;font-size:15px;line-height:1.6;'>
-                                        {content_html}
-                                    </td>
-                                </tr>
-                                <tr>
-                                    <td style='padding:20px 32px;background-color:#f8fafc;border-top:1px solid #e2e8f0;font-family:Arial,sans-serif;font-size:12px;color:#64748b;text-align:center;'>
-                                        {safe_footer}
-                                    </td>
-                                </tr>
-                            </table>
-                        </td>
-                    </tr>
-                </table>
-            </body>
-        </html>
-    """
+    """Rama in ett färdigrenderat HTML-fragment med rubrik och sidfot i klartext."""
+    return _MAIL_TEMPLATES.get_template("layout.html").render(
+        title=title,
+        content_html=Markup(content_html),
+        accent_color=accent_color,
+        footer_text=footer_text,
+    )
 
 
 def _render_action_button(url: str, label: str) -> str:
-    safe_url = escape(url, quote=True)
-    safe_label = escape(label)
-    return (
-        "<table role='presentation' cellspacing='0' cellpadding='0' style='margin:16px 0 8px;'>"
-        "<tr>"
-        "<td align='center' style='border-radius:6px;' bgcolor='#0f766e'>"
-        f"<a href='{safe_url}' "
-        "style='display:inline-block;padding:12px 20px;font-family:Arial,sans-serif;"
-        "font-size:15px;color:#ffffff;text-decoration:none;font-weight:bold;'>"
-        f"{safe_label}</a>"
-        "</td>"
-        "</tr>"
-        "</table>"
-    )
+    return _MAIL_TEMPLATES.get_template("action_button.html").render(url=url, label=label)
 
 
 def _debug_origin() -> str:
@@ -730,7 +702,7 @@ def new_application_email_to_support(account_type: str) -> bool:
     subject = f"Ny ansökan om konto för {account_type}"
     content = (
         "<p>Hej supportteamet,</p>"
-        f"<p>En ny ansökan har inkommit för {account_type}.</p>"
+        f"<p>En ny ansökan har inkommit för {escape(account_type)}.</p>"
         "<p>Vänligen granska ansökan i adminpanelen och vidta nödvändiga åtgärder.</p>"
         "<p>Vänliga hälsningar<br>utbildningsintyg.se</p>"
     )

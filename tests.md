@@ -13,7 +13,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 
 ## Nuvarande omfattning
 
-- Totalt antal tester: **1639**
+- Totalt antal tester: **1641**
 - Antal testfiler: **99**
 - Testerna täcker publika flöden, adminpanel, användardashboard, företagskonton, PDF-hantering, PDF-skanning, loggning, säkerhet, Docker, statussida, prestanda och drift.
 
@@ -78,7 +78,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - `tests/test_docker_files.py` - 27 tester
 - `tests/test_e2e_flows.py` - 11 tester
 - `tests/test_email_env.py` - 11 tester
-- `tests/test_email_templates.py` - 7 tester
+- `tests/test_email_templates.py` - 9 tester
 - `tests/test_error_notifications.py` - 1 test
 - `tests/test_expiry_reminders.py` - 17 tester
 - `tests/test_functions_additional.py` - 17 tester

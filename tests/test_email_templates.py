@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+from html import unescape
+
 from functions.emails import service as email_service
 
 
@@ -16,6 +19,37 @@ def _capture_send_email(monkeypatch):
 
     monkeypatch.setattr(email_service, "send_email", _fake_send_email)
     return captured
+
+
+def test_email_layout_preserves_html_and_escapes_text_and_button_url_once():
+    url = "https://example.test/intyg?namn=O'Neil&kurs=\"HLR\""
+    button = email_service._render_action_button(url, "Öppna & läs <intyget>")
+    paragraph = "<p>Hej <strong>Åsa &amp; Örjan</strong>!</p>"
+    body = email_service.format_email_html(
+        "Intyg & kurser <Väst>",
+        paragraph + button,
+        footer_text="Frågor & svar <Göteborg>",
+    )
+
+    assert paragraph in body
+    assert "Intyg &amp; kurser &lt;Väst&gt;" in body
+    assert "Öppna &amp; läs &lt;intyget&gt;" in body
+    assert "Frågor &amp; svar &lt;Göteborg&gt;" in body
+    href = re.search(r"""<a\b[^>]*\bhref=['"]([^'"]+)['"]""", body)
+    assert href
+    assert "&amp;kurs=" in href[1]
+    assert unescape(href[1]) == url
+
+
+def test_application_notification_preserves_subject_and_escapes_account_type(monkeypatch):
+    captured = _capture_send_email(monkeypatch)
+
+    email_service.new_application_email_to_support("Företag & skola <Öst>")
+
+    assert captured["recipient"] == email_service.SUPPORT_EMAIL
+    assert captured["subject"] == "Ny ansökan om konto för Företag & skola <Öst>"
+    assert "Företag &amp; skola &lt;Öst&gt;" in captured["body"]
+    assert "<Öst>" not in captured["body"]
 
 
 def test_send_application_rejection_email_uses_branded_support_email(monkeypatch):
