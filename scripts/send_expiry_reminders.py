@@ -912,6 +912,22 @@ def _resolve_company_recipient(
     return None
 
 
+def _owner_company_references(
+    references: set[str],
+    recipients: dict[str, CompanyReminderRecipient | None],
+) -> tuple[str, ...]:
+    # Samma person kan ha både adressen och dess hash för en inloggning.
+    # Använd bara en leveransadress som finns bland den personens kopplingar.
+    selected: dict[int | str, str] = {}
+    for reference in sorted(references):
+        company = recipients[reference]
+        if company is None:
+            selected[reference] = reference
+        elif company.id not in selected or company.email:
+            selected[company.id] = reference
+    return tuple(selected.values())
+
+
 def _sort_certificates(certificates: list[dict[str, str]]) -> list[dict[str, str]]:
     return sorted(
         certificates,
@@ -1006,6 +1022,10 @@ def _build_reminder_selection(
         reference: _resolve_company_recipient(reference, indexed_company_rows)
         for reference in supervisor_references
     }
+    references_by_owner = {
+        owner: _owner_company_references(references, company_recipients)
+        for owner, references in connections_by_owner.items()
+    }
     invalid_references: dict[tuple[str, str], InvalidEmailReference] = {}
     recipients: dict[tuple[str, int | str], ReminderRecipient] = {}
 
@@ -1032,17 +1052,12 @@ def _build_reminder_selection(
                 _record_invalid_email_reference(invalid_references, "private", row.email)
         private.certificates.append(certificate)
 
-        seen_supervisors: set[int | str] = set()
-        for reference in sorted(connections_by_owner.get(row.personnummer, ())):
+        for reference in references_by_owner.get(row.personnummer, ()):
             company = company_recipients[reference]
             login_id = company.id if company else None
             email = company.email if company else None
-            # A legacy plain-text reference and its hashed alias both identify
-            # the same recipient. Consolidate them into their one account.
+            # En olöst koppling ska hållas skild från andra personers utskick.
             supervisor_key = login_id if email and login_id is not None else reference
-            if supervisor_key in seen_supervisors:
-                continue
-            seen_supervisors.add(supervisor_key)
             key = ("supervisor", supervisor_key)
             recipient = recipients.get(key)
             if recipient is None:

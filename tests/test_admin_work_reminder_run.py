@@ -274,6 +274,49 @@ def _insert_hash_linked_certificate(db):
     return pdf_id
 
 
+@pytest.mark.parametrize("db_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgresql"])
+def test_hashed_login_only_uses_the_same_owners_deliverable_alias(
+    request, db_fixture, configured_reminders,
+):
+    db = request.getfixturevalue(db_fixture)
+    first = _insert_certificate(db, with_company=True)
+    email = "foretag@example.com"
+    digest = hash_value(email)
+    with db.begin() as conn:
+        conn.execute(update(company_users_table).values(email=digest))
+        conn.execute(supervisor_connections_table.insert().values(
+            supervisor_email=digest, user_personnummer="owner-1",
+        ))
+
+    preview = _preview()
+    assert preview.total_recipients == 2
+    assert {row.status for row in preview.recipients} == {"ready"}
+    result = _confirm(preview.confirmation)
+    assert result.unresolved_supervisor_recipients == 0
+    assert result.updated_certificates == 1
+    assert _certificate_month(db, first) == "2026-12"
+    assert configured_reminders == [("private", "person1@example.com"), ("supervisor", email)]
+    assert _schedule().skipped_current_month == 1
+    assert len(configured_reminders) == 2
+
+
+def test_hashed_login_does_not_borrow_another_persons_address(empty_db, configured_reminders):
+    first = _insert_certificate(empty_db, with_company=True)
+    second = _insert_hash_linked_certificate(empty_db)
+    email = "foretag@example.com"
+    with empty_db.begin() as conn:
+        conn.execute(update(company_users_table).values(email=hash_value(email)))
+    companies = [row for row in _preview().recipients if row.recipient_type == "supervisor"]
+    assert {(row.status, tuple(item.id for item in row.certificates)) for row in companies} == {
+        ("ready", (first,)), ("unresolved", (second,)),
+    }
+    result = _schedule()
+    assert result.unresolved_supervisor_recipients == result.updated_certificates == 1
+    assert _certificate_month(empty_db, first) == "2026-12"
+    assert _certificate_month(empty_db, second) is None
+    assert configured_reminders.count(("supervisor", email)) == 1
+
+
 def test_company_retry_with_only_hash_linked_certificate_left(
     empty_db, configured_reminders, monkeypatch,
 ):
