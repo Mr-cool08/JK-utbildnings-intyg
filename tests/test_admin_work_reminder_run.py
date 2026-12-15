@@ -480,6 +480,20 @@ def test_manual_limit_preserves_scheduled_selection(empty_db, configured_reminde
     assert _schedule().sent_private_emails == reminders.MAX_MANUAL_RECIPIENTS + 1
 
 
+def test_admin_only_limits_manual_reminder_preview_and_delivery(
+    empty_db, configured_reminders, monkeypatch,
+):
+    _insert_certificate(empty_db, with_company=True)
+    monkeypatch.setenv("EMAILS_ADMIN_ONLY", "true")
+    monkeypatch.setenv("ADMIN_EMAIL", "foretag@example.com")
+
+    preview = _preview()
+    assert [row.recipient_type for row in preview.confirmation_recipients] == ["supervisor"]
+    _confirm(preview.confirmation)
+    assert configured_reminders == [("supervisor", "foretag@example.com")]
+    assert _preview().confirmation is None
+
+
 def test_suppressed_smtp_does_not_consume_a_recipient_attempt(
     empty_db, configured_reminders, monkeypatch,
 ):

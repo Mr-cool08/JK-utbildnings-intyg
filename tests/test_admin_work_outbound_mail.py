@@ -473,8 +473,13 @@ def test_concurrent_click_and_uncertain_smtp_do_not_repeat_send(empty_db, monkey
     assert row["attempts"] == 1
 
 
-def test_disabled_mail_creates_neither_link_nor_accepted_outcome(empty_db, monkeypatch):
-    monkeypatch.setenv("DISABLE_EMAILS", "true")
+@pytest.mark.parametrize("disabled, admin_only", [("true", "false"), ("false", "true")])
+def test_disabled_mail_creates_neither_link_nor_accepted_outcome(
+    empty_db, monkeypatch, disabled, admin_only,
+):
+    monkeypatch.setenv("DISABLE_EMAILS", disabled)
+    monkeypatch.setenv("EMAILS_ADMIN_ONLY", admin_only)
+    monkeypatch.setenv("ADMIN_EMAIL", "admin@example.test")
     _account_id, job_id = _private_reset(empty_db)
     assert outbound_mail.dispatch_mail(job_id, _url).state == "disabled"
     assert _selected(job_id)["status"] == "disabled"
@@ -513,7 +518,7 @@ def test_corrected_address_can_use_new_job_after_failed_attempts_are_exhausted(r
 
 
 def _organization_link_request(engine, *, approved=False, legacy_connection=False):
-    person = "test-hash"
+    person = hash_value("9001011234")
     manager = "foretag@example.test"
     manager_reference = hash_value(manager)
     with engine.begin() as conn:
@@ -568,6 +573,60 @@ def _approved_organization_link(engine, *, legacy_connection=False):
     )
     with engine.begin() as conn:
         return outbound_mail.queue_organization_link_mail(conn, request_id, approved=True)
+
+
+@pytest.mark.parametrize(
+    ("decide", "status"),
+    [
+        (functions.approve_organization_link_request, "approved"),
+        (functions.reject_organization_link_request, "rejected"),
+    ],
+)
+@pytest.mark.parametrize("first_failed", [False, True])
+def test_reused_organization_request_id_gets_a_separate_decision_mail(
+    empty_db, monkeypatch, decide, status, first_failed,
+):
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    _, request_id = _organization_link_request(empty_db)
+    messages = []
+
+    def send(email, _company):
+        messages.append(email)
+        if first_failed and len(messages) == 1:
+            raise email_service.EmailDeliveryError("smtp_mottagare_avvisad", "avvisat")
+        return True
+
+    def decide_and_queue():
+        success, result, outcome = decide(
+            request_id, hash_value("foretag@example.test"), "5569668337",
+            queue_mail=outbound_mail.queue_organization_link_mail,
+        )
+        assert success and outcome == status
+        with empty_db.begin() as conn:
+            assert result["mail_id"] == outbound_mail.queue_organization_link_mail(
+                conn, request_id, approved=status == "approved",
+            )
+        return result["mail_id"]
+
+    monkeypatch.setattr(email_service, f"send_organization_link_{status}_email", send)
+    old_job = decide_and_queue()
+    assert outbound_mail.dispatch_mail(old_job, _url).state == (
+        "failed" if first_failed else "accepted"
+    )
+    preview = _selected(old_job)
+    assert functions.admin_delete_user_account("9001011234")[0]
+    functions.register_standard_account("Ny person", "ny@example.test", "9001011235", "5569668337")
+    with empty_db.connect() as conn:
+        assert conn.scalar(select(organization_link_requests_table.c.id)) == request_id
+
+    new_job = decide_and_queue()
+    assert new_job != old_job
+    assert _selected(old_job)["recipient"] is None
+    if first_failed:
+        assert _retry(old_job, preview).state == "changed"
+        assert _selected(old_job)["status"] == "obsolete"
+    assert outbound_mail.dispatch_mail(new_job, _url).state == "accepted"
+    assert messages == ["test@example.test", "ny@example.test"]
 
 
 @pytest.mark.parametrize("engine_fixture", ["empty_db", "admin_postgres"])

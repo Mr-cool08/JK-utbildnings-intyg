@@ -700,7 +700,7 @@ def _send_claimed(
             target = _resolve_target(conn, row)
             if expected_recipient and key and expected_recipient != _recipient_version(target, key):
                 return DeliveryResult("changed", "selection_changed")
-            if email_service.should_disable_email_sending():
+            if email_service.email_delivery_mode(target.email) == "disabled":
                 return DeliveryResult("disabled")
             link = _prepare_link(conn, row, target, url)
     except UnavailableTarget as exc:

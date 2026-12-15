@@ -415,6 +415,20 @@ def test_incomplete_legacy_application_can_only_be_rejected(empty_db, audit_call
     assert saved["activation_status"] is None
 
 
+@pytest.mark.parametrize("query", ["Åsa Öberg", "åsa öberg", "Älvstrand", "älvstrand"])
+def test_search_matches_swedish_names_in_applications(empty_db, query):
+    application_id = _create_application()
+    with empty_db.begin() as conn:
+        conn.execute(
+            update(application_requests_table)
+            .where(application_requests_table.c.id == application_id)
+            .values(name="Åsa Öberg", company_name="Älvstrand Bygg AB")
+        )
+    rows, total = applications.list_applications(query=query)
+    assert total == 1
+    assert [row["id"] for row in rows] == [application_id]
+
+
 def test_search_escapes_wildcards_and_paginates(empty_db):
     application_id = _create_application()
     with empty_db.begin() as conn:

@@ -38,7 +38,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
-from config_loader import is_dev_mode, load_environment
+from config_loader import emails_admin_only, is_dev_mode, load_environment
 from functions.logging import (
     AccessLogRequestHandler,
     configure_module_logger,
@@ -496,8 +496,10 @@ def create_app() -> Flask:
         app.jinja_env.globals.update(
             debug_logins=debug_data.DEBUG_LOGINS,
             debug_password=debug_data.debug_start_password(),
+            debug_emails_disabled=email_service.should_disable_email_sending(),
+            debug_emails_admin_only=emails_admin_only(),
         )
-        logger.info("Debugläge aktivt med lokal testdata och lokal e-post.")
+        logger.info("Debugläge aktivt med lokala testdata.")
 
     logger.debug("Applikationen är konfigurerad och redo")
     return app
@@ -1388,7 +1390,7 @@ def _share_supervisor_pdf_items(
         return "Åtgärden kunde inte utföras.", 404
 
     try:
-        email_service.send_pdf_share_email(
+        sent = email_service.send_pdf_share_email(
             normalized_recipient,
             attachments,
             supervisor_name,
@@ -1407,6 +1409,9 @@ def _share_supervisor_pdf_items(
             else "Ett internt fel inträffade när intygen skulle delas."
         )
         return error_message, 500
+
+    if sent is False:
+        return "E-postutskick till den här mottagaren är avstängda.", 403
 
     logger.info(
         "Handledare %s delade intyg %s till %s",
@@ -2773,7 +2778,7 @@ def share_pdf() -> tuple[Response, int]:  # pragma: no cover
         )
 
     try:
-        email_service.send_pdf_share_email(
+        sent = email_service.send_pdf_share_email(
             normalized_recipient,
             attachments,
             sender_display,
@@ -2788,6 +2793,9 @@ def share_pdf() -> tuple[Response, int]:  # pragma: no cover
             exc,
         )
         return jsonify({"fel": "Ett internt fel har inträffat."}), 500
+
+    if sent is False:
+        return jsonify({"fel": "E-postutskick till den här mottagaren är avstängda."}), 403
 
     logger.info(
         "Användare %s delade intyg %s med %s",

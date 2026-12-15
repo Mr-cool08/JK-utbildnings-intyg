@@ -2,10 +2,15 @@
 name: jk-utbildnings-intyg-debug
 services:
   app:
+    extends:
+      file: ./deploy/debug-email.yml
+      service: admin-${EMAILS_ADMIN_ONLY:-false}
     build: .
     command: ["./entrypoint.sh", "debug"]
     environment:
       DEV_MODE: ${DEV_MODE:-false}
+      EMAILS_ADMIN_ONLY: ${EMAILS_ADMIN_ONLY:-false}
+      DISABLE_EMAILS: ${DISABLE_EMAILS:-false}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       PORT: "80"
     volumes:
@@ -59,9 +64,10 @@ volumes:
   debug_data:
 
 networks:
-  # Testappen får ingen väg ut till externa system.
   dev_net:
     internal: true
+  # Bara appen med EMAILS_ADMIN_ONLY=true får utgående nätåtkomst.
+  debug_smtp: {}
   local_http: {}
 
 # Copyright (c) Liam Suorsa and Mika Suorsa

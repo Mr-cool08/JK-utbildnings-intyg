@@ -22,6 +22,7 @@ def _force_test_environment() -> None:
     os.environ["DEV_MODE"] = "false"
     os.environ["LOG_LEVEL"] = "INFO"
     os.environ["DISABLE_EMAILS"] = "true"
+    os.environ["EMAILS_ADMIN_ONLY"] = "false"
 
 
 _force_test_environment()

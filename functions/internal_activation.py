@@ -690,7 +690,7 @@ def _deliver_activation(row: Row, claim_id: str, key: bytes) -> bool:
                 "aktiveringslank_utgangen", "Aktiveringslänken har gått ut."
             )
 
-        if email_service.should_disable_email_sending():
+        if email_service.email_delivery_mode(row.email) == "disabled":
             raise email_service.EmailDeliveryError("smtp_avstangt", "E-postutskick är avstängda.")
         token = f"{row.invitation_id}.{_signature(key, row.invitation_id, row.email)}"
         link = email_service.build_app_url(f"{ACTIVATION_PATH}?token={token}")

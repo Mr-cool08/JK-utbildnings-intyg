@@ -129,6 +129,21 @@ def test_share_pdf_sends_email(monkeypatch, user_db):
     _assert_attachment_link(html_content, attachment, COURSE_CATEGORIES[0][1])
 
 
+def test_share_pdf_reports_blocked_delivery(monkeypatch, user_db):
+    monkeypatch.setenv("EMAILS_ADMIN_ONLY", "true")
+    monkeypatch.setenv("ADMIN_EMAIL", "admin@example.test")
+    monkeypatch.setattr(email_service, "load_smtp_settings", lambda: pytest.fail("SMTP lästes"))
+    with app.app.test_client() as client:
+        _login_default_user(client)
+        response = client.post(
+            "/share_pdf",
+            json={"pdf_ids": [_store_sample_pdf()], "recipient_email": "annan@example.test"},
+        )
+
+    assert response.status_code == 403
+    assert "avstängda" in response.get_json()["fel"]
+
+
 def test_share_pdf_rejects_invalid_email(monkeypatch, user_db):
     _set_mail_env(monkeypatch)
     pdf_id = _store_sample_pdf()

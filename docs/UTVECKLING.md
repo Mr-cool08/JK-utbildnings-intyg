@@ -56,7 +56,7 @@ Om du använder en äldre debugdatabas behåller kontona sina tidigare inloggnin
 
 Använd `/login` för privatpersoner, `/foretagskonto/login` för företag och `/login_admin` för administratörer. Administratören `vilande` är avstängd. Iris Ny och Tallbacken El AB väntar på aktivering. Noel Asp och Åsby Måleri AB har öppna ansökningar och Utsjö VVS AB har fått avslag. I adminpanelen finns även besöksstatistik, ett tidigare misslyckat utskick och en anteckning om Sjöviks fakturareferens.
 
-Amin Dahl har ett importerat intyg och väntar på ett nytt aktiveringsmejl. Prova att skicka om det från adminpanelen. Debugläget behandlar aktiveringskön efter lyckade formulärinlämningar och sparar mejlet lokalt. Det behövs ingen separat mejlprocess eller nyckelfil. I historiken för påminnelser finns också en avbruten körning att följa upp.
+Amin Dahl har ett importerat intyg och väntar på ett nytt aktiveringsmejl. Prova att skicka om det från adminpanelen. Debugläget behandlar aktiveringskön efter lyckade formulärinlämningar och sparar normalt mejlet lokalt. Det behövs ingen separat mejlprocess eller nyckelfil. I historiken för påminnelser finns också en avbruten körning att följa upp.
 
 [Se testkonton på dator och mobil](../.github/screenshots/debuglage.md).
 
@@ -68,7 +68,11 @@ För att börja om lokalt, stäng av appen och byt namn på **endast** katalogen
 
 ### E-post och loggar
 
-Debugläget sparar utgående mejl med länkar och bilagor som `.eml` i `instance/debug/post`. Öppna dem i en e-postklient för att prova exempelvis lösenordsåterställning. SMTP används aldrig i debugläge. Om `DISABLE_EMAILS=true` är satt stoppas även lokal leverans. Externa analysverktyg i sidmallen är avstängda.
+Som standard sparar debugläget utgående mejl med länkar och bilagor som `.eml` i `instance/debug/post`. Öppna dem i en e-postklient för att prova exempelvis lösenordsåterställning. Externa analysverktyg i sidmallen är avstängda.
+
+Sätt `EMAILS_ADMIN_ONLY=true` i `.env` för att skicka riktiga mejl enbart till adresserna i `ADMIN_EMAIL`, även med `DEV_MODE=true`. Ange flera adresser med komma mellan dem och fyll i SMTP-inställningarna. Även felaviseringar med loggbilagor kan då skickas. Övriga mejl stoppas utan att vidarebefordras eller sparas lokalt. Om adminadresser saknas stoppas alla mejl.
+
+Starta om appen efter ändringen. Med Docker kör du startkommandot nedan igen. Debugappen får då SMTP-inställningar och utgående nätåtkomst när flaggan är på. Sätt `EMAILS_ADMIN_ONLY=false` för att återgå till standardläget. `DISABLE_EMAILS=true` har alltid högst prioritet och stoppar både SMTP och lokala kopior.
 
 | Inställningar | Effektiv loggnivå | Standardfil |
 | --- | --- | --- |

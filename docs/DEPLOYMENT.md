@@ -22,6 +22,7 @@ Kontrollera följande i både serverns miljö och `.env` innan du uppdaterar.
 - Appen läser **`secret_key` med gemener**. På Linux är `SECRET_KEY` en annan variabel. Behåll tidigare `secret_key`, `HASH_SALT` och `HASH_ITERATIONS`. Ändrade hashinställningar kan göra att befintliga konton och intyg inte längre hittas.
 - Behåll `admin_username` och `admin_password` tills den första inloggningen har skapat ett administratörskonto i databasen. Testa ett andra konto och återställningsadressen innan de gamla uppgifterna tas bort. Spara dem separat för eventuell återgång.
 - Kontrollera `smtp_server`, `smtp_port`, `smtp_user`, `smtp_password`, `smtp_from`, `smtp_timeout` och `ADMIN_EMAIL`. Ange publik HTTPS-adress i `BASE_URL` och kontrollera `TRUSTED_PROXY_COUNT`. `DISABLE_EMAILS=true` stoppar även aktiveringar och påminnelser.
+- Med `EMAILS_ADMIN_ONLY=true` skickas enbart mejl adresserade till `ADMIN_EMAIL` (en eller flera kommaseparerade adresser). Övriga utskick stoppas. Standardvärdet är `false`. `DISABLE_EMAILS=true` stoppar även adminmejl.
 - Ange `DEV_MODE=false` i produktion. Lämna `TEST_ADMIN_POSTGRES_URL` utanför driftmiljön. Behåll det befintliga integrationsnätet och de två nyckelfilerna vid uppdatering.
 
 ## Första uppdateringen från tidigare main
@@ -340,8 +341,8 @@ containerstatus, schemaversion och loggar innan du återupptar jobbet.
 
 ## Debugläge med Docker
 
-Använd en separat lokal arbetskopia. Lägg endast följande rad i dess `.env`
-eller sätt samma variabel i terminalen.
+Använd en separat lokal arbetskopia. För standardläget räcker följande rad i dess `.env`.
+Du kan också sätta variabeln i terminalen.
 
 ```dotenv
 DEV_MODE=true
@@ -362,7 +363,9 @@ produktionshemligheter eller externa mejltjänster behövs.
 
 Webbappen använder alltid loggnivån `DEBUG` och en Gunicorn-process i debugläge.
 Volymen `debug_data` sparar `/app/instance/debug/utbildningsintyg.sqlite3`
-och lokala mejl i `/app/instance/debug/post` mellan omstarter. Se
+och lokala mejl i `/app/instance/debug/post` mellan omstarter. Med
+[`EMAILS_ADMIN_ONLY=true`](UTVECKLING.md#e-post-och-loggar) får debugappen i stället
+utgående nätåtkomst och använder SMTP för adminmejl. Se
 [utvecklingsguiden](UTVECKLING.md) för testkonton och scenarier.
 
 VS Code är ett separat tillval. Ange ett starkt `VSCODE_PASSWORD` i den lokala

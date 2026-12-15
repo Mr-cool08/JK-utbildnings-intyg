@@ -56,6 +56,14 @@ def test_debug_mail_respects_explicit_opt_out(debug_db, monkeypatch):
     assert not (database.debug_directory() / "post").exists()
 
 
+def test_debug_panel_explains_real_admin_delivery(monkeypatch):
+    monkeypatch.setitem(app.app.config, "DEV_MODE", True)
+    monkeypatch.setitem(app.app.jinja_env.globals, "debug_emails_admin_only", True)
+    preview = app.app.test_client().get("/login").get_data(as_text=True)
+    assert "Mejl till administratörerna skickas på riktigt" in preview
+    assert "instance/debug/post" not in preview
+
+
 def test_imported_certificate_activation_uses_local_mailbox(debug_db, monkeypatch):
     monkeypatch.setenv("DISABLE_EMAILS", "false")
     monkeypatch.delenv("INTERNAL_ACTIVATION_KEY_FILE", raising=False)

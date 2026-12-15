@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 
 from sqlalchemy import case, false, func, literal, or_, select, union_all
-from sqlalchemy.engine import Connection, Engine, Row, RowMapping
+from sqlalchemy.engine import Connection, Row, RowMapping
 from sqlalchemy.sql import ColumnElement, Select
 
 from course_categories import labels_for_slugs, normalize_category_slugs
@@ -27,6 +27,7 @@ from functions.logging import _resolve_timezone, mask_email
 from functions.pdf.service import extract_editable_pdf_name
 from functions.pdf_storage import _deserialize_categories
 from functions.supervisors import _email_reference_values
+from services.admin_search import contains_text
 
 PAGE_SIZE = 25
 MAX_SELECTION = 100
@@ -318,18 +319,6 @@ def _company_contact_references(conn: Connection, company_id: int) -> set[str]:
     return _email_references(contacts)
 
 
-def contains_swedish(
-    bind: Connection | Engine, column: ColumnElement[str], term: str
-) -> ColumnElement[bool]:
-    # SQLite's default case-insensitive comparison covers ASCII only.
-    term = term.lower()
-    if bind.dialect.name == "sqlite":
-        for letter in "åäö":
-            if letter in term:
-                column = func.replace(column, letter.upper(), letter)
-    return column.icontains(term, autoescape=True)
-
-
 def _filter_conditions(
     conn: Connection, filters: CertificateFilters, today: date
 ) -> list[ColumnElement[bool]]:
@@ -337,8 +326,8 @@ def _filter_conditions(
     if filters.q:
         conditions.append(
             or_(
-                contains_swedish(conn, user_pdfs_table.c.filename, filters.q),
-                contains_swedish(conn, _owner_name, filters.q),
+                contains_text(user_pdfs_table.c.filename, filters.q),
+                contains_text(_owner_name, filters.q),
             )
         )
     if filters.person_id:
@@ -605,7 +594,7 @@ def find_companies(conn: Connection, q: str, *, limit: int = 20) -> list[RowMapp
     return list(
         conn.execute(
             select(companies_table.c.id, companies_table.c.name)
-            .where(contains_swedish(conn, companies_table.c.name, q))
+            .where(contains_text(companies_table.c.name, q))
             .order_by(companies_table.c.name, companies_table.c.id)
             .limit(min(max(1, limit), 50))
         ).mappings()
@@ -666,9 +655,9 @@ def find_recipients(conn: Connection, q: str, *, limit: int = 20) -> list[Recipi
     account_id = int(q) if re.fullmatch(r"[1-9][0-9]{0,8}", q) else None
     statements = []
     for kind, table in _RECIPIENTS.items():
-        filters = [contains_swedish(conn, table.c.username, q)]
+        filters = [contains_text(table.c.username, q)]
         if "@" in q:
-            filters.append(contains_swedish(conn, table.c.email, q))
+            filters.append(contains_text(table.c.email, q))
         if account_id is not None:
             filters.append(table.c.id == account_id)
         statements.append(_recipient_query(kind).where(or_(*filters)))

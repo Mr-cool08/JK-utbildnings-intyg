@@ -56,7 +56,8 @@ DEV_MODE=true
 
 Varje ny debugdatabas får ett eget startlösenord som visas i panelen. Lösenordet gäller för alla aktiva testkonton i databasen och ändras inte vid omstart. Äldre debugdatabaser behåller sina inloggningsuppgifter utan att panelen visar ett nytt lösenord.
 
-- `DEV_MODE=true` skapar en egen lokal SQLite-databas, sparar utgående mejl lokalt och använder alltid loggnivån `DEBUG`. Ändringar finns kvar efter omstart.
+- `DEV_MODE=true` skapar en egen lokal SQLite-databas, sparar normalt utgående mejl lokalt och använder alltid loggnivån `DEBUG`. Ändringar finns kvar efter omstart.
+- `EMAILS_ADMIN_ONLY=true` skickar via SMTP enbart till adresserna i `ADMIN_EMAIL`, även i debugläge. Övriga mejl stoppas helt. `DISABLE_EMAILS=true` stoppar även adminmejl. Se [e-post och loggar](docs/UTVECKLING.md#e-post-och-loggar).
 - `DEV_MODE=false` är standard. Då används den ordinarie databasen och `LOG_LEVEL` styr loggningen (standard `INFO`). Du kan sätta `LOG_LEVEL=DEBUG` utan att aktivera testmiljön.
 - Använd endast debugläget i en avskild testmiljö. Använd aldrig riktiga personuppgifter där.
 

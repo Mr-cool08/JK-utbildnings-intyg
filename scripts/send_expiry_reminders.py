@@ -159,6 +159,13 @@ class ReminderRecipient:
     certificates: list[ReminderCertificate]
     company_id: int | None = None
 
+    @property
+    def delivery_enabled(self) -> bool:
+        return (
+            self.resolved_email is not None
+            and email_service.email_delivery_mode(self.resolved_email) != "disabled"
+        )
+
     def ready_certificates(
         self, states: dict[tuple[str, str, int], DeliveryState],
     ) -> list[ReminderCertificate]:
@@ -1100,6 +1107,7 @@ def _manual_confirmation(
     ready = [
         (recipient, certificates)
         for recipient in selection.recipients
+        if recipient.delivery_enabled
         if (certificates := recipient.ready_certificates(selection.states))
     ]
     if email_service.should_disable_email_sending():
@@ -1271,7 +1279,10 @@ def diagnose_expiry_reminder_certificate(
         reason = "Intygets urval har ändrats. Läs in sidan och kontrollera igen."
     elif email_service.should_disable_email_sending():
         reason = "Intyget ingår i urvalet. E-postutskick är avstängda i driftmiljön."
-    elif any(recipient.ready_certificates(selection.states) for recipient in recipients):
+    elif any(
+        recipient.delivery_enabled and recipient.ready_certificates(selection.states)
+        for recipient in recipients
+    ):
         reason = "Intyget ingår i urvalet och har minst en mottagare som kan få en påminnelse."
     else:
         reason = "Ingen mottagare kan få ett nytt utskick nu. Se orsaken per mottagare."
@@ -1397,6 +1408,8 @@ def _execute_reminder_selection(
             unresolved[recipient.recipient_type] += 1
             if not manual:
                 admin_issues.append(_recipient_issue(selection, recipient))
+            continue
+        if manual and not recipient.delivery_enabled:
             continue
         prior_states = {
             recipient.state(item.key, selection.states)

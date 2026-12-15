@@ -20,14 +20,14 @@ from smtplib import (
     SMTPServerDisconnected,
     SMTP_SSL,
 )
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
 
 from flask import Flask, has_request_context, render_template, request
 from jinja2 import StrictUndefined
 
-from config_loader import is_dev_mode, load_environment
+from config_loader import emails_admin_only, is_dev_mode, load_environment
 from functions.database import debug_directory
 from functions.logging import configure_module_logger, mask_hash
 
@@ -282,6 +282,19 @@ def should_disable_email_sending() -> bool:
     return disable_emails in {"1", "true", "yes", "on"}
 
 
+def email_delivery_mode(recipient: str) -> Literal["disabled", "local", "smtp"]:
+    """Totalstopp går före adminutskick, som i sin tur går före debugläget."""
+    if should_disable_email_sending():
+        return "disabled"
+    if emails_admin_only():
+        admins = os.getenv("ADMIN_EMAIL", "").split(",")
+        address = recipient.strip().lower()
+        if not address or not any(address == admin.strip().lower() for admin in admins):
+            return "disabled"
+        return "smtp"
+    return "local" if is_dev_mode() else "smtp"
+
+
 def send_email(
     recipient_email: str,
     subject: str,
@@ -304,11 +317,12 @@ def send_email(
     ):
         raise ValueError("Antalet bilage-ID:n måste motsvara antalet bilagor.")
 
-    if should_disable_email_sending():
-        logger.info("E-postutskick är avstängt i aktuell miljö; hoppar över sändning")
+    mode = email_delivery_mode(normalized_email)
+    if mode == "disabled":
+        logger.info("E-postutskick till %s är avstängda.", recipient_mask)
         return False
 
-    settings = None if is_dev_mode() else load_smtp_settings()
+    settings = load_smtp_settings() if mode == "smtp" else None
     msg = EmailMessage(policy=policy.SMTP.clone(max_line_length=1000))
     msg["Subject"] = subject
     msg["From"] = settings.from_address if settings else "utbildningsintyg@example.test"
@@ -518,7 +532,7 @@ def send_pdf_share_email(
     sender_name: str,
     owner_name: str | None = None,
     category_labels: Sequence[Sequence[str]] | None = None,
-) -> None:
+) -> bool:
     """Send shared certificate emails with ``attachments``."""
 
     if not attachments:
@@ -557,7 +571,7 @@ def send_pdf_share_email(
         owner=owner_label,
         certificates=certificate_sections,
     )
-    send_email(
+    return send_email(
         recipient_email,
         subject,
         body_html,

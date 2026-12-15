@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from werkzeug.serving import WSGIRequestHandler
 
-from config_loader import is_dev_mode
+from config_loader import emails_admin_only, is_dev_mode
 
 MASK_PLACEHOLDER = "***"
 _APP_FILE_HANDLER = "utbildningsintyg.log"
@@ -284,7 +284,7 @@ def configure_root_logging(level_env_vars: Sequence[str] = ("LOG_LEVEL",)) -> No
         email_handlers = [
             handler for handler in root.handlers if isinstance(handler, EmailErrorHandler)
         ]
-        if is_dev_mode():
+        if is_dev_mode() and not emails_admin_only():
             for handler in email_handlers:
                 root.removeHandler(handler)
                 handler.close()

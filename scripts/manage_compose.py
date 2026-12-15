@@ -18,7 +18,7 @@ from typing import Callable, Iterable, Iterator, Sequence
 from dotenv import dotenv_values
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from config_loader import is_dev_mode, load_environment  # noqa: E402
+from config_loader import emails_admin_only, is_dev_mode, load_environment  # noqa: E402
 
 
 class ActionError(RuntimeError):
@@ -45,7 +45,7 @@ def _compose_environment(env_file: str | None) -> Iterator[None]:
     selected = {"DEV_MODE": mode}
     for key in (
         "ADMIN_EMAIL", "smtp_server", "smtp_user", "smtp_from", "smtp_password",
-        "smtp_port", "smtp_timeout", "DISABLE_EMAILS",
+        "smtp_port", "smtp_timeout", "DISABLE_EMAILS", "EMAILS_ADMIN_ONLY",
     ):
         if key in values:
             selected[key] = values[key] or ""
@@ -163,8 +163,12 @@ def install_requirements(
         runner([*pip_cmd, "install", "-r", str(requirements_file)], check=True, cwd=root)
 
 
+def _notifications_enabled() -> bool:
+    return not is_dev_mode() or emails_admin_only()
+
+
 def send_notification(action: str, details: str = "") -> None:
-    if is_dev_mode() or not os.getenv("ADMIN_EMAIL", "").strip():
+    if not _notifications_enabled() or not os.getenv("ADMIN_EMAIL", "").strip():
         return
 
     titles = {
@@ -570,7 +574,7 @@ def main() -> int:
                 args.env_file,
                 args.project_name or default_project_name(),
             )
-            notify = not args.no_notify and not is_dev_mode()
+            notify = not args.no_notify and _notifications_enabled()
             if args.action:
                 run_compose_action(compose_args, args.action, notify=notify)
             else:

@@ -42,7 +42,13 @@
         </div>
       {% endfor %}
     </div>
-    <p>Du arbetar med lokala testdata. Utgående mejl sparas i {{ copy_value('instance/debug/post', 'sökväg till testmejlen') }}</p>
+    {% if debug_emails_disabled %}
+      <p>Alla mejlutskick är avstängda.</p>
+    {% elif debug_emails_admin_only %}
+      <p>Mejl till administratörerna skickas på riktigt. Alla andra mejl stoppas.</p>
+    {% else %}
+      <p>Du arbetar med lokala testdata. Utgående mejl sparas i {{ copy_value('instance/debug/post', 'sökväg till testmejlen') }}</p>
+    {% endif %}
   </div>
   <div class="debug-copy-status" role="status" aria-atomic="true"></div>
 </details>

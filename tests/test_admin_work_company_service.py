@@ -133,6 +133,18 @@ def _link(company_id, person_id, login_id=None):
     decide_admin_link_for_test(person_id, company_id)
 
 
+@pytest.mark.parametrize("term", ["Åsby Måleri AB", "åsby måleri ab", "Ärlig Ö", "ärlig ö"])
+def test_company_search_matches_swedish_company_and_login_names(company_db, term):
+    engine, _ = company_db
+    company_id = _company(FIRST_ORG, "foretag@example.test", name="Åsby Måleri AB", active=False)
+    with engine.begin() as conn:
+        conn.execute(company_users_table.update().values(name="Ärlig Ö"))
+    for listing in (companies.list_companies, companies.list_billing):
+        rows, total = listing(q=term)
+        assert total == 1
+        assert [row["id"] for row in rows] == [company_id]
+
+
 @pytest.mark.parametrize(("sort", "positions"), [
     ("name", (2, 3, 4, 5, 8, 1, 6, 7)),
     ("name_desc", (1, 6, 7, 2, 3, 4, 5, 8)),

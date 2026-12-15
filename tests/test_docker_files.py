@@ -1,4 +1,5 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
+import json
 from pathlib import Path
 import re
 import shutil
@@ -390,6 +391,49 @@ def test_debug_storage_and_config_are_separate_from_production():
         "expiry_reminder", "app_logs", "env_data",
     ):
         assert value not in debug.split("services:", 1)[1]
+
+
+@pytest.mark.parametrize("admin_only", [None, "false", "true"])
+def test_debug_smtp_requires_admin_only(monkeypatch, tmp_path, admin_only):
+    if shutil.which("docker") is None:
+        pytest.skip("Docker CLI finns inte installerad i testmiljön.")
+
+    mail_settings = {
+        "ADMIN_EMAIL": "admin@example.test",
+        "smtp_server": "smtp.example.test",
+        "smtp_port": "465",
+        "smtp_user": "test@example.test",
+        "smtp_password": "test",
+        "smtp_from": "from@example.test",
+        "smtp_timeout": "15",
+    }
+    for key, value in mail_settings.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("DEV_MODE", "true")
+    monkeypatch.setenv("DISABLE_EMAILS", "true")
+    monkeypatch.delenv("EMAILS_ADMIN_ONLY", raising=False)
+    if admin_only is not None:
+        monkeypatch.setenv("EMAILS_ADMIN_ONLY", admin_only)
+
+    env_file = tmp_path / "debug.env"
+    env_file.write_text("DEV_MODE=true\n", encoding="utf-8")
+    config = subprocess.check_output(
+        [
+            "docker", "compose", "--env-file", str(env_file),
+            "-f", "docker-compose.debug.yml", "config", "--format", "json",
+        ],
+        cwd=ROOT,
+    )
+    app = json.loads(config)["services"]["app"]
+    environment = app["environment"]
+    assert environment["EMAILS_ADMIN_ONLY"] == (admin_only or "false")
+    assert environment["DISABLE_EMAILS"] == "true"
+    if admin_only == "true":
+        assert set(app["networks"]) == {"dev_net", "debug_smtp"}
+        assert mail_settings.items() <= environment.items()
+    else:
+        assert set(app["networks"]) == {"dev_net"}
+        assert mail_settings.keys().isdisjoint(environment)
 
 
 def test_docker_does_not_package_local_credentials_or_debug_records():

@@ -24,13 +24,14 @@ def _load_module():
     return module
 
 
-def test_compose_notification_uses_selected_recipients_before_exit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("dev_mode", ["true", "false"])
+def test_compose_notification_uses_selected_recipients_before_exit(tmp_path, monkeypatch, dev_mode):
     from functions.notifications import critical_events
     from scripts import manage_compose
 
     selected = tmp_path / "compose.env"
     selected.write_text(
-        "DEV_MODE=false\nADMIN_EMAIL=a@example.test,b@example.test\n"
+        f"DEV_MODE={dev_mode}\nEMAILS_ADMIN_ONLY=true\nADMIN_EMAIL=a@example.test,b@example.test\n"
         "smtp_server=mail.example.test\nDISABLE_EMAILS=false\n",
         encoding="utf-8",
     )
@@ -51,6 +52,7 @@ def test_compose_notification_uses_selected_recipients_before_exit(tmp_path, mon
             assert not call.kwargs
 
     assert os.getenv("ADMIN_EMAIL") == "previous@example.test"
+    assert os.getenv("EMAILS_ADMIN_ONLY") == "false"
     assert os.getenv("smtp_server") == "previous.example.test"
 
 
@@ -86,10 +88,14 @@ def compose_cli(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("mode", "no_notify"), [("true", False), ("false", False), ("false", True)],
+    ("mode", "no_notify", "admin_only"),
+    [
+        ("true", False, False), ("false", False, False), ("false", True, False),
+        ("true", False, True), ("true", True, True),
+    ],
 )
 def test_stop_uses_selected_env_file_for_project_and_notifications(
-    tmp_path, monkeypatch, compose_cli, mode, no_notify,
+    tmp_path, monkeypatch, compose_cli, mode, no_notify, admin_only,
 ):
     module, calls = compose_cli
     previous = "false" if mode == "true" else "true"
@@ -98,7 +104,10 @@ def test_stop_uses_selected_env_file_for_project_and_notifications(
     monkeypatch.setenv("CONFIG_PATH", str(default_env))
     monkeypatch.setenv("DEV_MODE", previous)
     selected = tmp_path / "vald.env"
-    selected.write_text(f'DEV_MODE="{mode}" # vald miljö\n', encoding="utf-8")
+    selected.write_text(
+        f'DEV_MODE="{mode}" # vald miljö\nEMAILS_ADMIN_ONLY={str(admin_only).lower()}\n',
+        encoding="utf-8",
+    )
     args = ["manage_compose", "--env-file", str(selected), "--action", "stop"]
     if no_notify:
         args.append("--no-notify")
@@ -114,7 +123,7 @@ def test_stop_uses_selected_env_file_for_project_and_notifications(
     ]
     assert calls == [(expected, mode)]
     assert os.environ["DEV_MODE"] == previous
-    if debug or no_notify:
+    if (debug and not admin_only) or no_notify:
         module.send_notification.assert_not_called()
     else:
         module.send_notification.assert_called_once_with("stop")

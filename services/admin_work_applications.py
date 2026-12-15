@@ -23,7 +23,7 @@ from functions.database import (
     users_table,
 )
 from functions.hashing import email_lookup_values, normalize_email, validate_orgnr
-from services.admin_certificate_queries import contains_swedish
+from services.admin_search import contains_text
 
 
 _APPLICATION = application_requests_table.c
@@ -122,9 +122,8 @@ def list_applications(
         filters.append(_APPLICATION.account_type == account_type)
     search = query.strip()[:160]
     if search:
-        engine = get_engine()
         search_filters = [
-            contains_swedish(engine, column, search)
+            contains_text(column, search)
             for column in (
                 _APPLICATION.name,
                 _APPLICATION.email,

@@ -71,7 +71,7 @@ from functions.supervisors import (
     portal_access_references,
     remove_connection_rows,
 )
-from services.admin_certificate_queries import contains_swedish
+from services.admin_search import contains_text
 
 
 link_history = Table(
@@ -357,18 +357,17 @@ def _company_sort(sort: str):
 def _company_query(q: str, sort: str):
     query = select(companies_table)
     if term := q.strip().lower()[:200]:
-        engine = get_engine()
         normalized_orgnr = term.replace("-", "").replace(" ", "")
         login_match = _login_query_for_company().where(
             or_(
-                contains_swedish(engine, company_users_table.c.name, term),
-                contains_swedish(engine, company_users_table.c.email, term),
+                contains_text(company_users_table.c.name, term),
+                contains_text(company_users_table.c.email, term),
             )
         )
         query = query.where(
             or_(
-                contains_swedish(engine, companies_table.c.name, term),
-                contains_swedish(engine, companies_table.c.orgnr, normalized_orgnr or term),
+                contains_text(companies_table.c.name, term),
+                contains_text(companies_table.c.orgnr, normalized_orgnr or term),
                 login_match.exists(),
             )
         )

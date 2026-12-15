@@ -282,6 +282,15 @@ def test_debug_logging_overrides_and_restores_level(monkeypatch, isolated_root):
     assert "Ska inte synas" not in output
 
 
+def test_admin_only_keeps_error_notifications_in_debug(monkeypatch, isolated_root):
+    monkeypatch.setenv("DEV_MODE", "true")
+    monkeypatch.setenv("EMAILS_ADMIN_ONLY", "true")
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    logging_utils.configure_root_logging()
+    assert isolated_root.level == logging.DEBUG
+    assert any(isinstance(handler, EmailErrorHandler) for handler in isolated_root.handlers)
+
+
 def test_default_debug_log_is_separate(monkeypatch, isolated_root, tmp_path):
     monkeypatch.delenv("LOG_FILE")
     monkeypatch.setenv("LOG_DIR", str(tmp_path))

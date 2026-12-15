@@ -19,6 +19,10 @@ def is_dev_mode() -> bool:
     return os.getenv("DEV_MODE", "").strip().lower() == "true"
 
 
+def emails_admin_only() -> bool:
+    return os.getenv("EMAILS_ADMIN_ONLY", "").strip().lower() == "true"
+
+
 def _log_dev_mode_status() -> None:
     # Logga om DEV_MODE är aktiverat för utvecklingsrelaterad felsökning.
     raw = os.getenv("DEV_MODE")
