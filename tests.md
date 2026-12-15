@@ -13,8 +13,8 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 
 ## Nuvarande omfattning
 
-- Totalt antal tester: **1770**
-- Antal testfiler: **100**
+- Totalt antal tester: **1780**
+- Antal testfiler: **101**
 - Testerna täcker publika flöden, adminpanel, användardashboard, företagskonton, PDF-hantering, PDF-skanning, loggning, säkerhet, Docker, statussida, prestanda och drift.
 
 ## Praktiska noter
@@ -23,7 +23,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - Kör `pytest -n auto tests/test_debug_data.py tests/test_debug_environment.py tests/test_app_additional.py tests/test_logging_utils_additional.py` för att kontrollera testkonton, behörigheter, omstart, lokal e-post, loggnivåer och inloggningssidor.
 - Kör `pytest tests/test_debug_copy_ui.py` med Playwright och Chromium för att kontrollera kopieringsknapparna på dator och mobil. Testerna använder ett simulerat urklipp.
 - `pytest.ini` och `tests/conftest.py` placerar temporära testfiler under `.pytest_tmp/`.
-- Vissa Docker-relaterade tester hoppar över automatiskt om Docker inte finns tillgängligt i miljön.
+- Pytest delar en tillfällig PostgreSQL 16-container mellan testprocesserna om `TEST_ADMIN_POSTGRES_URL` saknas eller är tom. Det kräver en fungerande Docker-miljö. Med en egen lokal testserver kan PostgreSQL-testerna köras även utan Docker. Då hoppas Docker-bygget över.
 - Flera tester är stora regressionspaket för admin- och dashboardflöden. Räkna med att hela sviten kan ta tid att köra.
 - Kör också `bash tests/test_postgres_backup.sh` för att kontrollera att en avbruten dump inte publiceras. Detta prov ingår i Docker-arbetsflödet och räknas separat från pytest.
 
@@ -106,6 +106,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - `tests/test_pdf_storage.py` - 12 tester
 - `tests/test_performance.py` - 3 tester
 - `tests/test_person_certificate_activation.py` - 7 tester
+- `tests/test_postgres_server.py` - 14 tester
 - `tests/test_pricing_page.py` - 6 tester
 - `tests/test_private_account_lock.py` - 5 tester
 - `tests/test_proxy_fix.py` - 1 test
@@ -123,7 +124,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - `tests/test_supervisor_link_request_serialization.py` - 5 tester
 - `tests/test_supervisor_password_reset_atomic.py` - 8 tester
 - `tests/test_ui_rendering.py` - 27 tester
-- `tests/test_update_app.py` - 59 tester
+- `tests/test_update_app.py` - 55 tester
 - `tests/test_user_create.py` - 1 test
 - `tests/test_user_management.py` - 2 tester
 - `tests/test_user_queries.py` - 2 tester

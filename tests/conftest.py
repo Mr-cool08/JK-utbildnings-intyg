@@ -7,6 +7,8 @@ from uuid import uuid4
 import pytest
 import werkzeug
 
+from postgres_server import configure_postgres
+
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 
 
@@ -61,6 +63,12 @@ def pytest_configure(config: pytest.Config) -> None:
     config.option.basetemp = os.fspath(
         temp_root / f"run-{os.getpid()}-{uuid4().hex[:8]}"
     )
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionstart(session: pytest.Session) -> None:
+    # Starta före xdist så att alla lokala arbetare ärver samma testadress.
+    configure_postgres(session.config)
 
 
 def _prepare_database(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -128,7 +136,7 @@ def empty_postgres(monkeypatch):
 
     address = os.getenv("TEST_ADMIN_POSTGRES_URL")
     if not address:
-        pytest.skip("En lokal PostgreSQL-testserver behövs för detta samtidighetstest.")
+        pytest.fail("PostgreSQL-testservern saknar en anslutningsadress.")
     url = make_url(address)
     if (
         url.get_backend_name() != "postgresql" or url.host not in {"127.0.0.1", "::1"}

@@ -95,6 +95,11 @@ Fallback:
 pytest
 ```
 
+För båda kommandona behöver du Docker för den tillfälliga PostgreSQL 16-servern
+eller en [egen lokal testserver](docs/DEPLOYMENT.md#tester-vid-uppdatering)
+angiven i `TEST_ADMIN_POSTGRES_URL`. Med `pytest --collect-only` kan du lista
+testerna utan att starta någon container.
+
 Typkontroll:
 
 ```bash

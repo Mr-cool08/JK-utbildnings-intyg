@@ -295,31 +295,28 @@ skriptet först `sudo -n -v`. Om kontrollen misslyckas visas en varning och
 appuppdateringen fortsätter utan att köra `apt-get`. Fel när själva
 paketkommandona körs avbryter fortfarande uppdateringen.
 
-### Tester vid uppdatering i devläge
+### Tester vid uppdatering
 
-Med `DEV_MODE=true` förbereder `jkupdate` (`scripts/update_app.py`) hela
-testsviten innan appens containrar stoppas. Kör kommandot som samma användare
-varje gång för att återanvända webbläsaren.
+`jkupdate` (`scripts/update_app.py`) kör pytest innan appens containrar
+stoppas. Om förberedelserna eller testerna misslyckas avbryts uppdateringen.
 
-- Skriptet provstartar Chromium utan grafiskt gränssnitt. Vid behov installerar
-  det Playwright i projektets virtuella Python-miljö och hämtar motsvarande
-  Chromium. På Debian och Ubuntu installerar skriptet vid behov `libatomic1`
-  och Chromiums systembibliotek när behörighet finns. Detta gäller även om
-  `ENABLE_OS_UPGRADE=false`. Om installationen kräver lösenord avbryts
-  uppdateringen och skriptet visar vilket kommando du behöver köra.
-- Docker startar en tillfällig PostgreSQL 16-server med ett slumpat lösenord
-  och en ledig port på `127.0.0.1`. Endast pytest får den tillfälliga
-  `TEST_ADMIN_POSTGRES_URL`. Du behöver inte lägga till den i `.env`.
-  Testerna skapar egna databaser och skriptet tar bort containern även vid
-  testfel. Appens databas och volymer används inte av testservern.
-- Pytest körs med `-n auto -q -rs` så att orsaken visas om ett test hoppas
-  över. Testmiljön har fortfarande `DEV_MODE=false` och SQLite som standard.
-  Det påverkar inte appens devläge.
+Om `TEST_ADMIN_POSTGRES_URL` saknas eller är tom startar pytest en tillfällig
+PostgreSQL 16-container i Docker, oavsett `DEV_MODE`. Det gäller även när du
+kör pytest direkt. Alla parallella testprocesser delar samma server. Varje
+PostgreSQL-test skapar en egen databas och tar bort den efteråt. Pytest tar
+bort containern när körningen avslutas, även vid testfel. Om Docker inte kan
+starta testservern avbryts körningen med ett felmeddelande.
 
-Om förberedelserna eller testerna misslyckas avbryts uppdateringen före
-omstart. Vid `DEV_MODE=false` förbereds varken den tillfälliga testdatabasen
-eller webbläsaren. PostgreSQL- och webbläsartester kan därför hoppas över.
-Kontrollera att dessa tester har passerat för rätt revision i separat testmiljö.
+För en egen lokal testserver sätter du `TEST_ADMIN_POSTGRES_URL` till
+anslutningsadressen för databasen `postgres` på `127.0.0.1` eller `::1`.
+Utelämna frågeparametrar och använd ett konto som får skapa databaser.
+`pytest --collect-only` listar testerna utan att starta någon container.
+
+Endast med `DEV_MODE=true` provstartar `jkupdate` Chromium och installerar
+Playwright och Chromium vid behov. På Debian och Ubuntu installerar skriptet
+också saknade systembibliotek om det har behörighet, även med
+`ENABLE_OS_UPGRADE=false`. Om installationen kräver lösenord avbryts
+uppdateringen och skriptet visar vilket kommando du behöver köra.
 
 ### Efter testkörningen
 

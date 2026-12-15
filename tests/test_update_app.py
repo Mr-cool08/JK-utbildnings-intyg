@@ -1,5 +1,4 @@
 import json
-import os
 import subprocess
 from contextlib import nullcontext
 from pathlib import Path
@@ -320,11 +319,6 @@ def test_main_keeps_debug_stack_separate(monkeypatch, dev_mode, debug):
         ua, "ensure_browser", lambda python, root: prepared.append("webbläsare")
     )
 
-    def fake_postgres():
-        prepared.append("postgres")
-        return nullcontext("testadress")
-
-    monkeypatch.setattr(ua, "_temporary_test_postgres", fake_postgres)
     if dev_mode is None:
         monkeypatch.delenv("DEV_MODE", raising=False)
     else:
@@ -346,128 +340,34 @@ def test_main_keeps_debug_stack_separate(monkeypatch, dev_mode, debug):
     assert not any("stop" in command for command in commands)
     assert [*prefix, *WAIT_UP, *services] in commands
     assert (["cron-ensure"] in commands) is not debug
-    assert prepared == (["webbläsare", "postgres"] if debug else [])
+    assert prepared == (["webbläsare"] if debug else [])
 
 
-@pytest.mark.parametrize("pytest_error", [False, True])
-def test_dev_tests_use_only_the_temporary_postgres(
-    monkeypatch, tmp_path, pytest_error, capsys
-):
-    original = "postgresql://localhost/annan"
-    monkeypatch.setenv("TEST_ADMIN_POSTGRES_URL", original)
-    monkeypatch.setenv("POSTGRES_PASSWORD", "befintligt")
-    monkeypatch.setattr(ua, "_build_venv_command", lambda root, a, b: ["venv/python"])
-    calls = []
-    monkeypatch.setattr(
-        ua, "ensure_browser", lambda python, root: calls.append([python, root])
-    )
-    monkeypatch.setattr(ua, "_wait_for_postgres", lambda cid: calls.append(["redo", cid]))
-    container = "a" * 64
-
-    def fake_run(cmd, **kwargs):
-        calls.append(cmd)
-        if cmd[:2] == ["docker", "run"]:
-            assert "--rm" in cmd and "--detach" in cmd
-            assert cmd[cmd.index("--publish") + 1] == "127.0.0.1::5432"
-            assert cmd[cmd.index("--env") + 1] == "POSTGRES_PASSWORD"
-            assert cmd[-1] == "postgres:16"
-            assert kwargs["env"]["POSTGRES_PASSWORD"] == "slumpat"
-            Path(cmd[cmd.index("--cidfile") + 1]).write_text(container, encoding="ascii")
-            return subprocess.CompletedProcess(cmd, 0)
-        if cmd == ["docker", "port", container, "5432/tcp"]:
-            return subprocess.CompletedProcess(cmd, 0, "127.0.0.1:49160\n")
-        if cmd == ["docker", "rm", "--force", container]:
-            return subprocess.CompletedProcess(cmd, 0)
-        assert cmd == ["venv/python", "-m", "pytest", "-n", "auto", "-q", "-rs"]
-        assert kwargs["cwd"] == tmp_path
-        env = kwargs["env"]
-        assert env["TEST_ADMIN_POSTGRES_URL"] == (
-            "postgresql+psycopg2://postgres:slumpat@127.0.0.1:49160/postgres"
-        )
-        assert env["DEV_MODE"] == "false"
-        assert env["DATABASE_URL"] == "sqlite:///:memory:"
-        assert env["DISABLE_EMAILS"] == "true"
-        if pytest_error:
-            raise subprocess.CalledProcessError(1, cmd)
-        return subprocess.CompletedProcess(cmd, 0)
-
-    monkeypatch.setattr(ua.secrets, "token_hex", lambda length: "slumpat")
-    monkeypatch.setattr(ua.subprocess, "run", fake_run)
-    with pytest.raises(subprocess.CalledProcessError) if pytest_error else nullcontext():
-        ua._run_tests(tmp_path, {"DEV_MODE": "true"})
-
-    assert calls[0] == ["venv/python", tmp_path]
-    assert calls[-3] == ["redo", container]
-    assert calls[-2][2] == "pytest"
-    assert calls[-1] == ["docker", "rm", "--force", container]
-    assert os.environ["TEST_ADMIN_POSTGRES_URL"] == original
-    assert os.environ["POSTGRES_PASSWORD"] == "befintligt"
-    assert "slumpat" not in capsys.readouterr().out
-
-
-@pytest.mark.parametrize("bad_port", [True, False])
-def test_dev_postgres_setup_failure_removes_only_own_container(monkeypatch, bad_port):
-    commands = []
-    container = "c" * 64
-
-    def fake_run(cmd, **kwargs):
-        commands.append(cmd)
-        output = ""
-        if cmd[1] == "run":
-            Path(cmd[cmd.index("--cidfile") + 1]).write_text(container, encoding="ascii")
-        if cmd[1] == "port":
-            output = "0.0.0.0:5432" if bad_port else "127.0.0.1:49160"
-        return subprocess.CompletedProcess(cmd, 0, output)
-
-    times = iter([0, 0, 61])
-    monkeypatch.setattr(ua, "_run", fake_run)
-    monkeypatch.setattr(ua.time, "monotonic", lambda: next(times))
-    monkeypatch.setattr(ua.time, "sleep", lambda _: None)
-    monkeypatch.setattr(
-        ua.subprocess, "run", lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 1)
-    )
-    with pytest.raises(RuntimeError, match="lokal port" if bad_port else "60 sekunder"):
-        with ua._temporary_test_postgres():
-            pytest.fail("Testservern ska aldrig användas")
-    assert commands[-1] == ["docker", "rm", "--force", container]
-
-
-@pytest.mark.parametrize("cid", ["", "abc", "d" * 64])
-def test_interrupted_start_cleans_up_only_with_full_id(monkeypatch, cid, capsys):
-    removed = []
-
-    def interrupt(cmd, **kwargs):
-        if cmd[:2] == ["docker", "run"]:
-            Path(cmd[cmd.index("--cidfile") + 1]).write_text(cid, encoding="ascii")
-            raise KeyboardInterrupt
-        removed.append(cmd)
-        raise subprocess.CalledProcessError(1, cmd)
-
-    monkeypatch.setattr(ua, "_run", interrupt)
-    with pytest.raises(KeyboardInterrupt):
-        with ua._temporary_test_postgres():
-            pytest.fail("Starten avbröts")
-
-    if len(cid) == 64:
-        assert removed == [["docker", "rm", "--force", cid]]
-        assert cid in capsys.readouterr().err
+@pytest.mark.parametrize("dev_mode", ["true", "false"])
+@pytest.mark.parametrize("address", [None, "postgresql://postgres@127.0.0.1/postgres"])
+def test_updater_leaves_postgres_selection_to_pytest(monkeypatch, tmp_path, dev_mode, address):
+    if address is None:
+        monkeypatch.delenv("TEST_ADMIN_POSTGRES_URL", raising=False)
     else:
-        assert not removed
+        monkeypatch.setenv("TEST_ADMIN_POSTGRES_URL", address)
+    monkeypatch.setattr(ua, "_build_venv_command", lambda root, a, b: [a])
+    monkeypatch.setattr(ua, "ensure_browser", lambda python, root: None)
+    calls = []
 
+    def record(cmd, *, cwd, env):
+        calls.append(cmd)
+        assert cwd == tmp_path
+        assert env.get("TEST_ADMIN_POSTGRES_URL") == address
+        assert env["DATABASE_URL"] == "sqlite:///:memory:"
+        assert env["DEV_MODE"] == "false"
+        assert env["DISABLE_EMAILS"] == "true"
 
-def test_dev_postgres_waits_for_tcp_before_running_tests(monkeypatch):
-    results = iter([2, 1, 0])
-    delays = []
-
-    def probe(cmd, **kwargs):
-        assert cmd[:6] == ["docker", "exec", "test-id", "pg_isready", "-h", "127.0.0.1"]
-        assert kwargs["timeout"] > 0
-        return subprocess.CompletedProcess(cmd, next(results))
-
-    monkeypatch.setattr(ua.subprocess, "run", probe)
-    monkeypatch.setattr(ua.time, "sleep", delays.append)
-    ua._wait_for_postgres("test-id")
-    assert delays == [1, 1]
+    monkeypatch.setattr(ua, "_run", record)
+    ua._run_tests(tmp_path, {"DEV_MODE": dev_mode})
+    if dev_mode == "true":
+        assert calls == [["python", "-m", "pytest", "-n", "auto", "-q", "-rs"]]
+    else:
+        assert calls == [["pytest", "-n", "auto", "-q"]]
 
 
 def test_main_prunes_only_its_compose_project_after_startup(monkeypatch):
