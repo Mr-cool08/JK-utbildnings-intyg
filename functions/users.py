@@ -1,11 +1,9 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
 from __future__ import annotations
 
-import logging
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from functools import lru_cache
-import os
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 from uuid import uuid4
 
@@ -41,16 +39,12 @@ from functions.hashing import (
 from functions.logging import configure_module_logger, mask_hash
 from functions.organization_links import update_organization_request_contact_details
 from functions.private_account_lock import lock_private_account_writes
-from functions.requests import as_bool
 
 if TYPE_CHECKING:
     from functions.supervisors import SupervisorPortalLogin
 
 
 logger = configure_module_logger(__name__)
-DEV_MODE = as_bool(os.getenv("DEV_MODE"))
-if DEV_MODE:
-    logger.setLevel(logging.DEBUG)
 
 
 def _is_legacy_email_hash(value: str | None) -> bool:

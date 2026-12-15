@@ -4,8 +4,13 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
+import sys
 from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
 
 
 def _load_module():
@@ -15,7 +20,106 @@ def _load_module():
     if spec.loader is None:
         raise AssertionError("Kunde inte ladda manage_compose-modulen.")
     spec.loader.exec_module(module)
+    module.send_notification = Mock()
     return module
+
+
+@pytest.fixture
+def compose_cli(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_runner(cmd, *, check):
+        assert check
+        calls.append((cmd, os.environ.get("DEV_MODE")))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    # Skriptets standardargument binder subprocess.run vid import.
+    monkeypatch.setattr(subprocess, "run", fake_runner)
+    module = _load_module()
+    module.repo_root = lambda: tmp_path
+    return module, calls
+
+
+@pytest.mark.parametrize(
+    ("mode", "no_notify"), [("true", False), ("false", False), ("false", True)],
+)
+def test_stop_uses_selected_env_file_for_project_and_notifications(
+    tmp_path, monkeypatch, compose_cli, mode, no_notify,
+):
+    module, calls = compose_cli
+    previous = "false" if mode == "true" else "true"
+    default_env = tmp_path / ".env"
+    default_env.write_text(f"DEV_MODE={previous}\n", encoding="utf-8")
+    monkeypatch.setenv("CONFIG_PATH", str(default_env))
+    monkeypatch.setenv("DEV_MODE", previous)
+    selected = tmp_path / "vald.env"
+    selected.write_text(f'DEV_MODE="{mode}" # vald miljö\n', encoding="utf-8")
+    args = ["manage_compose", "--env-file", str(selected), "--action", "stop"]
+    if no_notify:
+        args.append("--no-notify")
+    monkeypatch.setattr(sys, "argv", args)
+
+    assert module.main() == 0
+    debug = mode == "true"
+    filename = "docker-compose.debug.yml" if debug else "docker-compose.yml"
+    project = "jk-utbildnings-intyg-debug" if debug else tmp_path.name.lower()
+    expected = [
+        "docker", "compose", "-f", str(tmp_path / filename), "--env-file", str(selected),
+        "--project-name", project, "stop",
+    ]
+    assert calls == [(expected, mode)]
+    assert os.environ["DEV_MODE"] == previous
+    if debug or no_notify:
+        module.send_notification.assert_not_called()
+    else:
+        module.send_notification.assert_called_once_with("stop")
+
+
+def test_stop_loads_default_environment_when_no_file_is_selected(monkeypatch, compose_cli):
+    module, calls = compose_cli
+    monkeypatch.delenv("DEV_MODE", raising=False)
+    module.load_environment = lambda: monkeypatch.setenv("DEV_MODE", "true")
+    monkeypatch.setattr(sys, "argv", ["manage_compose", "--action", "stop"])
+
+    assert module.main() == 0
+    expected = [
+        "docker", "compose", "-f", str(module.repo_root() / "docker-compose.debug.yml"),
+        "--project-name", "jk-utbildnings-intyg-debug", "stop",
+    ]
+    assert calls == [(expected, "true")]
+    module.send_notification.assert_not_called()
+
+
+def test_stop_preserves_explicit_compose_file_and_project(tmp_path, monkeypatch, compose_cli):
+    module, calls = compose_cli
+    selected = tmp_path / "debug.env"
+    selected.write_text("DEV_MODE=true\n", encoding="utf-8")
+    monkeypatch.delenv("DEV_MODE", raising=False)
+    flags = ["-f", "egen.yml", "--env-file", str(selected), "--project-name", "eget"]
+    monkeypatch.setattr(sys, "argv", ["manage_compose", *flags, "--action", "stop"])
+
+    assert module.main() == 0
+    assert calls == [(["docker", "compose", *flags, "stop"], "true")]
+    assert "DEV_MODE" not in os.environ
+    module.send_notification.assert_not_called()
+
+
+@pytest.mark.parametrize("contents", [None, b"DEV_MODE=\xff\n"], ids=["saknas", "olasbar"])
+def test_stop_aborts_when_selected_env_file_cannot_be_read(
+    tmp_path, monkeypatch, compose_cli, capsys, contents,
+):
+    module, calls = compose_cli
+    selected = tmp_path / "debug.env"
+    if contents is not None:
+        selected.write_bytes(contents)
+    monkeypatch.setenv("DEV_MODE", "false")
+    args = ["manage_compose", "--env-file", str(selected), "--action", "stop"]
+    monkeypatch.setattr(sys, "argv", args)
+
+    assert module.main() == 1
+    assert "Kunde inte läsa miljöfilen" in capsys.readouterr().err
+    assert calls == []
+    module.send_notification.assert_not_called()
 
 
 def test_build_compose_args_includes_expected_flags():
@@ -32,16 +136,19 @@ def test_build_compose_args_includes_expected_flags():
     ]
 
 
-def test_default_compose_file_uses_repo_root():
+def test_default_compose_file_uses_repo_root(monkeypatch):
+    monkeypatch.setenv("DEV_MODE", "false")
     module = _load_module()
     root = Path(module.__file__).resolve().parents[1]
-    prod_file = root / "docker-compose.yml"
-    expected = prod_file if prod_file.is_file() else root / "docker-compose.yml"
+    assert module.default_compose_file() == str(root / "docker-compose.yml")
 
-    assert module.default_compose_file() == str(expected)
+    monkeypatch.setenv("DEV_MODE", "true")
+    assert module.default_compose_file() == str(root / "docker-compose.debug.yml")
+    assert module.default_project_name() == "jk-utbildnings-intyg-debug"
 
 
-def test_default_compose_file_falls_back_to_standard_file(tmp_path):
+def test_default_compose_file_falls_back_to_standard_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEV_MODE", "false")
     module = _load_module()
     module.repo_root = lambda: tmp_path
 
@@ -68,6 +175,7 @@ def test_build_venv_command_raises_clear_error(tmp_path):
 
 def test_run_compose_action_cycle_orders_commands():
     module = _load_module()
+    module._gather_statuses = lambda args: "Simulerad status"
     events: list[dict[str, object]] = []
 
     module.build_pytest_command = lambda root: ["venv/bin/pytest"]

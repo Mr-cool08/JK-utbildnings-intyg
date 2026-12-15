@@ -23,20 +23,16 @@ jobs:
           POSTGRES_USER: ci
           POSTGRES_PASSWORD: ci
           POSTGRES_DB: ci
-          DEMO_USER_NAME: ci
-          DEMO_USER_EMAIL: ci@example.com
-          DEMO_USER_PASSWORD: ci
-          DEMO_SUPERVISOR_ORGNR: ci
-          DEMO_SECRET_KEY: ci
-          DEMO_SUPERVISOR_PASSWORD: ci
-          DEMO_SUPERVISOR_EMAIL: ci@example.com
-          DEMO_SUPERVISOR_NAME: ci
-          DEMO_HASH_SALT: ci
-          DEMO_USER_PERSONNUMMER: 199001011234
+          DEV_MODE: "false"
         run: |
           cp .example.env .env
           docker compose -f docker-compose.yml config --quiet
           docker compose -f docker-compose.yml build
 
-      - name: Build development compose
-        run: docker compose -f docker-compose.yml build
+      - name: Build and verify isolated debug app
+        env:
+          DEV_MODE: "true"
+        run: |
+          docker compose -f docker-compose.debug.yml config --quiet
+          docker compose -f docker-compose.debug.yml up --build --wait --wait-timeout 120 app
+          docker compose -f docker-compose.debug.yml exec -T app test -s /app/instance/debug/utbildningsintyg.sqlite3

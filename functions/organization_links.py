@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import logging
-import os
 from typing import Any, Callable, TypedDict
 
 from sqlalchemy import Connection, func, insert, select, update
@@ -29,14 +27,10 @@ from functions.hashing import (
 )
 from functions.logging import configure_module_logger, mask_hash
 from functions.private_account_lock import lock_private_account_writes
-from functions.requests import as_bool
 from functions.supervisors import get_company_portal_logins, portal_access_references
 
 
 logger = configure_module_logger(__name__)
-DEV_MODE = as_bool(os.getenv("DEV_MODE"))
-if DEV_MODE:
-    logger.setLevel(logging.DEBUG)
 
 
 class _OrganizationLinkDecisionFields(TypedDict):

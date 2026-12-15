@@ -27,15 +27,7 @@ def _patch_main_runtime(
 
     def fake_run(cmd, check=True, **kwargs):
         calls.append((list(cmd), kwargs.get("cwd")))
-        if list(cmd) == [
-            "docker",
-            "compose",
-            "-f",
-            "docker-compose.yml",
-            "config",
-            "--format",
-            "json",
-        ]:
+        if list(cmd)[-3:] == ["config", "--format", "json"]:
             services = {service_name: {} for service_name in compose_services}
             config = {"name": project_name, "services": services}
             return subprocess.CompletedProcess(cmd, 0, json.dumps(config), "")
@@ -113,7 +105,7 @@ def test_build_pytest_environment_overrides_conflicting_env(monkeypatch, tmp_pat
     env = ua._build_pytest_environment(tmp_path)
 
     assert env["DATABASE_URL"] == "sqlite:///:memory:"
-    assert env["DEV_MODE"] == "true"
+    assert env["DEV_MODE"] == "false"
     assert env["DISABLE_EMAILS"] == "true"
     assert env["secret_key"] == "test-secret-key"
     assert Path(env["LOG_FILE"]).parent == tmp_path / ".pytest_tmp" / "logs"
@@ -199,7 +191,7 @@ def test_main_runs_pytest_with_deterministic_test_env(monkeypatch):
 
     assert pytest_call["env"] is not None
     assert pytest_call["env"]["DATABASE_URL"] == "sqlite:///:memory:"
-    assert pytest_call["env"]["DEV_MODE"] == "true"
+    assert pytest_call["env"]["DEV_MODE"] == "false"
     assert pytest_call["env"]["DISABLE_EMAILS"] == "true"
 
 
@@ -216,11 +208,15 @@ def test_main_runs_compose_up_without_scale_flags(monkeypatch):
     assert "--scale" not in up_command
 
 
-@pytest.mark.parametrize("dev_mode", [None, "false", "1", "TRUE", "true"])
-def test_main_stops_dev_http_only_when_dev_mode_is_disabled(monkeypatch, dev_mode):
+@pytest.mark.parametrize(
+    "dev_mode,debug",
+    [(None, False), ("false", False), ("1", False), ("TRUE", True), ("true", True)],
+)
+def test_main_keeps_debug_stack_separate(monkeypatch, dev_mode, debug):
     calls = []
+    services = ("app", "dev_http") if debug else ("app", "postgres")
     _patch_main_runtime(
-        monkeypatch, calls, compose_services=("app", "postgres", "dev_http")
+        monkeypatch, calls, compose_services=services, cron_marker="cron-ensure"
     )
     if dev_mode is None:
         monkeypatch.delenv("DEV_MODE", raising=False)
@@ -230,17 +226,19 @@ def test_main_stops_dev_http_only_when_dev_mode_is_disabled(monkeypatch, dev_mod
     ua.main()
 
     commands = [command for command, _ in calls]
-    proxy_stop = ua._compose_command("--profile", "dev-http", "stop", "dev_http")
-    regular_stop = ua._compose_command("stop")
-    up_command = _find_command_prefix(calls, ua._compose_command("up", "-d"))
-    assert regular_stop in commands
-    if dev_mode == "true":
-        assert proxy_stop not in commands
-        assert "dev_http" in up_command
+    prefix = ["docker", "compose", "-f"]
+    if debug:
+        prefix.extend([
+            "docker-compose.debug.yml", "--project-name", "jk-utbildnings-intyg-debug"
+        ])
     else:
-        assert commands.count(proxy_stop) == 1
-        assert commands.index(proxy_stop) < commands.index(regular_stop)
-        assert "dev_http" not in up_command
+        prefix.append("docker-compose.yml")
+    for command in commands:
+        if command[:2] == ["docker", "compose"]:
+            assert command[:len(prefix)] == prefix
+    assert [*prefix, "stop"] in commands
+    assert [*prefix, "up", "-d", *services] in commands
+    assert (["cron-ensure"] in commands) is not debug
 
 
 def test_main_prunes_only_its_compose_project_after_startup(monkeypatch):
@@ -294,20 +292,12 @@ def test_build_compose_up_command_excludes_expiry_reminder():
     ]
 
 
-@pytest.mark.parametrize("dev_mode", [None, "false", "true", "1", "TRUE"])
-@pytest.mark.parametrize("profile_active", [False, True])
-def test_compose_up_selects_dev_proxy_only_in_dev_mode(dev_mode, profile_active):
+def test_compose_up_ignores_dev_services_in_production():
     services = {name: {} for name in (
-        "app", "postgres", "postgres_backup", "expiry_reminder",
+        "app", "postgres", "postgres_backup", "expiry_reminder", "dev_http", "vscode",
     )}
-    if profile_active:
-        services["dev_http"] = {}
-
-    env = {} if dev_mode is None else {"DEV_MODE": dev_mode}
-    command = ua._build_compose_up_command({"services": services}, env)
+    command = ua._build_compose_up_command({"services": services}, {})
     expected = ["app", "postgres", "postgres_backup"]
-    if dev_mode == "true":
-        expected.append("dev_http")
     assert command == ua._compose_command("up", "-d", *expected)
 
 

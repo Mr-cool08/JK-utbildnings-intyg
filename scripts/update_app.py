@@ -42,6 +42,8 @@ from typing import Any, Iterable, List
 from dotenv import load_dotenv
 
 COMPOSE_FILE = "docker-compose.yml"
+DEBUG_COMPOSE_FILE = "docker-compose.debug.yml"
+DEBUG_PROJECT = "jk-utbildnings-intyg-debug"
 DEFAULT_EXPIRY_REMINDER_CRON_SCHEDULE = "0 7 1 * *"
 EXPIRY_REMINDER_CRON_MARKER = "# jk-utbildnings-intyg expiry_reminder"
 
@@ -85,9 +87,17 @@ def _run(cmd: Iterable[str], **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(list(cmd), check=True, **kwargs)
 
 
-def _compose_command(*args: str) -> list[str]:
-    """Build a docker compose command for the main compose file."""
+def _is_debug_environment(env: dict[str, str]) -> bool:
+    return env.get("DEV_MODE", "").strip().lower() == "true"
 
+
+def _compose_command(*args: str, env: dict[str, str] | None = None) -> list[str]:
+    # Använd aldrig produktionsprojektets namn, nät eller volymer i debugläge.
+    if env is not None and _is_debug_environment(env):
+        return [
+            "docker", "compose", "-f", DEBUG_COMPOSE_FILE,
+            "--project-name", DEBUG_PROJECT, *args,
+        ]
     return ["docker", "compose", "-f", COMPOSE_FILE, *args]
 
 
@@ -121,7 +131,7 @@ def _command_exists(command: str) -> bool:
 
 def _read_compose_config(root: Path, compose_env: dict[str, str]) -> dict[str, Any]:
     result = _run(
-        _compose_command("config", "--format", "json"),
+        _compose_command("config", "--format", "json", env=compose_env),
         cwd=root,
         env=compose_env,
         capture_output=True,
@@ -139,8 +149,9 @@ def _build_compose_up_command(
     """Build a compose up command that excludes one-shot reminder services."""
 
     services = list((config.get("services") or {}).keys())
-    dev_mode = compose_env.get("DEV_MODE") == "true"
-    excluded_services = {"expiry_reminder", "dev_http"}
+    excluded_services = {"expiry_reminder"}
+    if not _is_debug_environment(compose_env):
+        excluded_services.update({"dev_http", "vscode"})
     filtered_services = [
         service
         for service in services
@@ -149,10 +160,7 @@ def _build_compose_up_command(
     if not filtered_services:
         raise RuntimeError("Inga docker compose-tjanster kunde startas.")
 
-    if dev_mode:
-        # Ett explicit tjänstenamn aktiverar dess profil utan fler dev-tjänster.
-        filtered_services.append("dev_http")
-    return _compose_command("up", "-d", *filtered_services)
+    return _compose_command("up", "-d", *filtered_services, env=compose_env)
 
 
 def _load_project_environment(root: Path) -> None:
@@ -172,7 +180,7 @@ def _build_pytest_environment(root: Path) -> dict[str, str]:
     env.update(
         {
             "DATABASE_URL": "sqlite:///:memory:",
-            "DEV_MODE": "true",
+            "DEV_MODE": "false",
             "DISABLE_EMAILS": "true",
             "LOG_FILE": os.fspath(log_dir / "pytest.log"),
             "admin_username": "test_admin",
@@ -316,7 +324,7 @@ def main() -> None:
     compose_env["POSTGRES_PUBLIC_PORT"] = _get_valid_postgres_public_port()
 
     # 1. container status
-    _run(_compose_command("ps", "--all"), cwd=root, env=compose_env)
+    _run(_compose_command("ps", "--all", env=compose_env), cwd=root, env=compose_env)
 
 
     # 3. wait and optionally update OS packages
@@ -346,7 +354,7 @@ def main() -> None:
     _run([*pytest_cmd], cwd=root, env=_build_pytest_environment(root))
 
     # 8.5 pull images
-    _run(_compose_command("pull"), cwd=root, env=compose_env)
+    _run(_compose_command("pull", env=compose_env), cwd=root, env=compose_env)
 
     # Läs Compose-konfigurationen innan några tjänster stoppas.
     config = _read_compose_config(root, compose_env)
@@ -355,22 +363,18 @@ def main() -> None:
         raise RuntimeError("Kunde inte fastställa namnet på Docker Compose-projektet.")
     compose_up = _build_compose_up_command(config, compose_env)
 
-    # En profilbaserad proxy ingår inte i ett vanligt compose stop.
-    # Stoppa därför dev_http uttryckligen när utvecklingsläget är avstängt.
-    if compose_env.get("DEV_MODE") != "true":
-        _run(
-            _compose_command("--profile", "dev-http", "stop", "dev_http"),
-            cwd=root,
-            env=compose_env,
-        )
-
     # 8. stop containers
-    _run(_compose_command("stop"), cwd=root, env=compose_env)
+    _run(_compose_command("stop", env=compose_env), cwd=root, env=compose_env)
 
     # 9. rebuild & up without cache
-    _run(_compose_command("build", "--no-cache"), cwd=root, env=compose_env)
+    _run(
+        _compose_command("build", "--no-cache", env=compose_env),
+        cwd=root,
+        env=compose_env,
+    )
     _run(compose_up, cwd=root, env=compose_env)
-    _ensure_expiry_reminder_cron(root)
+    if not _is_debug_environment(compose_env):
+        _ensure_expiry_reminder_cron(root)
 
     # 13. show stats for 60 seconds
     proc = subprocess.Popen(["docker", "stats", "--all"], cwd=root)

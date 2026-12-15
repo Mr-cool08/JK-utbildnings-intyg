@@ -412,74 +412,45 @@ def test_create_database_syncs_postgres_primary_key_sequences(monkeypatch):
     assert sync_calls == ["postgresql"]
 
 
-def test_create_database_falls_back_to_sqlite_in_dev_mode(monkeypatch, tmp_path):
-    monkeypatch.setenv("DATABASE_INIT_MAX_ATTEMPTS", "2")
+def test_debug_database_ignores_configured_postgres(monkeypatch, tmp_path):
+    database_url = "postgresql://user:pass@postgres:5432/testdb"
+    monkeypatch.setattr(database_module, "APP_ROOT", str(tmp_path))
     monkeypatch.setenv("DEV_MODE", "true")
-    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@postgres:5432/testdb")
-    monkeypatch.setenv("LOCAL_TEST_DB_PATH", str(tmp_path / "dev-fallback.db"))
-    monkeypatch.setattr(database_module.time, "sleep", lambda _seconds: None)
-    monkeypatch.setattr(
-        database_module,
-        "_switch_postgres_host_after_dns_error",
-        lambda _engine, _exc: False,
-    )
-    monkeypatch.setattr(database_module, "run_migrations", lambda _engine: None)
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    functions.reset_engine()
+    try:
+        engine = functions.get_engine()
+        assert database_module.is_debug_database(engine)
+        assert engine.url.get_backend_name() == "sqlite"
+        assert os.environ["DATABASE_URL"] == database_url
+    finally:
+        functions.reset_engine()
 
-    class _FakeConn:
-        dialect = sqlite.dialect()
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            return False
-
-        def execute(self, *_args, **_kwargs):
-            return None
-
-    class _FakeEngine:
-        def __init__(self, backend_name):
-            self.url = SimpleNamespace(get_backend_name=lambda: backend_name)
-
-        def begin(self):
-            return _FakeConn()
-
-    def _current_engine():
-        db_url = os.getenv("DATABASE_URL", "")
-        backend_name = "sqlite" if db_url.startswith("sqlite") else "postgresql"
-        return _FakeEngine(backend_name)
-
-    attempted_backends = []
-
-    def _fake_create_all(engine):
-        backend_name = engine.url.get_backend_name()
-        attempted_backends.append(backend_name)
-        if backend_name == "postgresql":
-            raise OperationalError("SELECT 1", {}, Exception("connection refused"))
-
-    reset_calls = []
-    monkeypatch.setattr(database_module, "get_engine", _current_engine)
-    monkeypatch.setattr(database_module.metadata, "create_all", _fake_create_all)
-    monkeypatch.setattr(database_module, "reset_engine", lambda: reset_calls.append(True))
-    monkeypatch.setattr(
-        database_module,
-        "inspect",
-        lambda _conn: SimpleNamespace(
-            get_columns=lambda _table: [{"name": "categories"}, {"name": "note"}],
-            get_table_names=lambda: [
-                functions.password_resets_table.name,
-                functions.supervisor_password_resets_table.name,
-                functions.admin_audit_log_table.name,
-            ],
-        ),
-    )
-
-    database_module.create_database()
-
-    assert attempted_backends == ["postgresql", "postgresql", "sqlite"]
-    assert reset_calls == [True]
-    assert os.environ["DATABASE_URL"].startswith("sqlite:///")
-    assert "dev-fallback.db" in os.environ["DATABASE_URL"]
+def test_debug_database_and_cached_engine_are_isolated(monkeypatch, tmp_path):
+    monkeypatch.setattr(database_module, "APP_ROOT", str(tmp_path))
+    regular = tmp_path / "regular.sqlite3"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{regular}")
+    functions.reset_engine()
+    try:
+        ordinary_engine = functions.get_engine()
+        monkeypatch.setenv("DEV_MODE", "true")
+        functions.create_database()
+        debug_engine = functions.get_engine()
+        assert ordinary_engine is not debug_engine
+        assert database_module.is_debug_database(debug_engine)
+        assert not regular.exists()
+        monkeypatch.setenv("DEV_MODE", "false")
+        assert functions.get_engine().url == ordinary_engine.url
+        assert not database_module.is_debug_database(debug_engine)
+        monkeypatch.setenv("DATABASE_URL", str(debug_engine.url))
+        with pytest.raises(RuntimeError, match="Debugdatabasen"):
+            functions._build_engine()
+        monkeypatch.setenv("DEV_MODE", "true")
+        with pytest.raises(RuntimeError, match="Debugdatabasen"):
+            functions._build_engine()
+    finally:
+        functions.reset_engine()
 
 
 def test_create_database_does_not_fallback_to_sqlite_without_dev_mode(monkeypatch):

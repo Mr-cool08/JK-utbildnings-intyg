@@ -222,8 +222,12 @@ def test_company_address_change_accepts_reauthenticated_portal_owner(company_db,
         company_db, _OLD, _OLD, relation=_OLD,
     )
     route = "/kontouppgifter/epostbyte"
-    assert _company_login_action(company_id, login_id, "login_email", email=_NEW).status_code == 303
+    link = f'href="{route}"'
     portal = _open_company_portal(password)
+    assert link not in _dashboard(portal)
+
+    assert _company_login_action(company_id, login_id, "login_email", email=_NEW).status_code == 303
+    assert link in _dashboard(portal)
     page = portal.get(route)
     assert page.status_code == 200 and _NEW in page.get_data(as_text=True)
     operation = re.search(r'name="request_id" value="([0-9]+)"', page.get_data(as_text=True))
@@ -234,11 +238,24 @@ def test_company_address_change_accepts_reauthenticated_portal_owner(company_db,
         "request_id": operation[1], "password": password, "csrf_token": csrf,
     }).status_code == 200
     _assert_updated_contact(company_db, address=_OLD, connection=_OLD)
+    assert link not in _dashboard(portal)
 
     with app.app_context():
         assert account_email_changes.confirm_link(change_links[False])
     _assert_updated_contact(company_db, address=_NEW, connection=_NEW)
     assert _open_company_portal(password).get(pdf_url).status_code == 200
+
+
+def test_company_dashboard_hides_expired_email_change(company_db, change_links, monkeypatch):
+    company_id, login_id, password, _ = _seed_active_contact(company_db, _OLD, _OLD)
+    portal = _open_company_portal(password)
+    assert _company_login_action(company_id, login_id, "login_email", email=_NEW).status_code == 303
+    assert "Bekräfta e-postbyte" in _dashboard(portal)
+
+    with company_db.connect() as conn:
+        expiry = conn.scalar(select(account_email_changes._CHANGES.c.expires_at))
+    monkeypatch.setattr(account_email_changes, "time", lambda: expiry)
+    assert "Bekräfta e-postbyte" not in _dashboard(portal)
 
 
 @pytest.mark.parametrize("hashed_credential", [True, False], ids=["hash", "plaintext"])

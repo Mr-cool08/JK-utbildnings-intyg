@@ -32,6 +32,11 @@ node_modules/
 
 # App local data
 uploads/
+instance/
+.env
+*.env
+*.db
+*.sqlite3
 
 artifacts/pytesttmp/
 artifacts/pytesttmp/**

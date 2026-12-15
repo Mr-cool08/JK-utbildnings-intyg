@@ -86,14 +86,15 @@ def is_admin_path() -> bool:
     )
 
 
+def admin_session_unexpired() -> bool:
+    expires = session.get("admin_expires_at")
+    return type(expires) is int and datetime.now(timezone.utc).timestamp() < expires
+
+
 def _session_actor() -> AdminIdentity | None:
     admin_id = session.get("admin_id")
     version = session.get("admin_version")
-    expires = session.get("admin_expires_at")
-    if (
-        type(admin_id) is int and type(version) is int and type(expires) is int
-        and datetime.now(timezone.utc).timestamp() < expires
-    ):
+    if type(admin_id) is int and type(version) is int and admin_session_unexpired():
         identity = session_identity(admin_id, version)
         if identity:
             session.setdefault("admin_logged_in", True)
@@ -193,14 +194,12 @@ def admin_context() -> dict[str, Any]:
         if path.startswith(prefix):
             section = root
             break
-    search_return = request.args.get("sokretur", "")
     return {
         "admin_identity": g.get("admin_actor") if is_admin_path() else None,
         "admin_csrf_token": csrf_token,
         "admin_local_time": local_admin_time,
         "admin_has_endpoint": lambda endpoint: endpoint in current_app.view_functions,
         "admin_section": section,
-        "admin_search_return": search_return if len(search_return) <= 1024 else "",
     }
 
 

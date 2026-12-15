@@ -1,58 +1,52 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
 import logging
-from pathlib import Path
+import os
 import re
 from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
 
 from functions import logging as logging_utils
+from functions.notifications.critical_events import EmailErrorHandler
 
 
-def _reset_logger(logger: logging.Logger) -> None:
-    logger.handlers = []
-    logger.setLevel(logging.NOTSET)
-    logger.propagate = True
-    if hasattr(logger, "_jk_configured"):
-        delattr(logger, "_jk_configured")
-
-
-def test_configure_module_logger_inits_without_root_handlers():
-    root_logger = logging.getLogger()
-    original_handlers = list(root_logger.handlers)
-    original_level = root_logger.level
+@pytest.fixture
+def isolated_root(monkeypatch, tmp_path):
+    root = logging.getLogger()
+    original_level = root.level
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setenv("DEV_MODE", "false")
+    monkeypatch.setenv("LOG_FILE", str(tmp_path / "test.log"))
+    monkeypatch.delenv("LOG_LEVEL", raising=False)
     try:
-        root_logger.handlers = []
-        root_logger.setLevel(logging.NOTSET)
-
-        logger = logging_utils.configure_module_logger("jk.test")
-
-        assert logger.handlers == root_logger.handlers
-        assert len(logger.handlers) == 1
-        assert logger.propagate is False
-        assert logger.level == logging.INFO
+        yield root
     finally:
-        root_logger.handlers = original_handlers
-        root_logger.setLevel(original_level)
+        for handler in root.handlers:
+            handler.close()
+        root.setLevel(original_level)
 
 
-def test_configure_module_logger_reuses_existing_handlers():
-    root_logger = logging.getLogger()
-    original_handlers = list(root_logger.handlers)
-    original_level = root_logger.level
-    try:
-        handler = logging.StreamHandler()
-        root_logger.handlers = [handler]
-        root_logger.setLevel(logging.WARNING)
+def test_configure_module_logger_inits_without_root_handlers(isolated_root):
+    isolated_root.handlers = []
+    logger = logging_utils.configure_module_logger("jk.test")
 
-        logger = logging_utils.configure_module_logger("jk.reuse")
-        second_call_logger = logging_utils.configure_module_logger("jk.reuse")
+    assert len(isolated_root.handlers) == 1
+    assert logger.hasHandlers()
+    assert logger.getEffectiveLevel() == logging.INFO
 
-        assert logger is second_call_logger
-        assert logger.handlers == [handler]
-        assert logger.propagate is False
-        assert getattr(logger, "_jk_configured", False) is True
-    finally:
-        root_logger.handlers = original_handlers
-        root_logger.setLevel(original_level)
+
+def test_configure_module_logger_reuses_existing_handlers(isolated_root):
+    handler = logging.StreamHandler()
+    isolated_root.handlers = [handler]
+
+    logger = logging_utils.configure_module_logger("jk.reuse")
+    second_call_logger = logging_utils.configure_module_logger("jk.reuse")
+
+    assert logger is second_call_logger
+    assert isolated_root.handlers == [handler]
+    assert not logger.handlers
+    assert logger.propagate
 
 
 def test_app_timezone_formatter_uses_stockholm_by_default(monkeypatch):
@@ -229,109 +223,97 @@ def test_mask_sql_parameters_masks_mapping_and_batch_values():
     assert logging_utils.mask_sql_parameters(None) is None
 
 
-def test_bootstrap_logging_returns_configured_module_logger(monkeypatch):
+def test_bootstrap_logging_returns_configured_module_logger(monkeypatch, isolated_root):
     monkeypatch.setenv("SERVICE_LOG_LEVEL", "error")
 
-    root_logger = logging.getLogger()
-    original_handlers = list(root_logger.handlers)
-    original_level = root_logger.level
-    target_logger = logging.getLogger("jk.bootstrap")
-    original_target_handlers = list(target_logger.handlers)
-    original_target_level = target_logger.level
-    original_target_propagate = target_logger.propagate
-    had_config_flag = hasattr(target_logger, "_jk_configured")
-    original_config_flag = getattr(target_logger, "_jk_configured", False)
+    logger = logging_utils.bootstrap_logging(
+        "jk.bootstrap",
+        level_env_vars=("SERVICE_LOG_LEVEL", "LOG_LEVEL"),
+    )
 
-    try:
-        root_logger.handlers = []
-        root_logger.setLevel(logging.NOTSET)
-        target_logger.handlers = []
-        target_logger.setLevel(logging.NOTSET)
-        target_logger.propagate = True
-        if had_config_flag:
-            delattr(target_logger, "_jk_configured")
-
-        logger = logging_utils.bootstrap_logging(
-            "jk.bootstrap",
-            level_env_vars=("SERVICE_LOG_LEVEL", "LOG_LEVEL"),
-        )
-
-        assert logger is target_logger
-        assert logger.propagate is False
-        assert logger.level == logging.ERROR
-        assert root_logger.level == logging.ERROR
-        assert len(logger.handlers) >= 1
-    finally:
-        for handler in list(root_logger.handlers):
-            try:
-                handler.close()
-            except Exception:
-                pass
-        root_logger.handlers = original_handlers
-        root_logger.setLevel(original_level)
-        target_logger.handlers = original_target_handlers
-        target_logger.setLevel(original_target_level)
-        target_logger.propagate = original_target_propagate
-        if had_config_flag:
-            setattr(target_logger, "_jk_configured", original_config_flag)
-        elif hasattr(target_logger, "_jk_configured"):
-            delattr(target_logger, "_jk_configured")
+    assert logger is logging.getLogger("jk.bootstrap")
+    assert logger.getEffectiveLevel() == isolated_root.level == logging.ERROR
+    assert logger.hasHandlers()
 
 
-def test_log_level_controls_module_loggers_without_module_overrides(monkeypatch):
+@pytest.mark.parametrize(
+    "configured, expected",
+    [
+        ("", logging.INFO),
+        ("felaktig", logging.INFO),
+        ("NOTSET", logging.INFO),
+        (" warning ", logging.WARNING),
+        ("DEBUG", logging.DEBUG),
+        ("ERROR", logging.ERROR),
+        ("CRITICAL", logging.CRITICAL),
+    ],
+)
+def test_log_level_controls_module_loggers(monkeypatch, isolated_root, configured, expected):
+    monkeypatch.setenv("LOG_LEVEL", configured)
+    logging_utils.configure_root_logging()
+
+    assert isolated_root.level == expected
+    for name in ("functions", "functions.admin", "functions.pdf_storage", "functions.hashing"):
+        assert logging_utils.configure_module_logger(name).getEffectiveLevel() == expected
+
+
+def test_debug_logging_overrides_and_restores_level(monkeypatch, isolated_root):
     monkeypatch.setenv("LOG_LEVEL", "ERROR")
+    early_logger = logging_utils.configure_module_logger("functions.test")
+    logging_utils.configure_root_logging()
+    assert early_logger.getEffectiveLevel() == logging.ERROR
+    assert any(isinstance(handler, EmailErrorHandler) for handler in isolated_root.handlers)
 
-    root_logger = logging.getLogger()
-    original_handlers = list(root_logger.handlers)
-    original_level = root_logger.level
-    module_names = [
-        "functions",
-        "functions.admin",
-        "functions.pdf_storage",
-        "functions.hashing",
-    ]
-    module_loggers = [logging.getLogger(name) for name in module_names]
-    original_module_states = [
-        {
-            "handlers": list(module_logger.handlers),
-            "level": module_logger.level,
-            "propagate": module_logger.propagate,
-            "has_flag": hasattr(module_logger, "_jk_configured"),
-            "flag": getattr(module_logger, "_jk_configured", False),
-        }
-        for module_logger in module_loggers
-    ]
+    monkeypatch.setenv("DEV_MODE", "true")
+    logging_utils.configure_root_logging()
+    logging_utils.configure_root_logging()
+    assert early_logger.getEffectiveLevel() == isolated_root.level == logging.DEBUG
+    assert not any(isinstance(handler, EmailErrorHandler) for handler in isolated_root.handlers)
+    assert os.environ["LOG_LEVEL"] == "ERROR"
+    early_logger.debug("Felsökning")
 
-    try:
-        _reset_logger(root_logger)
-        for module_logger in module_loggers:
-            _reset_logger(module_logger)
+    monkeypatch.setenv("DEV_MODE", "false")
+    logging_utils.configure_root_logging()
+    assert early_logger.getEffectiveLevel() == logging.ERROR
+    early_logger.debug("Ska inte synas")
 
-        logging_utils.configure_root_logging()
+    output = Path(os.environ["LOG_FILE"]).read_text(encoding="utf-8")
+    assert output.count("Felsökning") == 1
+    assert "Ska inte synas" not in output
 
-        for module_name in module_names:
-            module_logger = logging_utils.configure_module_logger(module_name)
-            assert module_logger.level == logging.ERROR
-            assert module_logger.getEffectiveLevel() == logging.ERROR
 
-        assert root_logger.level == logging.ERROR
-    finally:
-        for handler in list(root_logger.handlers):
-            try:
-                handler.close()
-            except Exception:
-                pass
-        root_logger.handlers = original_handlers
-        root_logger.setLevel(original_level)
+def test_default_debug_log_is_separate(monkeypatch, isolated_root, tmp_path):
+    monkeypatch.delenv("LOG_FILE")
+    monkeypatch.setenv("LOG_DIR", str(tmp_path))
+    logging_utils.configure_root_logging()
+    isolated_root.info("Ordinarie drift")
 
-        for module_logger, state in zip(module_loggers, original_module_states):
-            module_logger.handlers = state["handlers"]
-            module_logger.setLevel(state["level"])
-            module_logger.propagate = state["propagate"]
-            if state["has_flag"]:
-                setattr(module_logger, "_jk_configured", state["flag"])
-            elif hasattr(module_logger, "_jk_configured"):
-                delattr(module_logger, "_jk_configured")
+    monkeypatch.setenv("DEV_MODE", "true")
+    logging_utils.configure_root_logging()
+    isolated_root.debug("Lokal testdata")
+
+    monkeypatch.setenv("DEV_MODE", "false")
+    logging_utils.configure_root_logging()
+    isolated_root.info("Tillbaka i drift")
+
+    ordinary = (tmp_path / "app.log").read_text(encoding="utf-8")
+    debug = (tmp_path / "debug.log").read_text(encoding="utf-8")
+    assert "Ordinarie drift" in ordinary and "Tillbaka i drift" in ordinary
+    assert "Lokal testdata" not in ordinary
+    assert "Lokal testdata" in debug and "Tillbaka i drift" not in debug
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["functions.notifications.critical_events", "functions.emails.service"],
+)
+def test_email_log_does_not_trigger_new_email(monkeypatch, isolated_root, name):
+    monkeypatch.setattr(
+        "functions.notifications.critical_events.send_unified_notification",
+        lambda **kwargs: pytest.fail("E-postloggning får inte utlösa fler utskick"),
+    )
+    logging_utils.configure_root_logging()
+    logging_utils.configure_module_logger(name).error("Fel vid avisering")
 
 
 def test_app_uses_module_logger_instead_of_direct_logging_calls():
@@ -347,5 +329,6 @@ def test_app_uses_module_logger_instead_of_direct_logging_calls():
         "NOTSET",
         "StreamHandler",
         "getLogger",
+        "getLevelName",
     }
     assert set(matches).issubset(allowed_logging_attributes)

@@ -17,7 +17,8 @@ def _force_test_environment() -> None:
     os.environ["admin_username"] = "test_admin"
     os.environ["admin_password"] = "test_password_123"
     os.environ["secret_key"] = "test-secret-key"
-    os.environ["DEV_MODE"] = "true"
+    os.environ["DEV_MODE"] = "false"
+    os.environ["LOG_LEVEL"] = "INFO"
     os.environ["DISABLE_EMAILS"] = "true"
 
 
@@ -26,7 +27,8 @@ _force_test_environment()
 # Ensure tests keep log output inside the workspace to avoid temp-dir permission issues.
 _test_log_dir = Path(__file__).resolve().parents[1] / ".pytest_tmp" / "logs"
 _test_log_dir.mkdir(parents=True, exist_ok=True)
-_test_log_file = os.fspath(_test_log_dir / "pytest.log")
+# På Windows kan en loggfil inte roteras medan en annan arbetare har den öppen.
+_test_log_file = os.fspath(_test_log_dir / f"pytest-{os.getpid()}.log")
 os.environ["LOG_FILE"] = _test_log_file
 import app  # noqa: E402
 import functions  # noqa: E402
@@ -102,6 +104,19 @@ def empty_db(tmp_path, monkeypatch):
 def unused_empty_db(empty_db):
     # Alias fixture so tests can use an underscored name without Ruff warnings.
     return empty_db
+
+
+@pytest.fixture
+def debug_db(tmp_path, monkeypatch):
+    # Varje test får en egen debugkatalog, även med flera pytest-processer.
+    monkeypatch.setattr(functions.database, "APP_ROOT", str(tmp_path))
+    monkeypatch.setenv("DEV_MODE", "true")
+    functions.reset_engine()
+    try:
+        functions.create_database()
+        yield functions.get_engine()
+    finally:
+        functions.reset_engine()
 
 
 @pytest.fixture

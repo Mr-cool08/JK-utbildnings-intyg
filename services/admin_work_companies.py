@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hmac import compare_digest
-from itertools import takewhile
+from itertools import groupby, takewhile
 from typing import Any
 
 from functions.admin_csv import csv_line
@@ -21,7 +21,6 @@ from sqlalchemy import (
     Table,
     and_,
     delete,
-    distinct,
     false,
     func,
     insert,
@@ -52,7 +51,7 @@ from functions.database import (
     users_table,
 )
 from functions.emails.service import normalize_valid_email
-from functions.hashing import _is_valid_hash, validate_orgnr
+from functions.hashing import _is_valid_hash, normalize_email_reference, validate_orgnr
 from functions.private_account_lock import lock_private_account_writes
 from functions.security import admin_record_version
 from functions.supervisors import (
@@ -977,12 +976,8 @@ def update_login_name(company_id: int, login_id: int, name: str, *, actor: int, 
                f"Ändrade kontaktperson för inloggning {login_id}.")
 
 
-def _references_for_logins(logins: list[Row[Any]]) -> dict[str, Row[Any]]:
-    return {
-        ref: row
-        for row in logins
-        for ref in _available_references(row.email) or (row.email,)
-    }
+def _exact_reference(conn: Connection, field: ColumnElement[str]) -> ColumnElement[str]:
+    return field.collate("BINARY" if conn.dialect.name == "sqlite" else "C")
 
 
 @dataclass(frozen=True)
@@ -993,12 +988,11 @@ class _CompanyRelationLogins:
     by_stored_reference: dict[str, Row[Any]]
 
     def matches(self, conn: Connection, field: ColumnElement[str]) -> ColumnElement[bool]:
-        exact_field = field.collate("BINARY" if conn.dialect.name == "sqlite" else "C")
         return or_(
             company_email_reference_matches(
                 conn, field, tuple(self.by_reference), include_legacy_spellings=True
             ),
-            exact_field.in_(tuple(self.by_stored_reference)),
+            _exact_reference(conn, field).in_(tuple(self.by_stored_reference)),
         )
 
     def login_for(self, reference: str | None) -> Row[Any] | None:
@@ -1010,35 +1004,60 @@ class _CompanyRelationLogins:
 
 
 def _company_relation_logins(
-    conn: Connection, logins: list[Row[Any]]
+    conn: Connection, logins: list[Row[Any]],
+    *, billing_aliases: Mapping[str, tuple[str, ...]] | None = None,
 ) -> _CompanyRelationLogins:
     by_id = {login.id: login for login in logins}
-    references = _administrative_membership_references(conn, logins)
-    candidates = {ref: login for login in logins for ref in references[login.id]}
-    if not candidates:
+    if billing_aliases is None:
+        by_email = _administrative_login_reference_sets(conn, (login.email for login in logins))
+        references = {login.id: by_email[login.email] for login in logins}
+    else:
+        references = {}
+        for login in logins:
+            try:
+                address = normalize_email_reference(login.email)
+            except ValueError:
+                references[login.id] = ()
+            else:
+                references[login.id] = billing_aliases.get(address, ())
+    # Ogiltiga referenser får bara matcha sin exakta lagrade stavning.
+    exact = {login.email for login in logins if not references[login.id]}
+    candidates = {ref for refs in references.values() for ref in refs}
+    if not logins:
         return _CompanyRelationLogins(by_id, references, {}, {})
 
     members = company_users_table.c
     claims = conn.execute(
         select(members.id, members.email).where(
             members.role == "foretagskonto",
-            company_email_reference_matches(
-                conn, members.email, tuple(candidates), include_legacy_spellings=True
+            or_(
+                company_email_reference_matches(
+                    conn, members.email, tuple(candidates), include_legacy_spellings=True
+                ),
+                _exact_reference(conn, members.email).in_(tuple(exact)),
             ),
         )
     ).all()
     counts = Counter(claim.email for claim in claims)
-    conflicts = set()
+    # Pröva varje inloggning mot samtliga medlemskap, även utanför den
+    # aktuella fakturasidan. Ingen adress får skriva över en annan ägare.
+    claimed_by: dict[str, set[int]] = defaultdict(set)
     for claim in claims:
-        login = candidates[claim.email.strip().lower()]
-        if claim.id != login.id:
-            conflicts.update((claim.id, login.id))
+        if claim.email not in exact:
+            claimed_by[claim.email.strip().lower()].add(claim.id)
+    conflicts = {
+        login_id for login_id, refs in references.items()
+        if not refs or any(claimed_by[ref] - {login_id} for ref in refs)
+    }
     # Vid konkurrerande medlemskap syns endast den egna, entydiga
     # skrivningen. Alla ändringar av en omtvistad referens stoppas.
     return _CompanyRelationLogins(
         by_id,
         references,
-        {ref: login for ref, login in candidates.items() if login.id not in conflicts},
+        {
+            ref: login for login in logins if login.id not in conflicts
+            for ref in references[login.id]
+        },
         {login.email: login for login in logins if login.id in conflicts and counts[login.email] == 1},
     )
 
@@ -2141,29 +2160,84 @@ def missing_billing_count_query() -> Select:
     return select(func.count()).select_from(missing.subquery())
 
 
-def _billing_rows(conn: Connection, rows) -> list[dict[str, Any]]:
-    if not rows:
-        return []
-    logins = _logins(conn, tuple(row.id for row in rows))
-    relations = supervisor_connections_table
-    counts = union_all(
-        *(
-            select(
-                literal(row.id).label("company_id"),
-                func.count(distinct(relations.c.user_personnummer)).label("people"),
-            ).where(relations.c.supervisor_email.in_(tuple(_references_for_logins(logins[row.id]))))
-            for row in rows
+def _billing_aliases(conn: Connection) -> dict[str, tuple[str, ...]]:
+    # En exakt ägare har alltid företräde. Bara kopplingar utan en sådan
+    # träff behöver jämföras med äldre stavningar och PBKDF2-referenser.
+    links = supervisor_connections_table.c
+    members = company_users_table.c
+    exact_owner = select(members.id).where(
+        members.role == "foretagskonto",
+        _exact_reference(conn, members.email) == links.supervisor_email,
+    ).exists()
+    unmatched = select(links.supervisor_email).distinct().where(~exact_owner)
+    aliases: dict[str, tuple[str, ...]] = {}
+    hashes = set()
+    for address in conn.scalars(unmatched):
+        refs = _available_references(address)
+        if len(refs) == 1:
+            hashes.add(refs[0])
+        elif refs:
+            aliases[refs[0]] = aliases[refs[1]] = refs
+
+    # Endast en faktisk koppling med olöst hash kräver omvänd kontroll
+    # av medlemsadresser. Ett hashat medlemskap i sig räcker inte.
+    unresolved = hashes - aliases.keys()
+    if unresolved:
+        candidates = select(members.email).where(
+            members.role == "foretagskonto", members.email.contains("@")
         )
+        with conn.execute(candidates.execution_options(yield_per=100)) as rows:
+            for address in rows.scalars():
+                refs = _available_references(address)
+                if len(refs) == 2 and refs[1] in unresolved:
+                    aliases[refs[0]] = aliases[refs[1]] = refs
+                    unresolved.remove(refs[1])
+                    if not unresolved:
+                        break
+        for reference in unresolved:
+            aliases[reference] = (reference,)
+    return aliases
+
+
+def billing_counts(
+    conn: Connection, company_ids: tuple[int, ...],
+    *, aliases: Mapping[str, tuple[str, ...]] | None = None,
+) -> dict[int, dict[str, int]]:
+    if not company_ids:
+        return {}
+    logins = _logins(conn, company_ids)
+    owners = _company_relation_logins(
+        conn, [login for group in logins.values() for login in group],
+        billing_aliases=_billing_aliases(conn) if aliases is None else aliases,
     )
-    counts_by_company = {row.company_id: row.people for row in conn.execute(counts)}
-    result = []
-    for row in rows:
-        company = _company_details(row, [])
-        company.update(
-            foretagskonto_count=len(logins[row.id]), user_count=counts_by_company[row.id]
-        )
-        result.append(company)
-    return result
+    links = supervisor_connections_table.c
+    query = (
+        select(links.user_personnummer, links.supervisor_email)
+        .where(owners.matches(conn, links.supervisor_email))
+        .order_by(links.user_personnummer)
+        .execution_options(yield_per=500)
+    )
+    # Räkna varje person en gång per företag även vid flera inloggningar.
+    # Endast en persons företag behöver hållas i minnet åt gången.
+    people: Counter[int] = Counter()
+    with conn.execute(query) as rows:
+        for _, connections in groupby(rows, key=lambda row: row.user_personnummer):
+            people.update({
+                login.company_id
+                for link in connections
+                if (login := owners.login_for(link.supervisor_email)) is not None
+            })
+    return {
+        company_id: {"foretagskonto_count": len(group), "user_count": people[company_id]}
+        for company_id, group in logins.items()
+    }
+
+
+def _billing_rows(
+    conn: Connection, rows, *, aliases: Mapping[str, tuple[str, ...]] | None = None,
+) -> list[dict[str, Any]]:
+    counts = billing_counts(conn, tuple(row.id for row in rows), aliases=aliases)
+    return [{**_company_details(row, []), **counts[row.id]} for row in rows]
 
 
 def list_billing(
@@ -2189,7 +2263,9 @@ def get_billing_people(
     with get_engine().connect() as conn:
         if not _find_company_rows(conn, (company_id,)):
             raise CompanyError("Företaget finns inte.", 404)
-        references = tuple(_references_for_logins(_logins(conn, (company_id,))[company_id]))
+        logins = _company_relation_logins(
+            conn, _logins(conn, (company_id,))[company_id], billing_aliases=_billing_aliases(conn)
+        )
         participants = (
             select(
                 relations.c.user_personnummer,
@@ -2197,7 +2273,7 @@ def get_billing_people(
                 func.min(relations.c.created_at).label("created_at"),
                 func.min(relations.c.id).label("order_id"),
             )
-            .where(relations.c.supervisor_email.in_(references))
+            .where(logins.matches(conn, relations.c.supervisor_email))
             .group_by(relations.c.user_personnummer)
             .subquery()
         )
@@ -2228,11 +2304,14 @@ def billing_csv(*, q: str = "", missing_only: bool = False, sort: str = "name") 
     sort_field, _ = _company_sort(sort)
     query = _billing_query(q, missing_only, sort).add_columns(sort_field.label("csv_position"))
     boundary = None
+    aliases = None
     while True:
         batch = _after_position(query, sort, boundary)
         with get_engine().connect() as conn:
             rows = conn.execute(batch.limit(_BATCH)).all()
-            result = _billing_rows(conn, rows)
+            if aliases is None:
+                aliases = _billing_aliases(conn)
+            result = _billing_rows(conn, rows, aliases=aliases)
         for company in result:
             yield csv_line(
                 (

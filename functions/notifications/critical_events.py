@@ -18,7 +18,6 @@ from functions.logging import AppTimezoneFormatter, collect_log_attachments, con
 
 
 logger = configure_module_logger(__name__)
-logger.setLevel(logging.INFO)
 
 load_environment()
 
@@ -50,6 +49,9 @@ class EmailErrorHandler(logging.Handler):
         try:
             # Only handle ERROR level logs (not CRITICAL - those are handled separately)
             if record.levelno != logging.ERROR:
+                return
+            # Låt inte e-postfel eller notifieringens egen loggrad starta nya utskick.
+            if record.name in {__name__, email_service.__name__}:
                 return
             if getattr(record, "skip_error_email", False):
                 return

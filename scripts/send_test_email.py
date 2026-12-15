@@ -1,13 +1,17 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
-import os, smtplib, ssl
+import os
+import smtplib
+import ssl
+import sys
 from email.message import EmailMessage
+from pathlib import Path
 
-# --- Läs .env om möjligt (valfritt) ---
-try:
-    from dotenv import load_dotenv  # pip install python-dotenv
-    load_dotenv()
-except Exception:
-    pass
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from config_loader import is_dev_mode, load_environment  # noqa: E402
+
+load_environment()
+if is_dev_mode():
+    raise SystemExit("Externa testmejl är avstängda i debugläge.")
 
 # --- Hämta env-variabler ---
 server = os.getenv("smtp_server")

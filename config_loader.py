@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
-import os
 import logging
+import os
 from pathlib import Path
 from typing import Iterable
 
@@ -14,11 +14,9 @@ from dotenv import load_dotenv
 logger = logging.getLogger(__name__)
 
 
-def _as_bool(value: str | None) -> bool:
-    # Tolka strängar som booleska värden.
-    if value is None:
-        return False
-    return value.strip().lower() in {"1", "true", "on", "ja", "yes"}
+def is_dev_mode() -> bool:
+    # Endast en uttrycklig aktivering får starta debugmiljön.
+    return os.getenv("DEV_MODE", "").strip().lower() == "true"
 
 
 def _log_dev_mode_status() -> None:
@@ -27,8 +25,7 @@ def _log_dev_mode_status() -> None:
     if raw is None or raw.strip() == "":
         return
 
-    dev_mode = _as_bool(raw)
-    normalized = "true" if dev_mode else "false"
+    normalized = "true" if is_dev_mode() else "false"
     logger.info("DEV_MODE är %s och styr utvecklingsrelaterade flaggor.", normalized)
 
 

@@ -1,12 +1,10 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
 from __future__ import annotations
 
-import logging
-import os
 from contextlib import nullcontext
 from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy import Connection, case, func, insert, select, update
+from sqlalchemy import Connection, func, insert, select, update
 from sqlalchemy.engine import Row
 from sqlalchemy.exc import IntegrityError, OperationalError
 
@@ -15,7 +13,6 @@ from functions.database import (
     companies_table,
     company_users_table,
     pending_users_table,
-    supervisor_connections_table,
     users_table,
     pending_supervisors_table,
     get_engine,
@@ -29,7 +26,6 @@ from functions.hashing import (
 )
 from functions.logging import configure_module_logger, mask_hash
 from functions.private_account_lock import lock_private_account_writes
-from functions.requests import as_bool
 from functions.supervisors import (
     company_credential_rows,
     company_email_reference_matches,
@@ -38,9 +34,6 @@ from functions.supervisors import (
 
 
 logger = configure_module_logger(__name__)
-DEV_MODE = as_bool(os.getenv("DEV_MODE"))
-if DEV_MODE:
-    logger.setLevel(logging.DEBUG)
 
 
 def _clean_optional_text(value: Optional[str], max_length: int = 2000) -> Optional[str]:
@@ -707,109 +700,22 @@ def reject_application_request(
 
 
 def list_companies_for_invoicing() -> List[Dict[str, Any]]:
-    # Returnerar företag med företagskonton och deras fakturauppgifter.
-    foretagskonto_count_expr = func.sum(
-        case((company_users_table.c.role == "foretagskonto", 1), else_=0)
-    ).label("foretagskonto_count")
+    from services.admin_work_companies import billing_counts
 
+    company = companies_table.c
+    member = company_users_table.c
+    has_login = select(member.id).where(
+        member.company_id == company.id, member.role == "foretagskonto",
+    ).exists()
     query = (
         select(
-            companies_table.c.id,
-            companies_table.c.name,
-            companies_table.c.orgnr,
-            companies_table.c.invoice_address,
-            companies_table.c.invoice_contact,
-            companies_table.c.invoice_reference,
-            foretagskonto_count_expr,
+            company.id, company.name, company.orgnr, company.invoice_address,
+            company.invoice_contact, company.invoice_reference,
         )
-        .select_from(
-            companies_table.join(
-                company_users_table,
-                company_users_table.c.company_id == companies_table.c.id,
-            )
-        )
-        .group_by(
-            companies_table.c.id,
-            companies_table.c.name,
-            companies_table.c.orgnr,
-            companies_table.c.invoice_address,
-            companies_table.c.invoice_contact,
-            companies_table.c.invoice_reference,
-        )
-        .having(foretagskonto_count_expr > 0)
-        .order_by(companies_table.c.name)
+        .where(has_login)
+        .order_by(company.name)
     )
-
     with get_engine().connect() as conn:
-        rows = conn.execute(query).fetchall()
-
-        company_ids = [int(row._mapping["id"]) for row in rows]
-        connected_user_count_by_company: Dict[int, int] = {
-            company_id: 0 for company_id in company_ids
-        }
-
-        if company_ids:
-            supervisor_rows = conn.execute(
-                select(company_users_table.c.company_id, company_users_table.c.email).where(
-                    company_users_table.c.company_id.in_(company_ids),
-                    company_users_table.c.role == "foretagskonto",
-                )
-            ).fetchall()
-
-            company_ids_by_supervisor_hash: Dict[str, set[int]] = {}
-            for row in supervisor_rows:
-                if row.company_id is None:
-                    continue
-                try:
-                    supervisor_references = email_lookup_values(row.email)
-                except ValueError:
-                    supervisor_references = (row.email,)
-                for supervisor_reference in supervisor_references:
-                    company_ids_by_supervisor_hash.setdefault(
-                        supervisor_reference, set()
-                    ).add(int(row.company_id))
-
-            if company_ids_by_supervisor_hash:
-                connection_rows = conn.execute(
-                    select(
-                        supervisor_connections_table.c.supervisor_email,
-                        supervisor_connections_table.c.user_personnummer,
-                    ).where(
-                        supervisor_connections_table.c.supervisor_email.in_(
-                            tuple(company_ids_by_supervisor_hash.keys())
-                        )
-                    )
-                ).fetchall()
-
-                connected_users_by_company: Dict[int, set[str]] = {
-                    company_id: set() for company_id in company_ids
-                }
-                for row in connection_rows:
-                    for company_id in company_ids_by_supervisor_hash.get(
-                        row.supervisor_email, set()
-                    ):
-                        connected_users_by_company[company_id].add(row.user_personnummer)
-
-                connected_user_count_by_company = {
-                    company_id: len(user_hashes)
-                    for company_id, user_hashes in connected_users_by_company.items()
-                }
-
-    companies: List[Dict[str, Any]] = []
-    for row in rows:
-        mapping = row._mapping
-        company_id = int(mapping["id"])
-        companies.append(
-            {
-                "id": company_id,
-                "name": mapping["name"],
-                "orgnr": mapping["orgnr"],
-                "invoice_address": mapping.get("invoice_address"),
-                "invoice_contact": mapping.get("invoice_contact"),
-                "invoice_reference": mapping.get("invoice_reference"),
-                "foretagskonto_count": int(mapping["foretagskonto_count"] or 0),
-                "user_count": connected_user_count_by_company.get(company_id, 0),
-            }
-        )
-
-    return companies
+        rows = conn.execute(query).mappings().all()
+        counts = billing_counts(conn, tuple(row["id"] for row in rows))
+    return [{**row, **counts[row["id"]]} for row in rows]

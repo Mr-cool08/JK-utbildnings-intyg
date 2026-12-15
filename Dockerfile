@@ -31,12 +31,12 @@ RUN python -c "import io; from PIL import Image; from services.pdf_scanner impor
 # Skapa och äg kataloger
 RUN sed -i 's/\r$//' /app/entrypoint.sh \
     && chmod +x /app/entrypoint.sh \
-    && mkdir -p /app/uploads /app/logs /config \
-    && cp .env /config/.env || true \
-    && chown -R app:app /app /config /app/uploads /app/logs
+    && mkdir -p /app/uploads /app/logs /app/instance/debug /config \
+    && chown -R app:app /app /config
 
 # Miljö
 ENV DEV_MODE=false \
+    LOG_LEVEL=INFO \
     HTTP_PORT=80 \
     HTTPS_PORT=443 \
     PYTHONUNBUFFERED=1

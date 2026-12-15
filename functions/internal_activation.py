@@ -34,6 +34,7 @@ from sqlalchemy.engine import Connection, Row
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql import ColumnElement
 
+from config_loader import is_dev_mode
 from functions.admin import log_admin_action
 from functions.database import get_engine, metadata, pending_users_table, users_table
 from functions.emails import service as email_service
@@ -137,6 +138,11 @@ class ActivationHistoryItem:
 
 
 def load_activation_key() -> bytes:
+    if is_dev_mode():
+        from functions.debug_data import debug_secret_key
+
+        # Separera testlänkarnas signering från både sessioner och driftens nyckelfil.
+        return hmac.digest(debug_secret_key().encode(), b"debug-activation", "sha256")
     path = os.getenv("INTERNAL_ACTIVATION_KEY_FILE", "")
     if path:
         try:
@@ -685,8 +691,12 @@ def _deliver_activation(row: Row, claim_id: str, key: bytes) -> bool:
             destination = urlsplit(link)
         except ValueError:
             raise ActivationConfigurationError("Webbplatsens publika adress är ogiltig.") from None
+        local_debug_url = (
+            is_dev_mode() and destination.scheme == "http"
+            and destination.hostname in {"localhost", "127.0.0.1", "::1"}
+        )
         if (
-            destination.scheme != "https"
+            (destination.scheme != "https" and not local_debug_url)
             or not destination.hostname
             or destination.username is not None
         ):

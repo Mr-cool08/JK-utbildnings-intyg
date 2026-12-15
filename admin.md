@@ -2,101 +2,306 @@
 
 ## Översikt och sökning
 
-Översikten länkar till ansökningar, väntande aktiveringar, fakturauppgifter
-och utskick som behöver följas upp. Sparade vyer finns på
-översikten för ditt eget administratörskonto.
+### Hur hittar jag en person, ett företag eller en ansökan?
 
-Använd sökrutan för att hitta privatkonton, företag och ansökningar. Sök ett
-privatkonto på namn, e-post eller internt ID. Kontrollera namn och kontostatus
-innan du väljer vad du vill göra.
+**Konton** – sök på namn, e-post eller internt ID. Du kan inte söka på personnummer.
 
-## Handläggning
+**Företag** – sök på företagsnamn eller organisationsnummer.
 
-Granska kontakt- och fakturauppgifterna i ansökans detalj innan du beslutar.
-Beslut, kontots aktivering och mejlets utfall visas var för sig. Ett
-utskicksfel efter beslut hanteras i Utskick.
+**Ansökningar** – sök på namn, e-post eller organisation. För en företagsansökan kan du ange hela organisationsnumret med eller utan bindestreck.
 
-Öppna privatkontot för att uppdatera namn, begära adressändring eller skicka
-en lösenordsåterställning. Kontoinnehavaren godkänner adressbytet och bekräftar
-den nya adressen. Återställningen går till den tidigare verifierade adressen
-fram till dess.
+Välj **Sök** och öppna rätt namn i listan. Saknas en träff? Välj **Återställ filter** och sök igen.
 
-Öppna företagskopplingarna från privatkontot eller företagsdetaljen.
-När du anger ett privatkontos interna ID i företagsvyn, välj Visa privatkonto.
-Kontrollera namnet och företagets portalinloggning innan du skickar förslaget.
-Nya kopplingar och flyttar väntar på att privatkontots innehavare godkänner
-dem i sin översikt. Vid en flytt har det tidigare företaget åtkomst tills
-innehavaren godkänner flytten. Du kan ta bort en koppling direkt. När
-privatkontot redan har begärt en koppling räcker det att du godkänner
-förfrågan för det företag som valdes. När företagets portalinloggning
-tas bort avslutas väntande förfrågningar från privatkonton till företaget.
+### Var ser jag vad som behöver göras?
 
-Läs varningen i privatkontots detaljvy innan du bekräftar att kontot ska
-raderas. Raderingen tar även bort uppgifter och intyg som hör till kontot och
-avslutar företagens åtkomst till intygen.
+Öppna **Översikt** och gå till **Att följa upp**. Välj en rad för att se obehandlade företagsansökningar, konton som väntar på aktivering, misslyckade utskick eller saknade fakturauppgifter.
 
-## Skapa standardkonto
+### Vad är skillnaden mellan aktiva användare och aktiverade privatkonton?
+
+**Aktiva användare** visar hur många privatkonton och företagsinloggningar som har använts de senaste 15 minuterna. Varje konto räknas en gång, även i flera webbläsare.
+
+**Aktiverade privatkonton** är det totala antalet aktiverade privatkonton. På **Översikt** ser du också hur många företag och sparade intyg det finns.
+
+### Hur räknas besökare i dag?
+
+Siffran uppskattar hur många webbläsarsessioner som besökt publika sidor i dag. Besök från mobil och dator räknas var för sig. Om flera flikar öppnas samtidigt vid dagens första besök kan samma session räknas flera gånger.
+
+## Privatkonton
+
+### Hur skapar jag ett privatkonto med eller utan intyg?
 
 1. Öppna **Konton** och välj **Skapa standardkonto**.
-2. Ange namn, personnummer och e-postadress. Kontrollera adressen noga.
-   Om personnumret eller adressen redan tillhör ett aktivt eller väntande
-   privatkonto behöver du öppna det befintliga kontot.
-3. Klicka på **Välj filer** om du vill lägga till intyg. Du kan också lämna
-   avsnittet tomt.
-4. Välj **Skapa konto och skicka aktiveringsmejl**. Kontrollera antalet
-   sparade intyg och mejlets status i bekräftelsen.
+2. Fyll i namn, personnummer och e-postadress. Kontrollera stavningen av adressen.
+3. Vill du lägga till intyg direkt? Klicka på **Välj filer** och ange kategori för alla filer eller för varje fil.
+4. Välj **Skapa konto och skicka aktiveringsmejl**. Kontrollera antalet sparade intyg och mejlets status.
 
-Om en fil underkänns sparas varken kontot eller intygen. Rätta uppgifterna
-på den markerade raden, byt fil eller ta bort den. Med JavaScript aktiverat
-ligger resten av filerna kvar så länge du har formuläret öppet.
+Personen får ett enda mejl, väljer lösenord via länken och ser intygen vid första inloggningen.
 
-Användaren får ett enda aktiveringsmejl, väljer lösenord via länken och
-ser alla intyg vid första inloggningen. Om mejlet inte går fram finns
-kontot och intygen kvar. Välj **Öppna Utskick** i bekräftelsen för att
-granska försöket och vid behov skicka igen. Skapa inte om kontot.
+### Varför kan jag inte skapa ett nytt konto?
 
-## Ladda upp intyg
+Om personnumret eller e-postadressen redan används, sök under **Konton** med **Alla statusar** valt. Även ett konto som väntar på aktivering kan vara registrerat. Öppna det befintliga kontot och kontrollera att uppgifterna stämmer.
 
-I båda formulären kan du markera flera filer samtidigt med **Välj filer**.
-Välj högst 20 filer i PDF, PNG eller JPG. Hela uppladdningen får vara högst
-50 MB. Bilder konverteras automatiskt till PDF.
+### Hur skickar jag ett nytt aktiveringsmejl?
 
-Ange en kategori under **Gemensamma uppgifter** eller välj en på varje
-filrad. Välj ingen utgångstid, ett exakt datum eller antal år och månader
-från uppladdningsdagen. Du kan ändra varje rad för sig. Anteckningen visas
-för användaren och får innehålla högst 300 tecken. Markera **Egen anteckning**
-och lämna fältet tomt om en fil ska sakna den gemensamma anteckningen.
-Med **Byt fil** eller **Ta bort** ändrar du bara den valda raden.
+1. Öppna personen under **Konton** och kontrollera adressen.
+2. Läs senaste försöket under **Aktivering och återställning**.
+3. Om kontot väntar på aktivering, markera bekräftelsen och välj **Skicka aktivering**.
 
-För ett befintligt konto väljer du **Ladda upp intyg** och kontrollerar
-mottagarens namn och interna ID. Här sparas de godkända filerna även om
-andra filer underkänns. Granska resultatet och välj bara de återstående
-filerna när du försöker igen i samma formulär.
+Om det första utskicket misslyckades när du skapade kontot finns kontot och intygen kvar. Välj **Öppna Utskick** i bekräftelsen. **Skapa inte om kontot.**
 
-## Utskick och påminnelser
+### Hur hjälper jag en person som har glömt sitt lösenord?
 
-Ett accepterat utskick betyder att SMTP-servern kvitterade meddelandet.
-Granska mottagare och aktuell åtgärd före återförsök. Vid okänt utfall behöver
-det tidigare försöket kunna bedömas i driftmiljön.
+Öppna det aktiva privatkontot under **Konton**. Kontrollera e-postadressen, markera bekräftelsen under **Aktivering och återställning** och välj **Skicka lösenordsåterställning**.
 
-Påminnelser visar tidigare körningar och totalsiffror för det aktuella
-urvalet. Kontrollera uppgifterna innan du bekräftar en manuell körning.
+Pågår ett e-postbyte? Länken går till den tidigare verifierade adressen tills bytet är klart.
+
+### Hur kan jag byta e-postadress eller rätta ett namn?
+
+Öppna personen under **Konton** och gå till **Kontouppgifter**.
+
+**Namn** – välj **Redigera namn**, rätta uppgiften och välj **Spara namn**.
+
+**E-post** – öppna **Starta e-postbyte**, skriv den nya adressen och välj **Starta e-postbyte**.
+
+Kontoinnehavaren behöver både godkänna bytet och bekräfta den nya adressen.
+
+### Vad försvinner om jag raderar ett privatkonto?
+
+**Raderingen går inte att ångra.** Kontot, intygen, företagskopplingarna och förfrågningarna försvinner. Även företagen förlorar åtkomst till intygen.
+
+1. Öppna personen under **Konton** och välj **Visa vad som raderas**.
+2. Kontrollera identiteten och välj om du vill skicka raderingsbesked när en giltig, entydig adress finns.
+3. Bekräfta och välj **Radera privatkonto**. Följ upp ett begärt besked i **Historik** via **Visa beskedets utfall**.
+
+## Intyg
+
+### Hur laddar jag upp intyg på ett befintligt konto?
+
+1. Öppna **Ladda upp intyg**. Ange namn, e-post eller internt ID och välj **Sök mottagare**.
+2. Kontrollera namn, ID och e-post. Klicka på **Välj mottagare** för rätt privatkonto. Även konton som väntar på aktivering kan få intyg.
+3. Klicka på **Välj filer**. Ange kategori och eventuell giltighetstid.
+4. Klicka på knappen längst ned för att ladda upp intygen och läs **Resultat per fil**.
+
+### Vilka filformat och storlekar kan jag ladda upp?
+
+Välj upp till **20 filer** på en gång. De får tillsammans vara högst **50 MB**. PDF, PNG och JPG fungerar. Bilder sparas automatiskt som PDF.
+
+Samma gränser gäller när du skapar ett standardkonto och när du laddar upp till ett befintligt konto.
+
+### Hur anger jag kategori och utgångsdatum för flera intyg?
+
+1. Välj kategori under **Gemensamma uppgifter** eller ange en kategori på varje filrad.
+2. Välj **Ingen utgångstid**, **Exakt datum** eller **Antal år och månader**. Tiden räknas från uppladdningsdagen.
+3. Ändra enskilda rader om någon fil ska ha andra uppgifter. **Byt fil** och **Ta bort** påverkar bara den raden.
+
+### Vem kan läsa anteckningen på ett intyg?
+
+**Användaren ser anteckningen.** Skriv högst 300 tecken. En gemensam anteckning gäller alla filer om du inte ändrar den på en filrad.
+
+Markera **Egen anteckning** och lämna fältet tomt om just den filen ska sakna anteckning.
+
+### En fil underkändes. Behöver jag ladda upp allt igen?
+
+**Befintligt konto** – godkända filer har redan sparats. Läs **Resultat per fil**, rätta bara de återstående raderna och välj **Försök igen med återstående filer** i samma formulär.
+
+**Nytt standardkonto** – kontot och intygen sparas först när alla filer är godkända. Håll formuläret öppet. Rätta, byt eller ta bort den markerade filen och skicka in igen.
+
+## Ansökningar
+
+### Hur godkänner eller avslår jag en ansökan?
+
+1. Öppna **Ansökningar**, välj status **Obehandlad** och klicka på **Sök**.
+2. Öppna sökandens namn. Kontrollera kontaktuppgifter och eventuella fakturauppgifter under **Inlämnade uppgifter**.
+
+**Godkänna** – välj **Godkänn ansökan**, bekräfta och välj **Spara godkännande**. Motivering är frivillig.
+
+**Avslå** – välj **Avslå ansökan**, skriv en motivering till den sökande, bekräfta och välj **Spara avslag**.
+
+### Varför saknas knappen för att godkänna en ansökan?
+
+Kontrollera att ansökan är obehandlad. Läs **Uppgifter som behöver granskas**. Ett befintligt konto eller saknade fakturauppgifter kan hindra ett godkännande. Kontrollera uppgifterna innan du går vidare.
+
+### Ansökan är godkänd men mejlet kom inte fram. Vad gör jag?
+
+1. Öppna ärendet under **Ansökningar**. Läs **Beslut, konto och mejl**. Beslutet, aktiveringen och mejlet har var sin status.
+2. Vid utskicksfel, välj **Granska och försök skicka mejlet** om knappen visas. Du kan också följa upp via **Utskick**.
+
+Ett sparat beslut gäller även om mejlet misslyckas.
+
+## Företag
+
+### Hur skapar jag ett företag och skickar en aktivering?
+
+1. Sök på organisationsnumret under **Företag** så att du inte skapar en dubblett. Välj **Skapa företag**.
+2. Ange företagsnamn, organisationsnummer, fakturakontakt, fakturaadress och fakturareferens.
+3. Fyll i kontaktperson och e-postadress för inloggningen. Välj **Spara företag och inloggning**.
+4. Öppna **Företagsinloggningar** på företaget. Kontrollera adressen, bekräfta och välj **Skicka aktivering**.
+
+### Hur ändrar jag företagets namn eller kontaktperson?
+
+**Företagsnamn** – öppna företaget under **Företag**. Välj **Redigera företagsuppgifter**, ändra namnet och välj **Spara företagsuppgifter**.
+
+**Kontaktperson** – öppna rätt rad under **Företagsinloggningar**. Ändra namnet och välj **Spara namn**. Fakturakontakten ändrar du separat under **Organisation och fakturering**.
+
+### Hur ändrar jag e-post eller återställer lösenord för en företagsinloggning?
+
+Öppna företaget under **Företag** och välj rätt rad under **Företagsinloggningar**. Portalen använder en inloggning per organisationsnummer. Om flera visas är den aktiva inloggningen för portalen märkt **Portalinloggning**.
+
+För att byta e-post, ange den nya adressen och välj **Starta e-postbyte**. Innehavaren godkänner bytet och bekräftar adressen.
+
+Vid glömt lösenord, kontrollera den sparade adressen och bekräfta **Skicka lösenordsåterställning**. Om inloggningen väntar på aktivering väljer du **Skicka aktivering**.
+
+### Hur ansluter jag en äldre, fristående inloggning?
+
+1. Öppna **Företag**, välj **Fristående inloggningar** och sök med namn eller e-post.
+2. Vid en äldre e-postreferens, välj **Komplettera e-postadress**. Ange den matchande adressen och välj **Begär bekräftelse**. Vänta tills innehavaren har bekräftat.
+3. Ange organisationsnumret för ett företag som saknar inloggning. Välj **Granska företag**, kontrollera uppgifterna, motivera, bekräfta och välj **Anslut inloggningen**.
+
+Äldre kopplingar, förfrågningar eller pågående lösenordsåterställningar kan behöva utredas först.
+
+### Var kan jag skriva en intern anteckning om ett företag?
+
+Öppna företaget under **Företag** och gå till **Interna stödanteckningar**. Bara administratörer ser texten.
+
+Skriv anteckningen, markera vid behov **Behöver följas upp** och välj **Spara anteckning**. Välj **Markera som uppföljd** när du är klar.
+
+### Vad händer om jag tar bort en företagsinloggning eller ett företag?
+
+**Ta bort inloggning** tar bort den inloggningens kopplingar, förfrågningar och väntande förslag. Tar du bort portalinloggningen avslutas även privatkontonas väntande förfrågningar till företaget. En annan aktiv inloggning kan ta över med sina egna kopplingar.
+
+**Ta bort företag** avslutar hela företagets åtkomst. Öppna **Visa vad som tas bort** innan du bekräftar. I båda fallen finns privatkontona och intygen kvar.
+
+## Företagskopplingar
+
+### Hur kopplar jag en person till ett företag?
+
+1. Öppna ett aktivt privatkonto under **Konton**. Klicka på **Välj företag för en ny koppling** och öppna företaget.
+2. Kontrollera personens namn, konto-ID och den mottagande portalinloggningen.
+3. Ange en motivering, markera bekräftelsen och välj **Skicka kopplingsförslag**.
+
+Företaget får åtkomst när personen godkänner förslaget i sin översikt. Du kan återkalla ett väntande förslag på företaget med **Återkalla förslag**.
+
+### Jag är redan på företaget. Hur lägger jag till en person med ID?
+
+Öppna **Föreslå en ny koppling** under **Registrerade personkopplingar**. Ange privatkontots interna ID och välj **Visa privatkonto**.
+
+Kontrollera personen och portalinloggningen. Motivera, bekräfta och välj **Skicka kopplingsförslag**. Både privatkontot och företagets portalinloggning behöver vara aktiva.
+
+### Vem godkänner en förfrågan om åtkomst till intyg?
+
+Öppna företaget under **Företag**. Gå till **Kopplingsärenden** och kontrollera vem som begärt åtkomsten. Öppna **Handlägg kopplingsärendet som administrativ rättning**. Motivera, bekräfta och välj **Godkänn** om knappen visas, eller **Avslå**.
+
+**Personen har valt företaget** – ditt godkännande räcker för det valda företaget.
+
+**Företaget har frågat** – privatkontots innehavare behöver också godkänna åtkomsten.
+
+### Hur flyttar jag en person till ett annat företag?
+
+1. Öppna det nuvarande företaget under **Företag**. Hitta personen i **Registrerade personkopplingar** och välj **Byt eller ta bort åtkomst**.
+2. Ange det nya företagets **interna företags-ID**. Du hittar det under företagets namn. Välj **Granska flytt**.
+3. Kontrollera mottagaren, motivera, bekräfta och välj **Skicka flyttförslag**.
+
+**Det tidigare företaget har kvar åtkomsten** tills personen godkänner flytten i sin översikt.
+
+### Hur tar jag bort en koppling direkt?
+
+Öppna företaget och hitta personen under **Registrerade personkopplingar**. Välj **Byt eller ta bort åtkomst**. Skriv varför, bekräfta och välj **Ta bort koppling**.
+
+Just den kopplingen upphör direkt. Kontrollera **Företagsåtkomst** på privatkontot för att se vilka kopplingar som finns kvar.
 
 ## Faktureringsunderlag
 
-Fakturaunderlaget bygger på de registrerade personkopplingarna vid
-rapporttillfället. Öppna företagsraden för att se vilka kopplingar som ingår
-och komplettera fakturauppgifter där underlaget visar en brist.
+### Vilka personer räknas med i faktureringsunderlaget?
+
+Öppna **Faktureringsunderlag** och välj ett företag. Under **Personer som ingår i underlaget** ser du vilka som räknas och hur många kopplingar var och en har.
+
+Underlaget visar aktiva kopplingar när du hämtar det. En person med kopplingar till två inloggningar på samma företag räknas **en gång** för det företaget.
+
+### Hur hittar och kompletterar jag saknade fakturauppgifter?
+
+1. Öppna **Faktureringsunderlag**. Markera **Endast företag med uppgifter som saknas** och välj **Sök**.
+2. Öppna företagsraden och välj **Komplettera faktureringsuppgifterna**.
+3. Välj **Redigera företagsuppgifter**. Fyll i det som saknas och välj **Spara företagsuppgifter**.
+
+### Hur exporterar jag underlaget till en CSV-fil?
+
+Sök eller filtrera först i **Faktureringsunderlag**. Kontrollera antalet träffar och välj **Exportera alla filtrerade företag (CSV)**. Filen innehåller alla företag som matchar dina filter, även på övriga sidor.
+
+## Utskick och påminnelser
+
+### Hur skickar jag om ett misslyckat mejl?
+
+1. Öppna **Utskick**. Under **Visa**, välj **Utskick med problem** och klicka på **Filtrera**.
+2. Markera upp till 10 valbara utskick på samma sida. Välj **Förhandsgranska återförsök**.
+3. Kontrollera mottagaren och vilket konto eller ärende mejlet gäller.
+4. Välj **Bekräfta återförsök av valda utskick** och läs **Utfall per utskick**.
+
+### Vad betyder accepterat, misslyckat och osäkert utfall?
+
+**Accepterat av e-postservern** – servern tog emot mejlet. Det kan ändå saknas i inkorgen. Be mottagaren kontrollera skräpposten.
+
+**Misslyckat** – läs felet i **Utskick**. Kontrollera den aktuella adressen före ett nytt försök.
+
+**Osäkert utfall** – mejlet kan ha gått iväg. Be den driftansvariga kontrollera det tidigare försöket innan du skickar igen.
+
+### Var kan jag följa upp aktiveringsmejl?
+
+Öppna **Utskick**. För ett standardkonto, välj **Aktivering av privatkonto** under **Typ av utskick** och klicka på **Filtrera**. För privatkonton från interna intygsimporter, välj **Aktiveringskö**.
+
+Kontrollera om kontot redan har aktiverats innan du skickar igen.
+
+### Hur skickar jag påminnelser om intyg som snart går ut?
+
+1. Öppna **Påminnelser**. I **Förhandsgranskning** ser du datumgränsen och antalet intyg och mottagare. Inget skickas när du öppnar sidan.
+2. Kontrollera antalet mottagare under **Utskick vid manuell körning**. Välj **Bekräfta manuell körning** för att skicka.
+3. Läs **Resultat av manuell körning**. Systemet kontrollerar urvalet igen innan mejlen skickas.
+
+### Varför kan jag inte starta en manuell påminnelsekörning?
+
+Läs meddelandet under **Förhandsgranskning** i **Påminnelser**. Kontrollera hur många intyg som redan fått en påminnelse denna månad och hur många utskick som omfattas av dublettskyddet.
+
+En manuell körning kan omfatta högst **5 mottagare** och **100 intyg** sammanlagt. Större urval hanteras av den schemalagda körningen.
 
 ## Administratörer och drift
 
-Registrera en återställningsadress för ditt administratörskonto. Kontots
-återställningslänk gäller i 30 minuter. Inaktivering, lösenordsåterställning och
-ändring av profilen påverkar befintliga adminsessioner.
+### Jag har glömt lösenordet till adminpanelen. Hur återställer jag det?
 
-Historiken visar registrerade administrativa åtgärder. Äldre händelser kan
-sakna konto- eller objektreferens. Avancerat visar tillgängliga observationer
-om databasen, påminnelsekörningar och interna importer. Kontrollera
-säkerhetskopieringens senaste resultat i driftmiljön.
+1. Välj **Återställ lösenord** på administratörens inloggningssida.
+2. Ange ditt användarnamn och välj **Begär återställningslänk**.
+3. Följ länken i mejlet och byt lösenord inom **30 minuter**. Ange det nya lösenordet på minst 14 tecken två gånger och välj **Byt lösenord**.
+
+Länken kan bara användas en gång. Saknar du en återställningsadress behöver en annan administratör hjälpa dig.
+
+### Hur lägger jag till en administratör?
+
+1. Öppna **Administratörer** och välj **Skapa konto**.
+2. Ange användarnamn och visningsnamn. Lägg gärna till en unik återställningsadress så att personen kan återställa sitt lösenord.
+3. Ange ett lösenord på minst 14 tecken två gånger och välj **Skapa administratör**.
+
+Alla aktiva administratörer har samma behörighet.
+
+### Hur ändrar jag en administratörs återställningsadress eller skickar en länk?
+
+Öppna **Administratörer** och välj namnet. Ange återställningsadressen under **Kontouppgifter** och välj **Spara uppgifter**.
+
+För ett aktivt konto med registrerad adress, öppna **Skicka lösenordsåterställning**, kontrollera adressen, markera **Bekräfta utskick** och välj **Skicka återställning**.
+
+### Hur stänger jag av eller återaktiverar en administratör?
+
+Öppna **Administratörer** och välj namnet. Under **Åtkomst och lösenord**, öppna **Inaktivera konto** eller **Aktivera konto**. Markera **Bekräfta ändrad åtkomst** och bekräfta med knappen.
+
+Minst ett fungerande administratörskonto måste vara aktivt. Inaktivering, profiländring och lösenordsbyte påverkar pågående inloggningar.
+
+### Hur ser jag vem som ändrade något och när?
+
+Öppna **Historik**. Ange **Administratörens ID** för att se en persons åtgärder. För ett visst ärende, välj **Objekttyp** och ange **Objektets ID**. Klicka på **Filtrera**.
+
+Läs tid, åtgärd och resultat på raden. Äldre händelser kan sakna uppgift om konto eller objekt.
+
+### Var ser jag driftstatus, importer och säkerhetskopiering?
+
+Öppna **Avancerat** för att se om databasen svarade och om programmet för PDF-skanning hittades. Där ser du också den senaste schemalagda påminnelsekörningen och den senaste registrerade importen.
+
+Välj **Interna intygsimporter** under **Underhåll** för mer information om importer. Resultatet av säkerhetskopieringen behöver kontrolleras separat i driftmiljön.
 
 <!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

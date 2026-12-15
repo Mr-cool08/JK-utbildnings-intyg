@@ -2,7 +2,7 @@
 <!DOCTYPE html>
 <html lang="sv">
 <head>
-    {% if request.endpoint != 'activate_private_account' %}
+    {% if not config.DEV_MODE and request.endpoint != 'activate_private_account' %}
     <script
         type="text/javascript"
         data-cmp-ab="1"
@@ -112,6 +112,9 @@
     <link rel="preload" href="{{ url_for('static', filename='css/base.css') }}" as="style">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/base.css') }}" media="print" onload="this.media='all'">
     <noscript><link rel="stylesheet" href="{{ url_for('static', filename='css/base.css') }}"></noscript>
+    {% if config.DEV_MODE %}
+        <link rel="stylesheet" href="{{ url_for('static', filename='css/debug.css') }}">
+    {% endif %}
     {% block head %}{% endblock %}
 </head>
 <body>
@@ -150,14 +153,12 @@
                     <a class="nav-link {% if request.path.startswith('/ansok') %}is-active{% endif %}" href="{{ url_for('apply_account') }}">Skapa konto</a>
                     <a class="nav-link {% if request.path.startswith('/foretagskonto') %}is-active{% endif %}" href="{{ url_for('supervisor_login') }}">Företagsportal</a>
                     <a class="nav-link {% if request.path.startswith('/login') %}is-active{% endif %}" href="/login">Privatinloggning</a>
-                    {% if config.get('IS_DEMO') %}
-                        <a class="nav-link" href="https://exempel.se">Lämna demomiljö</a>
-                    {% endif %}
                 {% endif %}
 
             </div>
         </div>
     </nav>
+    {% if config.DEV_MODE %}{% include '_debug_accounts.html' %}{% endif %}
     {% with messages = get_flashed_messages(with_categories=true) %}
         {% if messages %}
             <div class="toast-container" aria-live="polite" aria-atomic="true">

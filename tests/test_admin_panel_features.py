@@ -224,6 +224,11 @@ def test_admin_guide_renders_markdown(empty_db):
     body = response.get_data(as_text=True)
     assert "<h1>Guide för adminpanelen</h1>" in body
     assert "<h2>Utskick och påminnelser</h2>" in body
+    assert "<summary>Hur skickar jag om ett misslyckat mejl?</summary>" in body
+    assert '<a href="/admin/utskick">Utskick</a>' in body
+    assert "<ol>" in body
+    assert "<strong>Förhandsgranska återförsök</strong>" in body
+    assert "**" not in body
 
 
 def test_admin_guide_treats_document_html_as_text(empty_db, monkeypatch):
@@ -231,7 +236,11 @@ def test_admin_guide_treats_document_html_as_text(empty_db, monkeypatch):
 
     def guide_contents(path, *args, **kwargs):
         if path.name == "admin.md":
-            return "# Guide <em>text</em>\n\nStycke med <em>etikett</em>."
+            return (
+                "# Guide <em>text</em>\n\nStycke med <em>etikett</em>."
+                "\n\n## Ämne\n\n### En <em>fråga</em>?"
+                "\n\n1. Läs **<em>svaret</em>**.\n2. Fortsätt."
+            )
         return read_text(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", guide_contents)
@@ -241,6 +250,10 @@ def test_admin_guide_treats_document_html_as_text(empty_db, monkeypatch):
     body = response.get_data(as_text=True)
     assert "<h1>Guide &lt;em&gt;text&lt;/em&gt;</h1>" in body
     assert "<p>Stycke med &lt;em&gt;etikett&lt;/em&gt;.</p>" in body
+    assert "<summary>En &lt;em&gt;fråga&lt;/em&gt;?</summary>" in body
+    assert "<li>Läs <strong>&lt;em&gt;svaret&lt;/em&gt;</strong>.</li>" in body
+    assert "<li>Fortsätt.</li>" in body
+    assert "<em>" not in body
 
 
 def _person_mail_form(personnummer, status, action):

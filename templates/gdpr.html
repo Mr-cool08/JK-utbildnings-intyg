@@ -30,6 +30,10 @@
             <li>Hantera ansökningar och fakturaunderlag för företagskonton.</li>
         </ul>
 
+        <h2>Besöksstatistik</h2>
+        <p>För att uppskatta antalet dagliga besökare på publika sidor sparar vi dagens datum i den befintliga sessionskakan. Besöksräknaren sparar bara datum och antal i databasen.</p>
+        <p>För att räkna aktiva konton sparar vi en kod för kontot och en utgångstid. Efter 15 minuter utan aktivitet slutar kontot räknas. Vi tar bort utgångna poster nästa gång någon använder ett konto. Administratörens översikt visar bara antalet aktiva konton.</p>
+
         <h2>Hur skyddar vi dina uppgifter?</h2>
         <ul>
             <li>Personnummer hashas deterministiskt och lösenord sparas med PBKDF2. E-postadresser sparas normaliserade och åtkomsten begränsas till behöriga administratörer och systemfunktioner.</li>

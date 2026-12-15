@@ -6,28 +6,49 @@ from __future__ import annotations
 
 import argparse
 import json
-import logging
+import os
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Iterable, Sequence
+from typing import Callable, Iterable, Iterator, Sequence
 
-# Configure logging with email notifications for ERROR and CRITICAL logs
+from dotenv import dotenv_values
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-try:
-    from functions.logging import bootstrap_logging
-    from config_loader import load_environment
-    load_environment()
-    logger = bootstrap_logging(__name__)
-except Exception:
-    # Fallback if functions module not available
-    logger = logging.getLogger(__name__)
-
+from config_loader import is_dev_mode, load_environment  # noqa: E402
 
 
 class ActionError(RuntimeError):
     pass
+
+
+@contextmanager
+def _compose_environment(env_file: str | None) -> Iterator[None]:
+    if env_file is None:
+        load_environment()
+        yield
+        return
+
+    # Öppna filen själv så att ett läsfel avbryter före val av projekt.
+    try:
+        with Path(env_file).open(encoding="utf-8-sig") as source:
+            values = dotenv_values(stream=source)
+    except (OSError, UnicodeError) as exc:
+        raise ActionError(f"Kunde inte läsa miljöfilen {env_file}.") from exc
+
+    # Compose prioriterar processmiljön framför --env-file. Använd samma
+    # DEV_MODE i skriptet och dess underprocesser, även för stop och config.
+    previous = os.environ.get("DEV_MODE")
+    os.environ["DEV_MODE"] = values.get("DEV_MODE", previous) or "false"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("DEV_MODE", None)
+        else:
+            os.environ["DEV_MODE"] = previous
 
 
 def repo_root() -> Path:
@@ -36,24 +57,14 @@ def repo_root() -> Path:
 
 
 def default_compose_file() -> str:
-    # Select a sensible default compose file if available.
-    root = repo_root()
-
-    # Prefer production compose if it exists, otherwise fall back to standard compose.
-    prod_file = root / "docker-compose.yml"
-    if prod_file.is_file():
-        return str(prod_file)
-
-    standard_file = root / "docker-compose.yml"
-    if standard_file.is_file():
-        return str(standard_file)
-
-    # Last resort: keep the production path as default.
-    return str(prod_file)
+    filename = "docker-compose.debug.yml" if is_dev_mode() else "docker-compose.yml"
+    return str(repo_root() / filename)
 
 
 def default_project_name() -> str:
     # Use a stable project name to avoid duplicate prefixed volumes.
+    if is_dev_mode():
+        return "jk-utbildnings-intyg-debug"
     name = repo_root().name.lower()
     name = re.sub(r"[^a-z0-9_-]+", "-", name).strip("-")
     return name or "jk-utbildnings-intyg"
@@ -186,10 +197,16 @@ def install_requirements(
 def send_notification(action: str, details: str = "") -> None:
     """Send email notification about compose action (if configured)."""
     try:
-        # Add repo root to path to import services
-        sys.path.insert(0, str(repo_root()))
+        # Behåll kravet på appens e-posttjänst och läs in loggningen först
+        # när rätt miljö har valts.
         from services import email as email_service
 
+        if email_service is None:
+            return
+
+        from functions.logging import bootstrap_logging
+
+        logger = bootstrap_logging(__name__)
         action_labels = {
             "stop": "Docker Compose tjänsterna stoppades",
             "pull": "Docker bilder uppdaterades",
@@ -577,16 +594,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "-f",
         "--compose-file",
-        default=default_compose_file(),
         help="Sökväg till docker compose-filen.",
     )
     parser.add_argument(
         "--env-file",
-        help="Valfri env-fil som skickas till docker compose.",
+        help="Miljöfil för Docker Compose. DEV_MODE styr standardprojekt och aviseringar.",
     )
     parser.add_argument(
         "--project-name",
-        default=default_project_name(),
         help="Valfritt projektnamn för docker compose.",
     )
     parser.add_argument(
@@ -614,18 +629,18 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     # Entry point for the script.
     args = parse_args()
-    compose_args = build_compose_args(
-        args.compose_file,
-        args.env_file,
-        args.project_name,
-    )
-    notify = not args.no_notify
-
     try:
-        if args.action:
-            run_compose_action(compose_args, args.action, notify=notify)
-        else:
-            return run_menu(compose_args, notify=notify)
+        with _compose_environment(args.env_file):
+            compose_args = build_compose_args(
+                args.compose_file or default_compose_file(),
+                args.env_file,
+                args.project_name or default_project_name(),
+            )
+            notify = not args.no_notify and not is_dev_mode()
+            if args.action:
+                run_compose_action(compose_args, args.action, notify=notify)
+            else:
+                return run_menu(compose_args, notify=notify)
     except ActionError as exc:
         print(str(exc), file=sys.stderr)
         return 1

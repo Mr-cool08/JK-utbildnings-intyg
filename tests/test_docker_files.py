@@ -113,14 +113,14 @@ def test_compose_avoids_host_volumes():
 
 
 def test_dev_http_is_opt_in_and_has_no_production_tls_dependencies():
-    compose = _read(ROOT / "docker-compose.yml")
+    compose = _read(ROOT / "docker-compose.debug.yml")
     service = _extract_service_block(compose, "dev_http")
-    assert "profiles: [dev-http]" in service
+    assert "condition: service_healthy" in service
     assert "DEV_MODE: ${DEV_MODE:-false}" in service
     assert 'if [ "$${DEV_MODE}" != "true" ]; then' in service
     assert service.index("exit 1") < service.index("exec traefik")
     assert '${DEV_HTTP_BIND_IP:-127.0.0.1}:80:80' in service
-    for forbidden in ("443", "docker.sock", "origin.crt", "depends_on:"):
+    for forbidden in ("443", "docker.sock", "origin.crt"):
         assert forbidden not in service
     assert "./deploy/traefik/dev-http.yml:/etc/traefik/dev-http.yml:ro" in service
     config = _read(ROOT / "deploy/traefik/dev-http.yml")
@@ -143,7 +143,8 @@ def test_production_app_delegates_tls_and_routing_to_cloudflare_tunnel():
     assert "upload-buffer@file" not in compose
     assert "    expose:\n      - \"80\"" in app
     assert "\n    ports:" not in app
-    assert "    networks:\n      tunnel:\n        aliases:\n          - utbildningsintyg\n      db_net:\n      dev_net:" in app
+    assert "    networks:\n      tunnel:\n        aliases:\n          - utbildningsintyg\n      db_net:" in app
+    assert "dev_net" not in app
     assert "tls:" not in app.lower()
     assert "certificate" not in app.lower()
 
@@ -232,10 +233,8 @@ def test_internal_api_compose_limits_secret_access_to_required_services():
 def test_compose_services_have_no_docker_resource_limits():
     compose = _read(ROOT / "docker-compose.yml")
     services = [
-        "dev_http",
         "app",
         "expiry_reminder",
-        "vscode",
         "postgres",
         "postgres_backup",
     ]
@@ -248,6 +247,10 @@ def test_compose_services_have_no_docker_resource_limits():
         assert resource_limit_pattern.search(service_block) is None, (
             f"Unexpected Docker resource limit for {service_name}"
         )
+    debug = _read(ROOT / "docker-compose.debug.yml")
+    for service_name in ("app", "dev_http", "vscode"):
+        service_block = _extract_service_block(debug, service_name)
+        assert resource_limit_pattern.search(service_block) is None
 
 
 def test_compose_tunes_app_and_postgres_for_small_host_profile():
@@ -348,13 +351,44 @@ def test_entrypoint_access_log_excludes_activation_token_from_requests():
 
 def test_entrypoint_requires_explicit_true_for_dev_mode():
     entrypoint = _read(ROOT / "entrypoint.sh")
-    local_database_case = re.search(
-        r'case "\$\{enable_local_db\}" in\s+([^)]*)\)',
-        entrypoint,
-    )
+    assert '"production" ] && [ "$DEV_MODE" != "false"' in entrypoint
+    assert '"debug" ] && [ "$DEV_MODE" != "true"' in entrypoint
+    debug = entrypoint.split('if [ "$DEV_MODE" = "true" ]; then')[1].split("elif")[0]
+    assert "unset DATABASE_URL" in debug
+    assert "WEB_CONCURRENCY=1" in debug
+    assert "log_level=debug" in debug
+    assert '--log-level "$log_level"' in entrypoint
 
-    assert local_database_case is not None
-    assert local_database_case.group(1).strip() == "true"
+
+def test_debug_storage_and_config_are_separate_from_production():
+    prod = _read(ROOT / "docker-compose.yml")
+    debug = _read(ROOT / "docker-compose.debug.yml")
+    assert 'command: ["./entrypoint.sh", "production"]' in prod
+    assert 'command: ["./entrypoint.sh", "debug"]' in debug
+    assert "name: jk-utbildnings-intyg-debug" in debug
+    assert "DEV_MODE: ${DEV_MODE:-false}" in debug
+    assert 'PORT: "80"' in _extract_service_block(debug, "app")
+    assert "debug_data:/app/instance/debug" in debug
+    assert "profiles: [vscode]" in debug
+    for value in ("dev_http", "dev_net", "debug_data", "vscode"):
+        assert value not in prod
+    for value in (
+        "DATABASE_URL", "postgres", "env_file:", "tunnel", "db_net",
+        "expiry_reminder", "app_logs", "env_data",
+    ):
+        assert value not in debug.split("services:", 1)[1]
+
+
+def test_docker_does_not_package_local_credentials_or_debug_records():
+    excluded = _read(ROOT / ".dockerignore").splitlines()
+    assert {"instance/", "*.env", ".env", "*.sqlite3"}.issubset(excluded)
+    dockerfile = _read(ROOT / "Dockerfile")
+    assert "cp .env" not in dockerfile
+    assert "DEV_MODE=false" in dockerfile
+    assert "LOG_LEVEL=INFO" in dockerfile
+    example = _read(ROOT / ".example.env").splitlines()
+    assert "DEV_MODE=false" in example
+    assert "LOG_LEVEL=INFO" in example
 
 
 def test_cloudflare_tunnel_network_and_storage_isolation():
@@ -362,16 +396,19 @@ def test_cloudflare_tunnel_network_and_storage_isolation():
     app = _extract_service_block(compose, "app")
     postgres = _extract_service_block(compose, "postgres")
     backup = _extract_service_block(compose, "postgres_backup")
-    dev_proxy = _extract_service_block(compose, "dev_http")
-    vscode = _extract_service_block(compose, "vscode")
+    debug = _read(ROOT / "docker-compose.debug.yml")
+    dev_proxy = _extract_service_block(debug, "dev_http")
+    vscode = _extract_service_block(debug, "vscode")
     expiry = _extract_service_block(compose, "expiry_reminder")
     assert "  tunnel:\n    external: true\n    name: jk_tunnel_net" in compose
-    assert "  dev_net: {}" in compose
+    assert "  dev_net:\n    internal: true" in debug
+    assert "local_http" not in _extract_service_block(debug, "app")
+    assert "      - local_http" in dev_proxy
     assert "  worker_net: {}" in compose
     assert "  db_net:\n    internal: true" in compose
     assert "      tunnel:\n        aliases:\n          - utbildningsintyg" in app
     assert "      db_net:" in app
-    assert "      dev_net:" in app
+    assert "      dev_net:" not in app
     assert "      - db_net" in postgres
     assert "      - db_net" in backup
     assert "      - worker_net" in expiry  # SMTP kräver utgående trafik.

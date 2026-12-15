@@ -37,7 +37,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
-from config_loader import load_environment
+from config_loader import is_dev_mode, load_environment
 from functions.logging import (
     AccessLogRequestHandler,
     configure_module_logger,
@@ -75,17 +75,18 @@ configure_root_logging()
 mimetypes.add_type("image/webp", ".webp")
 
 import functions
-from functions import internal_activation, outbound_mail
+from functions import internal_activation, outbound_mail, visitor_stats
 from functions.admin_workspace import administrators as admin_identity_routes
 from functions.admin_workspace import certificates as admin_certificates_routes
 from functions.admin_workspace import communications as admin_communications_routes
 from functions.admin_workspace import core as admin_core
 from functions.admin_workspace import operations as admin_operations
 from functions.admin_workspace import records as admin_records
+from functions.admin_workspace.guide import parse_guide
 from functions.email_change_routes import email_changes
 from functions.organization_links import OrganizationLinkDecision
 from functions.users import PrivateSessionCredential, get_private_session_credential
-from services import admin_work_companies
+from services import account_email_changes, admin_work_companies
 
 ensure_csrf_token = sec.ensure_csrf_token
 validate_csrf_token = sec.validate_csrf_token
@@ -439,58 +440,6 @@ def _configure_timezone() -> str:
 
 
 
-def _enable_debug_mode(app: Flask) -> None:
-    # Aktivera extra loggning och ev. testdata i debug-läge.
-    if not as_bool(os.getenv("DEV_MODE")):
-        return
-
-    stream = logging.StreamHandler()
-    root = logging.getLogger()
-    if not any(isinstance(h, logging.StreamHandler) for h in root.handlers):
-        root.addHandler(stream)
-    # Höj nivån till DEBUG endast i DEV_MODE för felsökning under utveckling.
-    root.setLevel(logging.DEBUG)
-
-    if not any(isinstance(h, logging.StreamHandler) for h in app.logger.handlers):
-        app.logger.addHandler(stream)
-    # Flask-loggaren följer också DEBUG i DEV_MODE för samlad felsökning.
-    app.logger.setLevel(logging.DEBUG)
-
-    # Modulens logger höjs explicit i DEV_MODE för att visa debug-flöden lokalt.
-    logger.setLevel(logging.DEBUG)
-    # Samma gäller paketloggaren i DEV_MODE; produktion styrs av LOG_LEVEL.
-    functions.logger.setLevel(logging.DEBUG)
-    if not any(isinstance(h, logging.StreamHandler) for h in functions.logger.handlers):
-        functions.logger.addHandler(stream)
-
-    functions.logger.debug("Utvecklingsläge är aktiverat")
-    logger.debug("Utvecklingsläge är aktiverat")
-
-
-def _ensure_debug_demo_certificates(app: Flask) -> None:
-    if not app.config["DEV_MODE"] or not as_bool(os.getenv("ENABLE_DEMO_MODE")):
-        return
-
-    demo_personnummer = os.getenv("DEMO_USER_PERSONNUMMER", "").strip()
-    if not demo_personnummer:
-        logger.warning(
-            "Demointyg skapades inte eftersom DEMO_USER_PERSONNUMMER saknas."
-        )
-        return
-
-    if functions.ensure_demo_user(
-        user_email=os.getenv("DEMO_USER_EMAIL", "demo.anvandare@example.com"),
-        user_name=os.getenv("DEMO_USER_NAME", "Demoanvändare"),
-        user_personnummer=demo_personnummer,
-        user_password=os.getenv("DEMO_USER_PASSWORD", "DemoLösenord1!"),
-    ):
-        logger.info("Kontrollerade demointyg för den aktiva demoanvändaren.")
-    else:
-        logger.info(
-            "Demointyg väntar tills demokontots konto-konflikt har lösts."
-        )
-
-
 def _is_pytest_running() -> bool:
     return "PYTEST_CURRENT_TEST" in os.environ or any("pytest" in arg for arg in sys.argv)
 
@@ -499,51 +448,54 @@ def _resolve_secret_key() -> str:
     secret_key = os.getenv("secret_key")
     if secret_key:
         return secret_key
-    if _is_pytest_running() and as_bool(os.getenv("DEV_MODE")):
-        logger.warning("secret_key saknas i testmiljön. Genererar temporär nyckel.")
-        return secrets.token_hex(32)
     error_msg = "KRITISKT: miljövariabeln secret_key måste vara satt och inte tom"
     logger.critical(error_msg)
     
     raise RuntimeError(error_msg)
 
 
+def _deliver_debug_activations(response: Response) -> Response:
+    # En lokal start ska fungera utan separat köarbetare för importerade intyg.
+    if is_dev_mode() and request.method == "POST" and response.status_code < 400:
+        try:
+            key = internal_activation.load_activation_key()
+            while internal_activation.dispatch_next_activation(key):
+                logger.debug("Behandlade ett aktiveringsmejl i den lokala kön.")
+        except (OSError, SQLAlchemyError):
+            logger.exception("Kunde inte behandla den lokala aktiveringskön.")
+    return response
+
+
 def create_app() -> Flask:
-    # Create and configure the Flask application.
-    logger.debug("Applikationen initieras")
-    logger.debug("Laddar miljövariabler och initierar databas")
-    functions.create_database()
+    configure_root_logging()
+    dev_mode = is_dev_mode()
     app = Flask(__name__)
-    timezone_name = _configure_timezone()
-    app.config["APP_TIMEZONE"] = timezone_name
+    app.config.update(
+        DEV_MODE=dev_mode,
+        DEBUG=dev_mode and not as_bool(os.getenv("RENDER")),
+        APP_TIMEZONE=_configure_timezone(),
+        MAX_CONTENT_LENGTH=UPLOAD_MAX_BYTES,
+    )
+    # Flask kan sätta DEBUG på den delade loggaren första gången den läses.
+    # Låt den alltid ärva den aktuella nivån, även efter byte av läge.
+    app.logger.setLevel(logging.NOTSET)
     _configure_proxy_fix(app)
 
-    # Validate secret_key is set
-    app.secret_key = _resolve_secret_key()
-
-    app.config["MAX_CONTENT_LENGTH"] = UPLOAD_MAX_BYTES
-    dev_mode = as_bool(os.getenv("DEV_MODE"))
-    debug_mode = dev_mode and not as_bool(os.getenv("RENDER"))
-    app.config["DEV_MODE"] = dev_mode
-    app.config["DEBUG"] = debug_mode
     if not dev_mode:
-        root_logger = logging.getLogger()
-        if root_logger.getEffectiveLevel() < logging.INFO:
-            root_logger.setLevel(logging.INFO)
-        app.logger.setLevel(logging.INFO)
-        logger.setLevel(logging.INFO)
-        functions.logger.setLevel(logging.INFO)
+        app.secret_key = _resolve_secret_key()
+    functions.create_database()
+    if dev_mode:
+        from functions import debug_data
 
-    logger.debug("Utvecklingsläge: %s", debug_mode)
-
-    with app.app_context():
-        if debug_mode:
-            _enable_debug_mode(app)
-    _ensure_debug_demo_certificates(app)
-
-    logger.debug("Applikationen skapad och databasen initialiserad")
-    # Email handlers for ERROR and CRITICAL logs are now automatically attached
-    # via configure_root_logging() in functions.logging module.
+        debug_data.ensure_debug_data()
+        app.secret_key = debug_data.debug_secret_key()
+        app.after_request(_deliver_debug_activations)
+        app.config["SESSION_COOKIE_NAME"] = "utbildningsintyg_debug"
+        app.jinja_env.globals.update(
+            debug_logins=debug_data.DEBUG_LOGINS,
+            debug_password=debug_data.debug_start_password(),
+        )
+        logger.info("Debugläge aktivt med lokal testdata och lokal e-post.")
 
     logger.debug("Applikationen är konfigurerad och redo")
     return app
@@ -560,7 +512,7 @@ def _run_on_render() -> None:
         "--workers", "1",
         "--threads", "8",
         "--timeout", "60",
-        "--log-level", "info",
+        "--log-level", logging.getLevelName(logging.getLogger().level).lower(),
         "--access-logformat", "%(h)s %(t)s %(m)s %(H)s %(s)s %(b)s",
         "wsgi:app",
     ]
@@ -581,6 +533,7 @@ app.register_blueprint(admin_core.workspace)
 app.register_blueprint(email_changes)
 app.before_request(admin_core.protect_admin)
 app.after_request(admin_core.admin_response)
+app.after_request(visitor_stats.record_activity)
 app.context_processor(admin_core.admin_context)
 
 
@@ -789,6 +742,7 @@ def _resolve_supervisor_session() -> tuple[str, str] | None:
         _clear_supervisor_session()
         return None
     g.supervisor_credential = credential
+    visitor_stats.mark_active("company", credential.id)
     return email_hash, session.get("supervisor_name") or credential.name or "Företagskonto"
 
 
@@ -821,6 +775,7 @@ def _resolve_private_session() -> tuple[str, PrivateSessionCredential] | None:
     if isinstance(identity, str) and isinstance(proof, str):
         credential = get_private_session_credential(identity)
         if credential and secrets.compare_digest(proof, _private_session_proof(credential)):
+            visitor_stats.mark_active("private", credential.id)
             return identity, credential
     _clear_private_session()
     return None
@@ -842,10 +797,7 @@ app.extensions["company_session_identity"] = _company_session_identity
 
 @app.context_processor
 def inject_flags():
-    # Expose flags indicating debug-läge to Jinja templates.
-    return {
-        "IS_DEV": current_app.debug,
-    }
+    return {"IS_DEV": current_app.config["DEV_MODE"]}
 
 
 @app.route("/favicon.ico")
@@ -1101,6 +1053,7 @@ def supervisor_login():
         session["supervisor_email_hash"] = email_hash
         session["supervisor_orgnr"] = normalized_orgnr
         session["supervisor_proof"] = _supervisor_session_proof(credential)
+        visitor_stats.mark_active("company", credential.id)
         supervisor_name = details.get("name") or credential.name
         if supervisor_name:
             session["supervisor_name"] = supervisor_name
@@ -1167,6 +1120,11 @@ def supervisor_dashboard():
     return render_template(
         "supervisor_dashboard.html",
         company_name=company_name,
+        has_pending_email_change=bool(
+            account_email_changes.owner_requests(
+                private=None, company=(g.supervisor_credential.id, email_hash),
+            )
+        ),
         organization_link_requests=organization_link_requests,
         supervisor_orgnr=supervisor_orgnr,
         supervisor_name=supervisor_name,
@@ -2086,6 +2044,7 @@ def login():
             session["personnummer_raw"] = personnummer
             session["username"] = credential.name
             session["private_proof"] = _private_session_proof(credential)
+            visitor_stats.mark_active("private", credential.id)
             logger.info("Användare %s loggade in", mask_hash(personnummer_hash))
             return redirect("/dashboard")
 
@@ -2854,17 +2813,7 @@ def admin_guide():  # pragma: no cover
     except FileNotFoundError:
         logger.error("Admin guide-fil saknas")
         guide_content = "Guiden kunde inte hittas."
-    guide_blocks = []
-    for block in re.split(r"\n[ \t]*\n", guide_content):
-        paragraph = block.strip()
-        if not paragraph or paragraph.startswith("<!--"):
-            continue
-        prefix, _, heading = paragraph.partition(" ")
-        if prefix in {"#", "##"} and heading:
-            guide_blocks.append((prefix, heading.strip()))
-        else:
-            guide_blocks.append(("", paragraph))
-    return render_template("admin_guide.html", guide_blocks=guide_blocks)
+    return render_template("admin_guide.html", guide=parse_guide(guide_content))
 
 
 @app.get("/admin/konton")
@@ -3356,7 +3305,7 @@ def datetimeformat(value, date_format="%Y-%m-%d %H:%M:%S"):  # pragma: no cover
 
 
 def _run_standalone(flask_app: Flask) -> None:
-    dev_mode = as_bool(os.getenv("DEV_MODE"))
+    dev_mode = is_dev_mode()
     host = os.getenv("APP_DEV_HOST", "127.0.0.1") if dev_mode else "127.0.0.1"
     debug_mode = dev_mode and host in {"127.0.0.1", "::1"}
     logger.critical(

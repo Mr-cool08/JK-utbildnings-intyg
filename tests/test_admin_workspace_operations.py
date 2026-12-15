@@ -1,5 +1,6 @@
 import re
-from urllib.parse import unquote
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -7,19 +8,20 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 import app
-from admin_test_helpers import activate_private_test_account, sign_in_admin
-from functions import admin_create_user, create_application_request, outbound_mail
+from admin_test_helpers import activate_private_test_account, sign_in_admin, sign_in_private_session
+from functions import admin_create_user, outbound_mail, supervisors, visitor_stats
 from functions.admin_workspace import operations
 from functions.database import (
+    active_accounts_table,
     admin_audit_log_table,
-    admin_saved_views_table,
     application_requests_table,
     certificate_imports_table,
     companies_table,
+    daily_visitors_table,
     user_pdfs_table,
 )
 from functions.hashing import hash_value, normalize_personnummer
-from services.admin_work_companies import add_login
+from services.admin_work_companies import add_login, create_company
 
 
 @pytest.fixture
@@ -28,55 +30,217 @@ def operator(empty_db):
     return client, sign_in_admin(client, "övningshandläggare")
 
 
-def test_saved_views_are_personal_idempotent_and_removable(empty_db, operator):
-    client, account = operator
-    response = client.post("/admin/sparade-vyer", data={
-        "action": "save", "preset": "ansokningar",
-    })
-    assert response.status_code == 400
-    action = {"action": "save", "preset": "ansokningar", "csrf_token": "test-token"}
-    assert client.post("/admin/sparade-vyer", data={**action, "preset": "okänd"}).status_code == 400
-    for _ in range(2):
-        assert client.post("/admin/sparade-vyer", data=action).status_code == 303
-    result = client.get("/admin/sparade-vyer").get_data(as_text=True)
-    assert 'aria-label="Ta bort vyn Obehandlade företagsansökningar"' in result
-    another = app.app.test_client()
-    sign_in_admin(another, "annan-handläggare")
-    other_result = another.get("/admin/sparade-vyer").get_data(as_text=True)
-    assert 'aria-label="Spara vyn Obehandlade företagsansökningar"' in other_result
-    with empty_db.connect() as conn:
-        assert conn.scalars(select(admin_saved_views_table.c.account_id)).all() == [account]
-    assert client.post("/admin/sparade-vyer", data={**action, "action": "remove"}).status_code == 303
-    with empty_db.connect() as conn:
-        assert conn.scalars(select(admin_saved_views_table.c.account_id)).all() == []
+def _statistics(html):
+    pairs = re.findall(r"<dt>([^<]+?)(?: <small>.*?</small>)?</dt>\s*<dd>([^<]+)</dd>", html)
+    return {label: int(value.replace("\xa0", "")) for label, value in pairs}
 
 
-def test_workspace_search_protects_identifiers_and_scopes_return_link(empty_db, operator):
+def test_overview_keeps_work_queue_and_upload_without_saved_views(operator):
     client, _ = operator
+    response = client.get("/admin")
+    assert response.status_code == 200
+    overview = response.text
+    assert "sparade vyer" not in overview.casefold()
+    assert "/admin/sparade-vyer" not in overview
+    assert "Att följa upp" in overview
+    assert list(_statistics(overview).values()) == [0] * 5
+    for label in (
+        "Obehandlade företagsansökningar",
+        "Konton som väntar på aktivering",
+        "Misslyckade utskick",
+        "Saknade fakturauppgifter",
+    ):
+        assert overview.count(label) == 1
+    assert 'href="/admin/intyg/ladda-upp"' in overview.partition("<main")[2]
+
+
+def test_overview_shows_only_totals_without_identities_or_amounts(empty_db, operator):
+    client, account = operator
     personnummer = "19900101-1234"
     identity = hash_value(normalize_personnummer(personnummer))
-    assert admin_create_user("rima@example.test", "Rima Sökbar", personnummer)
+    assert admin_create_user("lina@example.test", "Lina Exempel", personnummer)
     assert activate_private_test_account(uuid4().hex, identity)
-    assert admin_create_user("jamie@example.test", "Jamie Sökbar", "19910101-1234")
-    assert create_application_request(
-        "foretagskonto", "Anna Sökbar", "ansokan@example.test", "556966-8337", "Sökbar AB",
-        "", "Testgatan 1", "Testkontakt", "Testreferens",
-    )
+    assert admin_create_user("kim@example.test", "Kim Väntande", "19910101-1234")
     with empty_db.begin() as conn:
-        conn.execute(companies_table.insert().values(name="Sökbar AB", orgnr="5561234567"))
-        conn.execute(user_pdfs_table.insert().values(
-            personnummer=identity, filename="Sökbar.pdf", content=b"%PDF-1.4 test",
+        conn.execute(companies_table.insert().values(
+            name="Exempelföretaget", orgnr="5561234567",
+        ))
+        conn.execute(user_pdfs_table.insert(), [
+            {"personnummer": identity, "filename": name, "content": b"%PDF-1.4 test"}
+            for name in ("Kursnamn.pdf", "Annat.pdf")
+        ])
+        conn.execute(admin_audit_log_table.insert().values(
+            admin="Tidigare handläggare", admin_id=account,
+            action="Ändrade Lina Exempel, 450 kr", details="Intern anteckning",
         ))
 
-    assert client.post("/admin/sok", data={"csrf_token": "test-token", "q": "x"}).status_code == 400
-    response = client.post("/admin/sok", data={"csrf_token": "test-token", "q": personnummer})
-    assert response.status_code == 400
-    exact = response.get_data(as_text=True)
-    assert "Rima Sökbar" not in exact
-    assert "Jamie Sökbar" not in exact
-    assert personnummer not in exact
-    assert identity not in exact
-    assert "Location" not in response.headers
+    with client.session_transaction() as state:
+        state["_flashes"] = [("status", "Lina Exempel")]
+    overview = client.get("/admin", query_string={"sokretur": identity}).text
+    assert _statistics(overview) == {
+        "Aktiva användare": 0, "Besökare i dag": 0, "Aktiverade privatkonton": 1,
+        "Företag": 1, "Sparade intyg": 2,
+    }
+    for private_value in (
+        "Lina Exempel", "Kim Väntande", "@example.test", personnummer, identity,
+        "Exempelföretaget", "5561234567", "Kursnamn.pdf", "Intern anteckning",
+        "Tidigare handläggare", "övningshandläggare", "Senaste administrativa åtgärder",
+    ):
+        assert private_value not in overview
+    assert not re.search(r"\b(kr|kronor|sek|pris\w*|intäkt\w*|omsättning)\b", overview, re.I)
+    assert "Tidigare handläggare" in client.get("/admin/historik").text
+
+
+def test_active_users_count_verified_accounts_once_and_expire(user_db, monkeypatch):
+    admin = app.app.test_client()
+    actor = sign_in_admin(admin)
+    clock = datetime(2026, 12, 15, 11, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(visitor_stats, "now", lambda: clock)
+
+    def active_count():
+        return _statistics(admin.get("/admin").text)["Aktiva användare"]
+
+    private = app.app.test_client()
+    assert private.get("/dashboard").status_code == 302
+    assert active_count() == 0
+    with private.session_transaction() as state:
+        state["csrf_token"] = "test-token"
+    assert private.post("/login", data={
+        "personnummer": "9001011234", "password": "secret", "csrf_token": "test-token",
+    }).status_code == 302
+    assert active_count() == 1
+    other_browser = app.app.test_client()
+    identity = hash_value("9001011234")
+    sign_in_private_session(other_browser, identity)
+    assert other_browser.get("/dashboard").status_code == 200
+    assert active_count() == 1
+
+    address = "kontakt@example.test"
+    create_company({
+        "orgnr": "556966-8337", "name": "Exempelbolag", "email": address,
+        "login_name": "Testkontakt", "invoice_address": "Exempelgatan 1",
+        "invoice_contact": "Testkontakt", "invoice_reference": "Prov",
+    }, actor=actor)
+    password = uuid4().hex
+    assert supervisors.supervisor_activate_account(address, password)
+    company = app.app.test_client()
+    with company.session_transaction() as state:
+        state["csrf_token"] = "test-token"
+    assert company.post("/foretagskonto/login", data={
+        "orgnr": "556966-8337", "password": password, "csrf_token": "test-token",
+    }).status_code == 302
+    assert active_count() == 2
+    with user_db.connect() as conn:
+        keys = conn.scalars(select(active_accounts_table.c.account_key)).all()
+    assert len(keys) == 2
+    assert identity not in keys
+    overview = admin.get("/admin").text
+    assert all(value not in overview for value in [*keys, address, identity, "Exempelbolag"])
+
+    clock += timedelta(minutes=10)
+    assert company.get("/foretagskonto").status_code == 200
+    clock += timedelta(minutes=5)
+    assert active_count() == 1
+    clock += timedelta(minutes=10)
+    assert active_count() == 0
+    assert private.get("/dashboard").status_code == 200
+    with user_db.connect() as conn:
+        assert len(conn.execute(select(active_accounts_table)).all()) == 1
+
+
+def test_daily_visitors_count_public_sessions_once_per_day(empty_db, operator, monkeypatch):
+    admin, _ = operator
+    visitor = app.app.test_client()
+    clock = datetime(2026, 12, 15, 22, 59, tzinfo=timezone.utc)
+    monkeypatch.setattr(visitor_stats, "now", lambda: clock)
+    monkeypatch.setitem(app.app.config, "APP_TIMEZONE", "Europe/Stockholm")
+    assert visitor.head("/").status_code == 200
+    for path in ("/health", "/robots.txt", "/login_admin", "/admin", "/saknas"):
+        visitor.get(path)
+    assert admin.get("/").status_code == 200
+    assert _statistics(admin.get("/admin").text)["Besökare i dag"] == 0
+
+    for path in ("/", "/", "/ansok", "/login"):
+        assert visitor.get(path).status_code == 200
+    assert app.app.test_client().get("/kompetensregister").status_code == 200
+    assert _statistics(admin.get("/admin").text)["Besökare i dag"] == 2
+
+    clock += timedelta(minutes=1)
+    assert _statistics(admin.get("/admin").text)["Besökare i dag"] == 0
+    assert visitor.get("/").status_code == 200
+    table = daily_visitors_table
+    with empty_db.connect() as conn:
+        assert conn.execute(select(table).order_by(table.c.day)).all() == [
+            (date(2026, 12, 15), 2), (date(2026, 12, 16), 1),
+        ]
+
+
+def test_organization_search_counts_direct_visits_after_admin_expiry(empty_db, operator):
+    admin, _ = operator
+    with admin.session_transaction() as state:
+        state["admin_expires_at"] = 1
+    visitor = app.app.test_client()
+    for client in (visitor, admin):
+        assert client.get("/organisationer").status_code == 200
+        assert client.get("/organisationer?orgnr=556966-8337").status_code == 200
+    with empty_db.connect() as conn:
+        assert conn.scalar(select(daily_visitors_table.c.visitors)) == 2
+
+
+def test_concurrent_visits_count_each_session_once(empty_db, monkeypatch):
+    day = date(2026, 12, 15)
+    monkeypatch.setattr(visitor_stats, "today", lambda: day)
+
+    def visit(_):
+        client = app.app.test_client()
+        assert client.get("/").status_code == 200
+        assert client.get("/ansok").status_code == 200
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        list(pool.map(visit, range(36)))
+    with empty_db.connect() as conn:
+        assert conn.execute(select(daily_visitors_table)).all() == [(day, 36)]
+
+
+def test_visitor_counter_failure_does_not_block_page_or_prevent_retry(empty_db, monkeypatch):
+    def unavailable():
+        raise OperationalError("test", {}, Exception())
+
+    client = app.app.test_client()
+    with monkeypatch.context() as patch:
+        patch.setattr(visitor_stats, "get_engine", unavailable)
+        assert client.get("/").status_code == 200
+    assert client.get("/").status_code == 200
+    with empty_db.connect() as conn:
+        assert conn.scalar(select(daily_visitors_table.c.visitors)) == 1
+
+
+def test_saved_views_route_is_removed(operator):
+    client, _ = operator
+    path = "/admin/sparade-vyer"
+    assert client.get(path).status_code == 404
+    assert client.post(path, data={"csrf_token": "test-token"}).status_code == 404
+
+
+def test_workspace_search_is_removed_but_account_search_remains(operator):
+    client, _ = operator
+    overview = client.get("/admin")
+    accounts = client.get("/admin/konton", query_string={"sokretur": "gammal-referens"})
+    for page in (overview, accounts):
+        assert page.status_code == 200
+        assert "Sök i adminpanelen" not in page.text
+        assert "/admin/sok" not in page.text
+        assert "Till sökresultatet" not in page.text
+
+    assert 'action="/admin/konton/sok"' in accounts.text
+    assert client.get("/admin/sok").status_code == 404
+    data = {"csrf_token": "test-token", "q": "Exempel"}
+    assert client.post("/admin/sok", data=data).status_code == 404
+
+
+def test_account_search_rejects_personnummer(operator):
+    client, _ = operator
+    personnummer = "19900101-1234"
     account_search = client.post(
         "/admin/konton/sok", data={"csrf_token": "test-token", "q": personnummer},
     )
@@ -86,26 +250,6 @@ def test_workspace_search_protects_identifiers_and_scopes_return_link(empty_db, 
         data={"csrf_token": "test-token", "personnummer": personnummer},
     )
     assert old_lookup.status_code == 410 and personnummer not in old_lookup.text
-
-    response = client.post("/admin/sok", data={"csrf_token": "test-token", "q": "Sökbar"})
-    assert response.status_code == 303
-    link = response.headers["Location"]
-    assert "lista=" in link
-    assert "sökbar" not in unquote(link).casefold()
-    results = client.get(link).get_data(as_text=True)
-    for label in ("Rima Sökbar", "Jamie Sökbar", "Anna Sökbar", "Sökbar AB"):
-        assert label in results
-    assert "Sökbar.pdf" not in results
-    for path in (
-        "/admin/konton/active", "/admin/konton/pending", "/admin/foretag",
-        "/admin/ansokningar",
-    ):
-        assert re.search(rf'href="{path}/[0-9]+\?sokretur=', results)
-    another = app.app.test_client()
-    sign_in_admin(another, "annan-handläggare")
-    inaccessible = another.get(link).get_data(as_text=True)
-    assert "Sökningen har gått ut" in inaccessible
-    assert "Rima Sökbar" not in inaccessible
 
 
 def test_billing_work_queue_matches_the_filtered_billing_list(empty_db, operator):

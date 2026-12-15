@@ -12,6 +12,9 @@
     };
     narrow.addEventListener("change", syncMenu);
     syncMenu();
+    document.getElementById("admin-main")?.addEventListener("focusin", () => {
+        if (menu?.open && narrow.matches) menu.open = false;
+    });
 
     const changed = new Set();
     const warnBeforeLeaving = (event) => {

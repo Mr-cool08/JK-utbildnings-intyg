@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import importlib.util
-import logging
 import os
 import re
 import secrets
@@ -44,13 +43,12 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.schema import CreateIndex, DDL
 
-from config_loader import load_environment
+from config_loader import is_dev_mode, load_environment
 from course_categories import migrate_legacy_category_slugs
 from functions.logging import configure_module_logger, mask_sql_parameters
 
 
 logger = configure_module_logger(__name__)
-logger.setLevel(logging.DEBUG)
 
 if importlib.util.find_spec("pysqlite3") is not None:
     import sys
@@ -297,13 +295,6 @@ admin_recovery_tokens_table = Table(
     Index("ix_admin_recovery_account_time", "account_id", "created_at"),
 )
 
-admin_saved_views_table = Table(
-    "admin_saved_views",
-    metadata,
-    Column("account_id", ForeignKey("admin_accounts.id", ondelete="CASCADE"), primary_key=True),
-    Column("preset", String(40), primary_key=True),
-)
-
 admin_case_notes_table = Table(
     "admin_case_notes",
     metadata,
@@ -344,6 +335,20 @@ admin_audit_log_table = Table(
         server_default=func.now(),
         nullable=False,
     ),
+)
+
+daily_visitors_table = Table(
+    "daily_visitors",
+    metadata,
+    Column("day", Date, primary_key=True),
+    Column("visitors", Integer, nullable=False),
+)
+
+active_accounts_table = Table(
+    "active_accounts",
+    metadata,
+    Column("account_key", String(64), primary_key=True),
+    Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
 )
 
 schema_migrations_table = Table(
@@ -1656,8 +1661,7 @@ def _migration_0025_internal_certificate_imports(conn: Connection) -> None:
 
 
 def _migration_0026_admin_identities(conn: Connection) -> None:
-    for table in (admin_accounts_table, admin_write_guard_table, admin_recovery_tokens_table,
-                  admin_saved_views_table):
+    for table in (admin_accounts_table, admin_write_guard_table, admin_recovery_tokens_table):
         table.create(conn, checkfirst=True)
     if conn.scalar(select(admin_write_guard_table.c.id).where(admin_write_guard_table.c.id == 1)) is None:
         conn.execute(admin_write_guard_table.insert().values(id=1))
@@ -1851,6 +1855,11 @@ def _migration_0034_account_email_changes(conn: Connection) -> None:
     migrate(conn)
 
 
+def _migration_0035_overview_statistics(conn: Connection) -> None:
+    daily_visitors_table.create(conn, checkfirst=True)
+    active_accounts_table.create(conn, checkfirst=True)
+
+
 MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0001_companies", _migration_0001_companies),
     ("0002_remove_phone_columns", _migration_0002_remove_phone_columns),
@@ -1925,11 +1934,14 @@ MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0032_admin_upload_receipt_sqlite_unlink", _migration_0032_admin_upload_receipt_sqlite_unlink),
     ("0033_admin_company_link_proposals", _migration_0033_admin_company_link_proposals),
     ("0034_account_email_changes", _migration_0034_account_email_changes),
+    ("0035_overview_statistics", _migration_0035_overview_statistics),
 ]
 
 
 def run_migrations(engine: Engine) -> None:
     with engine.begin() as conn:
+        if is_debug_database(engine):
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
         inspector = inspect(conn)
         existing_tables = set(inspector.get_table_names())
         if schema_migrations_table.name not in existing_tables:
@@ -1945,6 +1957,7 @@ def run_migrations(engine: Engine) -> None:
 
 
 _ENGINE: Optional[Engine] = None
+_ENGINE_DEV_MODE = False
 
 
 def _is_truthy(value: Optional[str]) -> bool:
@@ -1972,27 +1985,39 @@ def _is_truthy(value: Optional[str]) -> bool:
     }
 
 
-def _build_engine() -> Engine:
-    # Create a SQLAlchemy engine based on configuration.
-    db_url = os.getenv("DATABASE_URL")
-    sqlite_database_path: Optional[str] = None
-    dev_mode = _is_truthy(os.getenv("DEV_MODE", "False"))
-    should_use_local_sqlite = dev_mode and not db_url
+def debug_directory() -> Path:
+    return Path(APP_ROOT) / "instance" / "debug"
 
-    if should_use_local_sqlite:
-        test_db_path = os.getenv("LOCAL_TEST_DB_PATH", "instance/test.db")
-        if test_db_path == ":memory:":
-            db_url = "sqlite:///:memory:"
-            logger.info("Använder SQLite-testdatabas i minnet")
-        else:
-            raw_path = Path(test_db_path).expanduser()
-            if not raw_path.is_absolute():
-                raw_path = Path(APP_ROOT) / raw_path
-            raw_path.parent.mkdir(parents=True, exist_ok=True)
-            resolved = raw_path.resolve()
-            sqlite_database_path = str(resolved)
-            db_url = f"sqlite:///{resolved.as_posix()}"
-            logger.info("Använder lokal SQLite-testdatabas på %s", resolved)
+
+def _debug_database_path() -> Path:
+    return debug_directory() / "utbildningsintyg.sqlite3"
+
+
+def is_debug_database(engine: Engine) -> bool:
+    # Kontrollera också den faktiska motorn innan testdata skrivs.
+    return (
+        is_dev_mode()
+        and engine.url.get_backend_name() == "sqlite"
+        and engine.url.database == str(_debug_database_path())
+    )
+
+
+def _build_engine() -> Engine:
+    db_url = os.getenv("DATABASE_URL")
+    if db_url and db_url.startswith("sqlite"):
+        configured_path = make_url(db_url).database
+        if (
+            configured_path and configured_path != ":memory:"
+            and Path(configured_path).resolve() == _debug_database_path().resolve()
+        ):
+            raise RuntimeError("Debugdatabasen får inte anges som DATABASE_URL.")
+    if is_dev_mode():
+        # Välj databas före första anslutningen, oavsett produktionsinställningar.
+        path = _debug_database_path()
+        if path.is_symlink() or (path.exists() and path.stat().st_nlink > 1):
+            raise RuntimeError("Debugdatabasen måste vara en separat lokal fil.")
+        db_url = f"sqlite:///{path}"
+        logger.info("Använder isolerad debugdatabas i %s", path)
     elif not db_url:
         host = os.getenv("POSTGRES_HOST")
         if not host:
@@ -2020,8 +2045,6 @@ def _build_engine() -> Engine:
         port_segment = f":{port}" if port else ""
         db_url = f"postgresql://{credentials}@{host}{port_segment}/{encoded_db}"
     url = make_url(db_url)
-    if sqlite_database_path and url.get_backend_name() == "sqlite":
-        url = url.set(database=sqlite_database_path)
     logger.debug("Skapar engine för %s", url.render_as_string(hide_password=True))
 
     if url.get_backend_name() == "postgresql":
@@ -2061,6 +2084,9 @@ def _build_engine() -> Engine:
             os.makedirs(os.path.dirname(database), exist_ok=True)
         connect_args = engine_kwargs.setdefault("connect_args", {})
         connect_args["check_same_thread"] = False
+        if is_dev_mode():
+            # Första starten skapar bland annat alla lösenord under samma skrivlås.
+            connect_args["timeout"] = 60
         if database in ("", ":memory:"):
             engine_kwargs["poolclass"] = StaticPool
     try:
@@ -2112,10 +2138,13 @@ def reset_engine() -> None:
 
 
 def get_engine() -> Engine:
-    # Return a cached SQLAlchemy engine instance.
-    global _ENGINE
+    global _ENGINE, _ENGINE_DEV_MODE
+    dev_mode = is_dev_mode()
+    if _ENGINE is not None and _ENGINE_DEV_MODE != dev_mode:
+        reset_engine()
     if _ENGINE is None:
         _ENGINE = _build_engine()
+        _ENGINE_DEV_MODE = dev_mode
     return _ENGINE
 
 
@@ -2213,16 +2242,19 @@ def create_database() -> None:
     for attempt in range(1, max_attempts + 1):
         engine = get_engine()
         try:
-            metadata.create_all(engine)
+            if is_dev_mode():
+                if not is_debug_database(engine):
+                    raise RuntimeError("Debugläget kräver en isolerad databas.")
+                # Flera webbprocesser kan starta samtidigt med samma tomma fil.
+                with engine.begin() as conn:
+                    conn.exec_driver_sql("BEGIN IMMEDIATE")
+                    metadata.create_all(conn)
+            else:
+                metadata.create_all(engine)
             break
         except OperationalError as exc:
             switched_host = _switch_postgres_host_after_dns_error(engine, exc)
             if attempt == max_attempts:
-                switched_to_dev_sqlite = _switch_to_dev_sqlite_after_failed_retries(engine)
-                if switched_to_dev_sqlite:
-                    engine = get_engine()
-                    metadata.create_all(engine)
-                    break
                 raise
             wait_seconds = min(2 * attempt, 10)
             if switched_host:
@@ -2275,36 +2307,6 @@ def create_database() -> None:
                 table.create(bind=conn)
         _sync_postgres_primary_key_sequences(conn)
     logger.info("Databasen har initialiserats")
-
-
-def _switch_to_dev_sqlite_after_failed_retries(engine: Engine) -> bool:
-    # Växla till lokal SQLite i utvecklingsläge när PostgreSQL inte kan nås efter alla försök.
-    if not _is_truthy(os.getenv("DEV_MODE", "False")):
-        return False
-    if engine.url.get_backend_name() != "postgresql":
-        return False
-
-    test_db_path = os.getenv("LOCAL_TEST_DB_PATH", "instance/test.db").strip() or "instance/test.db"
-    if test_db_path == ":memory:":
-        fallback_url = "sqlite:///:memory:"
-        destination = "minne"
-    else:
-        raw_path = Path(test_db_path).expanduser()
-        if not raw_path.is_absolute():
-            raw_path = Path(APP_ROOT) / raw_path
-        raw_path.parent.mkdir(parents=True, exist_ok=True)
-        resolved = raw_path.resolve()
-        fallback_url = f"sqlite:///{resolved.as_posix()}"
-        destination = str(resolved)
-
-    os.environ["DATABASE_URL"] = fallback_url
-    reset_engine()
-    logger.warning(
-        "PostgreSQL kunde inte nås efter upprepade försök. "
-        "DEV_MODE är aktivt, växlar till lokal SQLite-testdatabas (%s).",
-        destination,
-    )
-    return True
 
 
 def _is_postgres_dns_error(error: OperationalError) -> bool:

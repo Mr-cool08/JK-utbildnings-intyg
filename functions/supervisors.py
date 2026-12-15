@@ -1,8 +1,6 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
 from __future__ import annotations
 
-import logging
-import os
 import secrets
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -41,13 +39,9 @@ from functions.hashing import (
 )
 from functions.logging import configure_module_logger, mask_email_reference, mask_hash
 from functions.private_account_lock import lock_private_account_writes
-from functions.requests import as_bool
 
 
 logger = configure_module_logger(__name__)
-DEV_MODE = as_bool(os.getenv("DEV_MODE"))
-if DEV_MODE:
-    logger.setLevel(logging.DEBUG)
 
 
 def _new_activation_token() -> str:

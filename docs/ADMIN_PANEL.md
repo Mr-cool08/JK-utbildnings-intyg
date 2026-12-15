@@ -6,11 +6,15 @@ använder sina befintliga gränssnitt.
 
 ## Arbetsytor
 
-- **Översikt** visar arbetskö, sparade vyer och senaste administrativa händelser.
-  Sökning öppnar arbetsobjekt via interna ID:n. Exakta personnummeruppslag
-  skickas i formulärkroppen.
+- **Översikt** visar antal aktiva användare de senaste 15 minuterna,
+  dagens besökare, aktiverade privatkonton, företag och sparade intyg.
+  Arbetskön visar antal ärenden per kategori. Åtgärder och namn visas
+  i **Historik**.
 - **Ansökningar, Konton och Företag** samlar uppgifter, beslut och beroenden i
-  detaljvyer. Administrativa åtkomständringar bekräftas och revisionsloggas.
+  detaljvyer. Varje lista har ett eget sökfält. Under **Konton** kan du söka
+  på namn, e-post eller internt ID. Under **Företag** och **Ansökningar**
+  kan du söka på organisationsnummer. Administrativa åtkomständringar
+  bekräftas och revisionsloggas.
 - **Ladda upp intyg** tar emot flera filer till ett befintligt konto.
   Resultatet visas per fil. Godkända filer sparas direkt och ett nytt
   försök med samma uppladdningskvitto hoppar över redan sparade rader.
@@ -18,8 +22,10 @@ använder sina befintliga gränssnitt.
   arbetar med det sparade verksamhetsobjektet. Påminnelseförhandsgranskningen
   använder jobbets urval utan att skicka meddelanden. Om ett raderingsbesked
   begärs kan resultatet följas i den administrativa historiken efter raderingen.
-- **Faktureringsunderlag** visar aktuella personkopplingar, fakturauppgifter
-  och CSV. Underlaget avser ögonblicksbilden vid rapporttillfället.
+- **Faktureringsunderlag** visar aktuella personkopplingar och fakturauppgifter.
+  Listan, detaljvyn och CSV-exporten räknar varje person en gång per företag.
+  De använder företagsvyns regler för att avgöra vilket företag en äldre
+  koppling tillhör.
 - **Avancerat** visar driftobservationer och interna intygsimporter. Äldre
   generella skriv-API:er har spärrats. Rätta poster i respektive arbetsvy.
 
@@ -126,6 +132,20 @@ Verifierbara leveransspärrar följer intyget. Tidigare leveransrader utan
 säker intygskoppling ligger kvar i den äldre historiken. Migration 0032
 skyddar uppladdningskvitton i SQLite när ett intyg raderas. I PostgreSQL
 bryter den befintliga främmande nyckeln länken från kvittot vid radering.
+
+Migration 0035 skapar två tabeller för översikten. Räkningen börjar när
+den nya versionen tas i bruk. `daily_visitors` innehåller datum och antal
+webbläsarsessioner som har besökt publika sidor. Appen markerar dagens
+datum i den befintliga sessionskakan och använder tidszonen i `APP_TIMEZONE`.
+Besök under en giltig adminsession räknas inte. Antalet är en uppskattning.
+Om flera flikar öppnas innan det första svaret har sparat dagens datum
+kan samma session räknas flera gånger. Vi lagrar inga besökar-id:n.
+
+`active_accounts` innehåller en pseudonym nyckel per aktivt privatkonto
+eller företagsinloggning och en utgångstid. Vid ny aktivitet flyttas
+utgångstiden fram. Kontot slutar räknas efter 15 minuter och utgångna
+poster rensas vid nästa registrerade kontoaktivitet. Översikten hämtar
+bara antalen.
 
 Vid återgång till äldre kod behöver appen och utskicksjobben hanteras
 tillsammans. En gammal revision använder sin tidigare inloggningsmodell

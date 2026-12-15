@@ -1,13 +1,20 @@
 <!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->
-# Deployment
+# Driftsättning
 
-Det här projektet använder i dagsläget **en gemensam `docker-compose.yml`** för både lokal körning och serverdrift.
+Använd `docker-compose.yml` för produktion och [den separata debugmiljön](#debugläge-med-docker)
+för lokal testning. De använder samma Dockerimage. Debugmiljön har ett eget nät,
+en egen datavolym och ett eget projektnamn.
 
-## Förberedelser
+## Förberedelser för produktion
 
 1. Vid nyinstallation, kopiera `.example.env` till `.env`. Vid migrering, behåll serverns befintliga `.env`.
-2. Fyll i minst databas-, admin- och SMTP-inställningar.
-3. Kontrollera att det externa Docker-nätverket `jk_tunnel_net` finns på värden där gemensam `cloudflared` körs. Skapa det vid behov en gång med `docker network create jk_tunnel_net`. Även en separat dev-värd behöver skapa ett lokalt nät med detta namn för att Compose-konfigurationen ska kunna startas (ingen fungerande tunnel krävs för `dev_http`). Se migreringsordningen nedan.
+2. Behåll `DEV_MODE=false`. Fyll i minst databas-, admin- och SMTP-inställningar.
+3. Kontrollera att det externa Docker-nätverket `jk_tunnel_net` finns på värden där gemensam `cloudflared` körs. Skapa det vid behov en gång med `docker network create jk_tunnel_net`. Se migreringsordningen nedan.
+
+`LOG_LEVEL=INFO` är standard. Ange `DEBUG`, `INFO`, `WARNING`, `ERROR` eller
+`CRITICAL` för att ändra loggnivå. Enbart `LOG_LEVEL=DEBUG` ändrar varken
+databas, konton eller e-postflöden. Vid `DEV_MODE=true` vägrar den publika
+webbcontainern att starta.
 
 Viktiga variabler att gå igenom:
 
@@ -26,13 +33,11 @@ docker compose -f docker-compose.yml up -d --build
 Serverinstallationer som använder intygsintegrationen kör med en extra
 Compose-fil. Se [start, uppdatering och verifiering av det interna API:t](INTERNT_INTYGS_API.md#drift).
 
-## Aktiva tjänster i nuvarande Compose
+## Tjänster i produktion
 
 - `app` - huvudappen för `utbildningsintyg.se`
-- `dev_http` - valfri HTTP-proxy på separat dev-server
 - `postgres` - databasen
 - `postgres_backup` - återkommande databasbackup
-- `vscode` - valfri utvecklartjänst när `DEV_MODE=true`
 - `expiry_reminder` - schemalagt jobb för utgångspåminnelser
 
 ## Utgångspåminnelser
@@ -65,8 +70,6 @@ Exempel på cron den första dagen varje månad klockan 07:00:
 - `app` nås internt på port **80** via `jk_tunnel_net` på adressen `http://utbildningsintyg:80`; ingen host-port är publicerad.
 - `postgres` har **ingen** publicerad host-port. Databasen finns endast på `db_net` tillsammans med appen och backup-tjänsterna.
 - `expiry_reminder` använder `db_net` och ett eget `worker_net` för utgående SMTP.
-- `dev_http` kan publicera `${DEV_HTTP_BIND_IP:-127.0.0.1}:80:80` i utvecklingsprofilen och är enbart ansluten till lokala `dev_net`.
-- `vscode` kan publicera `${VSCODE_BIND_IP:-127.0.0.1}:8087:8080` i sin utvecklingsprofil, ansluten till `dev_net`.
 
 Exponera inte PostgreSQL eller appens HTTP-port direkt på värden. För databasadministration: `docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'`.
 
@@ -148,67 +151,50 @@ Compose-projektnamn som används för `docker-compose.yml`. Använd samma
 `COMPOSE_PROJECT_NAME` vid uppdatering som när stacken startades, om du
 anger ett eget projektnamn.
 
-På Linux-servrar där `crontab` finns installerat säkerställer skriptet också att månadsjobbet för `expiry_reminder` finns inlagt en gång, utan dubbletter.
+I produktion på Linux-servrar där `crontab` finns installerat säkerställer skriptet också att månadsjobbet för `expiry_reminder` finns inlagt en gång, utan dubbletter.
 
-## HTTP på dev-servern utan port 443
+## Debugläge med Docker
 
-För publik HTTPS hanterar Cloudflare edge-certifikatet och tunneln. Ingen publik port 443 eller origin-certifikat behövs för denna Compose-stack.
-`app` har endast `expose: 80`, vilket inte publicerar någon port på värden.
-För dev-servern finns tjänsten `dev_http` i samma `docker-compose.yml`.
-Den är profilavstängd som standard och vägrar starta utan exakt `DEV_MODE=true`.
-Den använder en separat HTTP-konfiguration utanför produktionsproxyns
-konfigurationskatalog, utan certifikat, HTTPS-omdirigering eller Docker-socket.
-
-Kör endast på dev-servern och från dess befintliga projektkatalog. Behåll
-projektnamn, databasinställningar och volymer. Hämta först den granskade
-kodändringen genom er vanliga Git-rutin. Kontrollera därefter nuläget:
-
-```bash
-git rev-parse --short HEAD
-docker compose -f docker-compose.yml ps --all
-docker compose -f docker-compose.yml port app 80
-sudo ss -ltnp '( sport = :80 or sport = :443 )'
-docker compose -f docker-compose.yml exec -T app curl -fsS http://127.0.0.1:80/health
-```
-
-För den första återställningen behövs ingen omstart eller ombyggnad av appen.
-Följande startar HTTP-proxyn på dev-servern när värdporten är ledig. Bindningen begränsas till serverns LAN-adress:
-
-```bash
-DEV_MODE=true DEV_HTTP_BIND_IP=192.168.10.116 docker compose -f docker-compose.yml --profile dev-http config --quiet
-DEV_MODE=true DEV_HTTP_BIND_IP=192.168.10.116 docker compose -f docker-compose.yml up -d --no-deps dev_http
-docker compose -f docker-compose.yml ps --all dev_http app
-docker compose -f docker-compose.yml port dev_http 80
-docker compose -f docker-compose.yml logs --tail=50 dev_http
-curl --max-time 10 -i http://192.168.10.116/health
-curl --max-time 10 -I http://192.168.10.116/
-```
-
-Förväntat: HTTP 200 på `/health`, en publicerad `192.168.10.116:80` och ingen
-HTTPS-omdirigering från proxyn. Kör även curl från en annan dator på LAN.
-Om det fungerar på servern men inte från LAN återstår nätverk/brandvägg att
-undersöka. Kontrollera också inloggning och formulär i webbläsaren.
-Tailscale på 443 och övriga tjänster behöver inte ändras.
-
-För bestående dev-konfiguration, ändra endast följande i dev-serverns befintliga
-`.env`, utan att ersätta filens databasvärden eller hemligheter:
+Använd en separat lokal arbetskopia. Lägg endast följande rad i dess `.env`
+eller sätt samma variabel i terminalen.
 
 ```dotenv
 DEV_MODE=true
-DEV_HTTP_BIND_IP=192.168.10.116
 ```
 
-`dev_server.env` läses inte automatiskt. `update_app.py` läser processmiljön,
-sedan `/config/.env` om den finns på värden, sedan projektets `.env`, utan att
-skriva över redan satta värden. Använd exakt `true`; standardläget är `false`.
-Flaggan aktiverar även appens befintliga debugbeteende nästa gång appen återskapas.
+Starta debugmiljön fristående. Kombinera inte Compose-filen med produktions-
+eller integrationsfilen. Undvik att ange produktionens `COMPOSE_PROJECT_NAME`.
 
-`update_app.py` väljer `dev_http` endast vid exakt `DEV_MODE=true`. I produktion sköter Cloudflare Tunnel HTTPS. På dev-värden måste nätverket `jk_tunnel_net` finnas eftersom appen också deklarerar det som externt, men den lokala HTTP-proxyn använder endast `dev_net`.
+```bash
+docker compose -f docker-compose.debug.yml up -d --build
+docker compose -f docker-compose.debug.yml logs -f app
+```
 
-Återställning av denna dev-åtgärd: `docker compose -f docker-compose.yml stop dev_http`.
-Det återgår till läget utan extern HTTP-åtkomst och ändrar inga volymer.
-Vid ett avsiktligt byte till produktionsdrift måste dev-proxyn först stoppas;
-produktionsdrift använder `DEV_MODE=false` och kräver en fungerande Cloudflare Tunnel-rutt samt HTTPS-certifikat hos Cloudflare.
+Öppna [appen](http://127.0.0.1/) och kontrollera [hälsostatus](http://127.0.0.1/health).
+`dev_http` väntar tills appen är redo och binder som standard till `127.0.0.1:80`.
+Publicera aldrig testkontona på internet. Varken Cloudflare Tunnel, PostgreSQL,
+produktionshemligheter eller externa mejltjänster behövs.
+
+Webbappen använder alltid loggnivån `DEBUG` och en Gunicorn-process i debugläge.
+Volymen `debug_data` sparar `/app/instance/debug/utbildningsintyg.sqlite3`
+och lokala mejl i `/app/instance/debug/post` mellan omstarter. Se
+[utvecklingsguiden](UTVECKLING.md) för testkonton och scenarier.
+
+VS Code är ett separat tillval. Ange ett starkt `VSCODE_PASSWORD` i den lokala
+`.env` innan du kör `docker compose -f docker-compose.debug.yml --profile vscode up -d`.
+Tjänsten monterar arbetskopian och nås på [port 8087](http://127.0.0.1:8087).
+
+Stoppa debugmiljön utan att radera testdata med följande kommando.
+
+```bash
+docker compose -f docker-compose.debug.yml --profile vscode down
+```
+
+`manage_compose.py` och `update_app.py` väljer automatiskt debugprojektet
+`jk-utbildnings-intyg-debug` vid `DEV_MODE=true`. Uppdateringsskriptet
+installerar då inget påminnelsejobb. Vid migrering från en äldre dev-server,
+stoppa först den gamla HTTP-proxyn och eventuella gamla utvecklartjänster i
+deras ursprungliga Compose-projekt så att portarna är lediga.
 
 ## Vid publik Cloudflare-drift
 

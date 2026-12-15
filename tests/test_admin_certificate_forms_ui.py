@@ -1,4 +1,5 @@
 import os
+from datetime import timedelta
 from threading import Thread
 
 import pytest
@@ -8,12 +9,22 @@ from werkzeug.serving import make_server
 from admin_test_helpers import PDF_CONTENT
 from app import app
 from course_categories import COURSE_CATEGORIES
-from functions.database import pending_users_table, user_pdfs_table
+from functions.database import (
+    active_accounts_table,
+    companies_table,
+    daily_visitors_table,
+    pending_users_table,
+    user_pdfs_table,
+    users_table,
+)
+from functions.visitor_stats import now, today
 
 
 @pytest.fixture
-def admin_page(empty_db):
+def admin_page(empty_db, monkeypatch):
     playwright = pytest.importorskip("playwright.sync_api")
+    # Varje test loggar in från samma lokala adress.
+    monkeypatch.setattr("functions.requests._public_form_attempts", {})
     with playwright.sync_playwright() as driver:
         browser = driver.chromium.launch()
         server = make_server("127.0.0.1", 0, app)
@@ -49,6 +60,166 @@ def _check_layout(page, tmp_path, name):
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
         if width != 320:
             page.screenshot(path=tmp_path / f"{name}-{width}.png", full_page=True)
+
+
+def test_overview_statistics_and_layout(admin_page, empty_db, tmp_path):
+    with app.app_context(), empty_db.begin() as conn:
+        conn.execute(daily_visitors_table.insert().values(day=today(), visitors=84))
+        conn.execute(active_accounts_table.insert(), [
+            {"account_key": f"{i:064x}", "expires_at": now() + timedelta(minutes=10)}
+            for i in range(12)
+        ])
+        conn.execute(users_table.insert(), [
+            {
+                "username": f"Testperson {i}", "email": f"person{i}@example.test",
+                "personnummer": f"{i:064x}", "password": "testhash",
+            }
+            for i in range(126)
+        ])
+        conn.execute(pending_users_table.insert(), [
+            {
+                "username": f"Väntande {i}", "email": f"vantande{i}@example.test",
+                "personnummer": f"{i + 126:064x}",
+            }
+            for i in range(3)
+        ])
+        conn.execute(companies_table.insert(), [
+            {"name": f"Testföretag {i}", "orgnr": f"556000{i:04d}"}
+            for i in range(14)
+        ])
+        conn.execute(user_pdfs_table.insert(), [
+            {
+                "personnummer": f"{i % 126:064x}", "filename": f"Intyg-{i}.pdf",
+                "content": PDF_CONTENT,
+            }
+            for i in range(350)
+        ])
+
+    admin_page.reload()
+    stats = admin_page.locator("dl.overview-stats")
+    assert stats.locator("dt").all_text_contents() == [
+        "Aktiva användare senaste 15 min",
+        "Besökare i dag", "Aktiverade privatkonton", "Företag", "Sparade intyg",
+    ]
+    assert stats.locator("dd").all_text_contents() == ["12", "84", "126", "14", "350"]
+    _check_layout(admin_page, tmp_path, "oversikt-statistik")
+
+
+def test_admin_menu_groups_and_active_links(admin_page, tmp_path):
+    menu = admin_page.get_by_role("navigation", name="Administration", exact=True)
+    assert menu.get_by_text("Uppföljning", exact=True).count() == 0
+    for group, title, path in (
+        ("Handläggning", "Faktureringsunderlag", "/admin/fakturering"),
+        ("Administration", "Påminnelser", "/admin/paminnelser"),
+        ("Administration", "Utskick", "/admin/utskick"),
+    ):
+        assert menu.get_by_role("link", name=title, exact=True).count() == 1
+        section = menu.get_by_role("region", name=group, exact=True)
+        link = section.get_by_role("link", name=title, exact=True)
+        link.click()
+        admin_page.wait_for_url(path)
+        assert link.get_attribute("aria-current") == "page"
+    _check_layout(admin_page, tmp_path, "utskick")
+
+
+def test_mobile_menu_reveals_keyboard_focus_in_main_content(admin_page):
+    from playwright.sync_api import expect
+
+    admin_page.set_viewport_size({"width": 320, "height": 480})
+    admin_page.get_by_text("Meny", exact=True).click()
+    admin_page.get_by_role("link", name="Guide", exact=True).focus()
+    admin_page.keyboard.press("Tab")
+
+    upload = admin_page.locator("main").get_by_role("link", name="Ladda upp intyg")
+    expect(upload).to_be_focused()
+    expect(admin_page.locator(".admin-menu")).not_to_have_attribute("open", "")
+    expect(upload).to_be_in_viewport(ratio=1)
+    header = admin_page.locator(".admin-sidebar").bounding_box()
+    assert upload.bounding_box()["y"] >= header["y"] + header["height"]
+
+
+def test_company_list_filters_by_organization_number(admin_page, empty_db, tmp_path):
+    from playwright.sync_api import expect
+
+    with empty_db.begin() as conn:
+        conn.execute(companies_table.insert(), [
+            {"name": "Exempelbolaget AB", "orgnr": "5569668337"},
+            {"name": "Annat testföretag", "orgnr": "5560160680"},
+        ])
+    admin_page.get_by_role("link", name="Företag", exact=True).click()
+    search = admin_page.get_by_role("searchbox", name="Sök företag eller organisationsnummer")
+    search.fill("556966-8337")
+    admin_page.get_by_role("button", name="Sök", exact=True).click()
+    results = admin_page.get_by_role("region", name="Sökresultat")
+    expect(results).to_contain_text("Exempelbolaget AB")
+    expect(results).not_to_contain_text("Annat testföretag")
+    _check_layout(admin_page, tmp_path, "admin-organisationssok")
+
+
+def test_logout_stays_visible_and_returns_to_home(admin_page):
+    from playwright.sync_api import expect
+
+    admin_page.goto("/admin/paminnelser")
+    logout = admin_page.get_by_role("button", name="Logga ut", exact=True)
+    for width in (1280, 320):
+        admin_page.set_viewport_size({"width": width, "height": 480})
+        admin_page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        assert admin_page.evaluate("window.scrollY") > 0
+        expect(logout).to_be_in_viewport(ratio=1)
+
+    admin_page.get_by_text("Meny", exact=True).click()
+    admin_page.get_by_role("link", name="Guide", exact=True).scroll_into_view_if_needed()
+    expect(logout).to_be_in_viewport(ratio=1)
+    logout.click()
+    admin_page.wait_for_url("/")
+    admin_page.goto("/admin")
+    admin_page.wait_for_url("/login_admin")
+
+
+def test_admin_guide_search_topics_and_layout(admin_page, tmp_path):
+    page = admin_page
+    page.get_by_role("link", name="Guide", exact=True).click()
+    page.wait_for_url("/admin/guide")
+    search = page.get_by_role("searchbox", name="Sök i guiden")
+    visible = page.locator(".guide-section details:visible")
+    topics = page.locator(".guide-section")
+    assert visible.count() == topics.count()
+    assert page.locator(".guide-section details[open]").count() == 0
+    total = page.locator(".guide-section details").count()
+    assert page.get_by_role("status").inner_text() == f"{topics.count()} av {total} frågor"
+    page.screenshot(path=tmp_path / "guide-start.png")
+    page.get_by_role("button", name="Visa alla frågor").click()
+    assert visible.count() == total
+
+    # Sök i svaret, oberoende av ordning, versaler och svenska tecken.
+    search.fill("  aterforsok   FORHANDSGRANSKA  ")
+    assert visible.count() == 1
+    assert page.get_by_role("status").inner_text() == "1 träff"
+    search.fill("Förhandsgranska återförsök")
+    question = visible.locator("summary")
+    question.press("Enter")
+    assert visible.get_by_role("link", name="Utskick", exact=True).is_visible()
+    assert visible.locator("li").count() == 4
+    _check_layout(page, tmp_path, "guide-sok")
+
+    page.select_option("#guide-topic", label="Intyg")
+    assert visible.count() == 0
+    assert page.get_by_role("status").inner_text() == "Inga träffar"
+    page.get_by_role("button", name="Rensa sökning och filter").click()
+    assert search.input_value() == ""
+    assert page.input_value("#guide-topic") == ""
+    assert visible.count() == topics.count()
+
+    page.set_viewport_size({"width": 1280, "height": 900})
+    category = page.get_by_role("button", name="Privatkonton", exact=True)
+    category.click()
+    assert category.get_attribute("aria-pressed") == "true"
+    assert 1 < visible.count() < total
+    search.fill("byta epost")
+    assert visible.count() == 1
+    visible.locator("summary").click()
+    visible.get_by_role("link", name="Konton", exact=True).click()
+    page.wait_for_url("/admin/konton")
 
 
 def _choose_files(page):

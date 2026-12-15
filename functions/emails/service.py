@@ -1,7 +1,6 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
 from __future__ import annotations
 
-import logging
 import os
 import ssl
 import time
@@ -23,16 +22,19 @@ from smtplib import (
     SMTP_SSL,
 )
 from typing import Any, Mapping, Sequence
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
+from uuid import uuid4
 
-from config_loader import load_environment
+from flask import has_request_context, request
+
+from config_loader import is_dev_mode, load_environment
+from functions.database import debug_directory
 from functions.logging import configure_module_logger, mask_hash
 
 import functions
 
 
 logger = configure_module_logger(__name__)
-logger.setLevel(logging.INFO)
 
 load_environment()
 
@@ -283,7 +285,7 @@ def send_email(
     attachments: Sequence[tuple[str, bytes]] | None = None,
     attachment_content_ids: Sequence[str] | None = None,
 ) -> bool:
-    """Return whether SMTP accepted the message, or False if sending is disabled."""
+    """Returnera True för accepterad leverans eller ett lokalt sparat testmejl."""
 
     normalized_email = normalize_valid_email(recipient_email)
     recipient_mask = mask_hash(functions.hash_value(normalized_email))
@@ -302,18 +304,10 @@ def send_email(
         logger.info("E-postutskick är avstängt i aktuell miljö; hoppar över sändning")
         return False
 
-    settings = load_smtp_settings()
-    logger.debug(
-        "SMTP-inställningar laddade: server=%s port=%s användare=%s avsändare=%s",
-        settings.server,
-        settings.port,
-        mask_hash(functions.hash_value(settings.user)),
-        mask_hash(functions.hash_value(settings.from_address)),
-    )
-
+    settings = None if is_dev_mode() else load_smtp_settings()
     msg = EmailMessage(policy=policy.SMTP.clone(max_line_length=1000))
     msg["Subject"] = subject
-    msg["From"] = settings.from_address
+    msg["From"] = settings.from_address if settings else "utbildningsintyg@example.test"
     msg["To"] = normalized_email
     msg["Message-ID"] = make_msgid()
     msg["Date"] = format_datetime(datetime.now(timezone.utc))
@@ -334,6 +328,15 @@ def send_email(
                 filename=filename,
                 **attachment_headers,
             )
+
+    if settings is None:
+        # Spara även bilagor och aktiveringslänkar, men aldrig i loggen.
+        outbox = debug_directory() / "post"
+        outbox.mkdir(parents=True, exist_ok=True)
+        filename = f"{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex}.eml"
+        (outbox / filename).write_bytes(msg.as_bytes())
+        logger.info("Testmejl sparat i den lokala brevlådan.")
+        return True
 
     send_email_message(msg, normalized_email, settings)
     logger.info("E-post accepterad av SMTP för %s", recipient_mask)
@@ -400,8 +403,30 @@ def _render_action_button(url: str, label: str) -> str:
     )
 
 
+def _debug_origin() -> str:
+    # Bygg adressen av kända lokala värdar och en numerisk port.
+    fallback = f"http://127.0.0.1:{os.getenv('PORT') or '8000'}"
+    if not has_request_context():
+        return fallback
+    try:
+        parts = urlsplit(request.host_url)
+        port = parts.port
+    except ValueError:
+        return fallback
+    host = {"localhost": "localhost", "127.0.0.1": "127.0.0.1", "::1": "[::1]"}.get(
+        parts.hostname or ""
+    )
+    if not host or parts.username is not None or parts.password is not None:
+        return fallback
+    scheme = "https" if parts.scheme == "https" else "http"
+    return f"{scheme}://{host}:{port:d}" if port else f"{scheme}://{host}"
+
+
 def build_app_url(path: str) -> str:
-    base_url = (os.getenv("BASE_URL") or "").strip() or "https://utbildningsintyg.se"
+    if is_dev_mode():
+        base_url = _debug_origin()
+    else:
+        base_url = (os.getenv("BASE_URL") or "").strip() or "https://utbildningsintyg.se"
     normalized_base_url = f"{base_url.rstrip('/')}/"
     return urljoin(normalized_base_url, path.lstrip("/"))
 

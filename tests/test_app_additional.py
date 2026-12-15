@@ -66,17 +66,18 @@ def test_render_start_uses_gunicorn_port_and_private_access_logs(monkeypatch):
     ]
 
 
-def test_render_retains_dev_mode_without_flask_debug(monkeypatch):
+def test_render_retains_dev_mode_without_flask_debug(monkeypatch, debug_db):
     monkeypatch.setenv("RENDER", "true")
-    monkeypatch.setenv("DEV_MODE", "true")
-    monkeypatch.setenv("secret_key", "render-test-secret")
-    monkeypatch.setenv("ENABLE_DEMO_MODE", "false")
-    monkeypatch.setattr(app.functions, "create_database", lambda: None)
-
-    flask_app = app.create_app()
-
-    assert flask_app.config["DEV_MODE"] is True
-    assert flask_app.debug is False
+    monkeypatch.setenv("LOG_LEVEL", "ERROR")
+    root = logging.getLogger()
+    try:
+        flask_app = app.create_app()
+        assert flask_app.config["DEV_MODE"] is True
+        assert flask_app.debug is False
+        assert root.getEffectiveLevel() == logging.DEBUG
+        assert flask_app.jinja_env.globals["debug_logins"]
+    finally:
+        root.setLevel(logging.INFO)
 
 
 @pytest.mark.parametrize("backend", ["postgresql", "sqlite"])
@@ -137,62 +138,53 @@ def test_configure_proxy_fix_disabled_when_zero(monkeypatch):
 
 
 
-def test_resolve_secret_key_generates_in_pytest(monkeypatch):
+def test_missing_secret_key_fails_in_production(monkeypatch):
     monkeypatch.delenv("secret_key", raising=False)
-    monkeypatch.setenv("PYTEST_CURRENT_TEST", "true")
-    monkeypatch.setenv("DEV_MODE", "true")
-    monkeypatch.setattr(app, "_is_pytest_running", lambda: True)
-
-    resolved = app._resolve_secret_key()
-
-    assert resolved
-    assert len(resolved) >= 32
+    with pytest.raises(RuntimeError, match="secret_key"):
+        app.create_app()
 
 
-def test_enable_debug_mode_sets_handlers(monkeypatch):
-    root_logger = logging.getLogger()
-    original_level = root_logger.level
-    original_handlers = list(root_logger.handlers)
-    for handler in list(root_logger.handlers):
-        root_logger.removeHandler(handler)
+def test_debug_bootstraps_without_configuration_and_keeps_data(debug_db, monkeypatch):
+    from functions import debug_data
 
-    functions_logger = logging.getLogger("app_test_functions_logger")
-    for handler in list(functions_logger.handlers):
-        functions_logger.removeHandler(handler)
-    functions_logger.setLevel(logging.WARNING)
-    monkeypatch.setattr(app.functions, "logger", functions_logger)
-
-    flask_app = Flask(__name__)
-    for handler in list(flask_app.logger.handlers):
-        flask_app.logger.removeHandler(handler)
-
+    monkeypatch.delenv("secret_key", raising=False)
+    monkeypatch.delenv("RENDER", raising=False)
+    monkeypatch.setenv("LOG_LEVEL", "WARNING")
+    root = logging.getLogger()
+    original_level = root.level
     try:
-        app._enable_debug_mode(flask_app)
+        first = app.create_app()
+        assert first.debug and first.config["DEV_MODE"]
+        assert first.secret_key and len(first.secret_key) >= 32
+        assert first.config["SESSION_COOKIE_NAME"] != "session"
+        assert first.jinja_env.globals["debug_logins"] == debug_data.DEBUG_LOGINS
+        password = debug_data.debug_start_password()
+        assert password and first.jinja_env.globals["debug_password"] == password
+        # Länkarna använder routarna på modulens app, panelen den nya appens uppgifter.
+        with app.app.test_request_context("/"):
+            panel = first.jinja_env.get_template("_debug_accounts.html").render(
+                url_for=app.app.url_for,
+            )
+        assert f"<code>{password}</code>" in panel
+        assert first.logger.level == logging.NOTSET
+        for log in (root, first.logger, app.logger, app.functions.logger):
+            assert log.getEffectiveLevel() == logging.DEBUG
 
-        assert any(isinstance(h, logging.StreamHandler) for h in root_logger.handlers)
-        assert any(isinstance(h, logging.StreamHandler) for h in flask_app.logger.handlers)
-        assert any(isinstance(h, logging.StreamHandler) for h in functions_logger.handlers)
-        assert functions_logger.level == logging.DEBUG
+        monkeypatch.setenv("secret_key", "ordinarie-nyckel")
+        app.functions.reset_engine()
+        second = app.create_app()
+        assert second.secret_key == first.secret_key
+        assert second.jinja_env.globals["debug_password"] == password
+        assert debug_data.ensure_debug_data() is False
+
+        monkeypatch.setenv("DEV_MODE", "false")
+        ordinary = app.create_app()
+        assert ordinary.logger.getEffectiveLevel() == logging.WARNING
+        assert not ordinary.debug
+        assert ordinary.secret_key == "ordinarie-nyckel"
+        assert "debug_password" not in ordinary.jinja_env.globals
     finally:
-        for handler in list(root_logger.handlers):
-            root_logger.removeHandler(handler)
-        for handler in original_handlers:
-            root_logger.addHandler(handler)
-        root_logger.setLevel(original_level)
-
-
-def test_create_app_enables_debug_mode_via_dev_mode(monkeypatch):
-    monkeypatch.setenv("TRUSTED_PROXY_COUNT", "0")
-    monkeypatch.setenv("secret_key", "debug-secret")
-    monkeypatch.setenv("DEV_MODE", "true")
-
-    monkeypatch.setattr(app.functions, "create_database", lambda: None)
-    monkeypatch.setattr(app, "_enable_debug_mode", lambda app_obj: None)
-
-    flask_app = app.create_app()
-
-    assert flask_app.debug is True
-    assert flask_app.config["DEV_MODE"] is True
+        root.setLevel(original_level)
 
 
 def test_create_app_defaults_without_debug(monkeypatch):
@@ -209,30 +201,21 @@ def test_create_app_defaults_without_debug(monkeypatch):
     assert flask_app.secret_key == "start-secret"
 
 
-def test_create_app_forces_info_level_when_dev_mode_is_off(monkeypatch):
-    monkeypatch.setenv("TRUSTED_PROXY_COUNT", "0")
-    monkeypatch.setenv("secret_key", "start-secret")
-    monkeypatch.setenv("LOG_LEVEL", "DEBUG")
+@pytest.mark.parametrize("level", [logging.DEBUG, logging.WARNING, logging.ERROR])
+def test_create_app_respects_log_level_outside_debug(monkeypatch, level):
+    monkeypatch.setenv("LOG_LEVEL", logging.getLevelName(level))
     monkeypatch.setenv("DEV_MODE", "false")
-
     monkeypatch.setattr(app.functions, "create_database", lambda: None)
-
-    root_logger = logging.getLogger()
-    original_root_level = root_logger.level
-    original_app_level = app.logger.level
-    original_functions_level = app.functions.logger.level
-
+    root = logging.getLogger()
+    original_level = root.level
     try:
         flask_app = app.create_app()
-
-        assert root_logger.getEffectiveLevel() == logging.INFO
-        assert flask_app.logger.level == logging.INFO
-        assert app.logger.level == logging.INFO
-        assert app.functions.logger.level == logging.INFO
+        for log in (root, flask_app.logger, app.logger, app.functions.logger):
+            assert log.getEffectiveLevel() == level
+        assert not flask_app.debug
+        assert "debug_logins" not in flask_app.jinja_env.globals
     finally:
-        root_logger.setLevel(original_root_level)
-        app.logger.setLevel(original_app_level)
-        app.functions.logger.setLevel(original_functions_level)
+        root.setLevel(original_level)
 
 
 def test_debug_clear_session_requires_debug(monkeypatch):

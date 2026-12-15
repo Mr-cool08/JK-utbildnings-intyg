@@ -13,6 +13,7 @@ from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.exc import IntegrityError
 
+from config_loader import is_dev_mode
 from functions.admin import log_admin_action
 from functions.database import (
     admin_accounts_table as accounts,
@@ -66,7 +67,7 @@ def authenticate(username: str, password: str) -> AdminIdentity | None:
         row = conn.execute(select(accounts).where(accounts.c.username_key == key)).mappings().first()
         empty = conn.scalar(select(accounts.c.id).limit(1)) is None if row is None else False
 
-    if empty:
+    if empty and not is_dev_mode():
         initial_name = os.getenv("admin_username", "")
         initial_password = os.getenv("admin_password", "")
         if not initial_name or not initial_password:

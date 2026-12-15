@@ -5,7 +5,30 @@ import os
 from pathlib import Path
 from unittest.mock import call, Mock
 
+import pytest
+
 import config_loader
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (None, False),
+        ("", False),
+        ("false", False),
+        ("1", False),
+        ("yes", False),
+        ("true", True),
+        (" TRUE ", True),
+    ],
+)
+def test_is_dev_mode_requires_explicit_true(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv("DEV_MODE", raising=False)
+    else:
+        monkeypatch.setenv("DEV_MODE", value)
+
+    assert config_loader.is_dev_mode() is expected
 
 
 def test_resolve_unique_paths_skips_empty_entries() -> None:

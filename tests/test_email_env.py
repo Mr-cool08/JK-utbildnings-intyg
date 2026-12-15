@@ -1,4 +1,5 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
+import runpy
 from email.message import EmailMessage
 from smtplib import SMTP, SMTPDataError, SMTPRecipientsRefused
 
@@ -10,6 +11,16 @@ from functions.emails import service as email_service
 @pytest.fixture(autouse=True)
 def _enable_email_sending(monkeypatch):
     monkeypatch.setenv("DISABLE_EMAILS", "false")
+
+
+def test_standalone_email_script_cannot_send_in_debug_mode(monkeypatch):
+    def reject_smtp(*args, **kwargs):
+        pytest.fail("Testskriptet försökte ansluta till SMTP i debugläge.")
+
+    monkeypatch.setenv("DEV_MODE", "true")
+    monkeypatch.setattr("smtplib.SMTP", reject_smtp)
+    with pytest.raises(SystemExit, match="avstängda i debugläge"):
+        runpy.run_module("scripts.send_test_email", run_name="__main__")
 
 
 def test_send_creation_email_uses_env_credentials(monkeypatch):

@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 from flask import abort, flash, redirect, render_template, request, url_for
 from sqlalchemy import func, select
 
+from config_loader import is_dev_mode
 from functions.admin import log_admin_action
 from functions.database import admin_accounts_table, admin_audit_log_table, get_engine
 from functions.emails import service as email
@@ -34,7 +35,7 @@ def login():
 @workspace.post("/admin/logga-ut")
 def logout():
     clear_admin_session()
-    return redirect(url_for("login_admin"), code=303)
+    return redirect(url_for("home"), code=303)
 
 
 @workspace.get("/admin/administratorer")
@@ -126,6 +127,8 @@ def administrator_detail(account_id: int):
 
 
 def _recovery_base() -> str:
+    if is_dev_mode():
+        return email.build_app_url("/").rstrip("/")
     base = os.getenv("ADMIN_RECOVERY_ORIGIN", "https://utbildningsintyg.se").rstrip("/")
     parts = urlsplit(base)
     local = parts.hostname in {"localhost", "127.0.0.1", "::1"}

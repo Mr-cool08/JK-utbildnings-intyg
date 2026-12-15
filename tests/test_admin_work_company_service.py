@@ -1171,6 +1171,137 @@ def legacy_company_references_db(request):
     return request.getfixturevalue(request.param)
 
 
+def _assert_billing_matches_companies(expected_people, *, sort="name"):
+    expected_counts = {}
+    for company_id, person_ids in expected_people.items():
+        company = companies.get_company(company_id)
+        assert {row["user_id"] for row in company["connections"]} == person_ids
+        expected_counts[company["orgnr"]] = len(person_ids)
+        people, total = companies.get_billing_people(company_id)
+        assert total == len(people) == len(person_ids)
+        assert {row["user_id"] for row in people} == person_ids
+        assert sum(row["connection_count"] for row in people) == company["connection_total"]
+
+    for page_size in (1, len(expected_counts)):
+        listed = []
+        for page in range(1, len(expected_counts) // page_size + 1):
+            rows, total = companies.list_billing(page=page, per_page=page_size, sort=sort)
+            assert total == len(expected_counts)
+            listed.extend((row["orgnr"], row["user_count"]) for row in rows)
+        assert sorted(listed) == sorted(expected_counts.items())
+
+    legacy = list_companies_for_invoicing()
+    assert {row["orgnr"]: row["user_count"] for row in legacy} == expected_counts
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(companies, "_BATCH", 1)
+        content = "".join(companies.billing_csv(sort=sort)).lstrip("\ufeff")
+    export = csv.DictReader(io.StringIO(content), delimiter=";")
+    counts = [(row["Organisationsnummer"], int(row["Anslutna personer"])) for row in export]
+    assert sorted(counts) == sorted(expected_counts.items())
+
+
+def test_billing_includes_verified_legacy_references(legacy_company_references_db):
+    engine = legacy_company_references_db
+    address = "first@example.test"
+    first = _company_without_login(engine)
+    _seed_legacy_login(engine, first, address)
+    second = _company(SECOND_ORG, "mål@example.test")
+    person_id, identity = _person(engine)
+    with engine.begin() as conn:
+        for reference in (address, "\t\u00a0MÅL@EXAMPLE.TEST\u2003\t", "  MÅL@EXAMPLE.TEST  "):
+            conn.execute(supervisor_connections_table.insert().values(
+                supervisor_email=reference, user_personnummer=identity,
+            ))
+
+    _assert_billing_matches_companies({first: {person_id}, second: {person_id}})
+
+
+def test_billing_counts_a_shared_reference_only_for_its_exact_owner(
+    legacy_company_references_db,
+):
+    engine = legacy_company_references_db
+    address = "first@example.test"
+    first = _company_without_login(engine)
+    _seed_legacy_login(engine, first, address)
+    person_id, identity = _person(engine)
+    with engine.begin() as conn:
+        second = conn.execute(companies_table.insert().values(
+            name="Andra företaget", orgnr=SECOND_ORG,
+        )).inserted_primary_key[0]
+        conn.execute(company_users_table.insert().values(
+            company_id=second, role="foretagskonto", email=address, name="Annan kontakt",
+        ))
+        conn.execute(supervisor_connections_table.insert().values(
+            supervisor_email=hash_value(address), user_personnummer=identity,
+        ))
+
+    _assert_billing_matches_companies({first: {person_id}, second: set()})
+
+
+@pytest.mark.parametrize("sort", ["name", "name_desc"])
+def test_billing_plaintext_link_belongs_to_hash_not_invalid_address(
+    legacy_company_references_db, sort,
+):
+    engine = legacy_company_references_db
+    address = "kontakt@example.test"
+    first = _company_without_login(engine)
+    _seed_legacy_login(engine, first, address)
+    person_id, identity = _person(engine)
+    with engine.begin() as conn:
+        second = conn.execute(companies_table.insert().values(
+            name="Andra företaget", orgnr=SECOND_ORG,
+        )).inserted_primary_key[0]
+        conn.execute(company_users_table.insert().values(
+            company_id=second, role="foretagskonto", email=address + "\n", name="Äldre kontakt",
+        ))
+        conn.execute(supervisor_connections_table.insert().values(
+            supervisor_email=address, user_personnummer=identity,
+        ))
+
+    _assert_billing_matches_companies({first: {person_id}, second: set()}, sort=sort)
+
+
+def test_billing_skips_hashing_unlinked_memberships(company_db, monkeypatch):
+    engine, _ = company_db
+    first = _company_without_login(engine)
+    _seed_legacy_login(engine, first, "first@example.test")
+    _company(SECOND_ORG, "second@example.test")
+
+    def unexpected_hash(_value):
+        pytest.fail("Faktureringen ska inte hasha adresser utan personkopplingar.")
+
+    monkeypatch.setattr("functions.hashing.hash_value", unexpected_hash)
+    rows, total = companies.list_billing()
+    assert total == 2
+    assert [(row["foretagskonto_count"], row["user_count"]) for row in rows] == [(1, 0), (1, 0)]
+    assert companies.get_billing_people(first) == ([], 0)
+    monkeypatch.setattr(companies, "_BATCH", 1)
+    assert len(list(companies.billing_csv())) == 3
+    assert [row["user_count"] for row in list_companies_for_invoicing()] == [0, 0]
+
+
+def test_billing_keeps_valid_login_when_an_older_address_has_a_line_break(
+    legacy_company_references_db,
+):
+    engine = legacy_company_references_db
+    address = "kontakt@example.test"
+    first = _company(FIRST_ORG, address, name="A")
+    person_id, identity = _person(engine)
+    with engine.begin() as conn:
+        second = conn.execute(companies_table.insert().values(
+            name="B", orgnr=SECOND_ORG,
+        )).inserted_primary_key[0]
+        conn.execute(company_users_table.insert().values(
+            company_id=second, role="foretagskonto", email=address + "\n", name="Äldre kontakt",
+        ))
+        conn.execute(supervisor_connections_table.insert().values(
+            supervisor_email=hash_value(address), user_personnummer=identity,
+        ))
+
+    _assert_billing_matches_companies({first: {person_id}, second: set()})
+
+
 @pytest.mark.parametrize("operation", ["remove", "move", "delete_company"])
 @pytest.mark.parametrize("hashed_membership", [False, True], ids=["email-member", "hash-member"])
 def test_legacy_connection_selection_matches_company_deletion(
