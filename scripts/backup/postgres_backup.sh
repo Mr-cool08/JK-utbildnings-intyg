@@ -29,9 +29,8 @@ mkdir -p "${BACKUP_DIR}"
 run_backup() (
   local timestamp filename temporary
   timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-  filename="${BACKUP_DIR}/backup-${timestamp}.sql.gz"
-
   temporary="$(mktemp "$BACKUP_DIR/.backup-XXXXXXXX")"
+  filename="$BACKUP_DIR/backup-$timestamp-${temporary##*-}.sql.gz"
   trap 'rm -f -- "$temporary"' EXIT
   echo "Skapar backup: ${filename}"
   export PGPASSWORD="${POSTGRES_PASSWORD}"

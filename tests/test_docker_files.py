@@ -103,6 +103,9 @@ def test_dockerfile_exposes_port_and_runs_entrypoint():
 def test_docker_waits_for_readiness_but_watchdog_checks_liveness():
     dockerfile = _read(ROOT / "Dockerfile")
     watchdog = _read(ROOT / "entrypoint.sh")
+    assert "USER app:app" in dockerfile
+    assert "chown " not in watchdog
+    assert 'CMD ["sh", "-ec", "exec curl ' in dockerfile
     assert "--start-period=60s" in dockerfile
     assert "http://127.0.0.1:${APP_PORT:-${HTTP_PORT}}/ready" in dockerfile
     assert "http://127.0.0.1:${APP_PORT}/health" in watchdog

@@ -35,6 +35,13 @@ def test_ready_requires_current_schema(request, db_fixture):
     assert client.get("/health").status_code == 200
 
 
+def test_missing_migration_list_prevents_readiness(monkeypatch):
+    monkeypatch.setattr(app, "MIGRATIONS", [])
+    response = app.app.test_client().get("/ready")
+    assert response.status_code == 503
+    assert response.get_json() == {"status": "ej redo"}
+
+
 def test_database_outage_keeps_health_alive_and_logs_only_error_type(monkeypatch, caplog):
     def offline():
         raise OperationalError("SELECT ...", {}, Exception("privat databasadress"))

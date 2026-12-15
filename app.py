@@ -701,6 +701,9 @@ def health() -> tuple[dict, int]:
 @app.get("/ready")
 def ready() -> tuple[dict, int]:
     version = functions.schema_migrations_table.c.version
+    if not MIGRATIONS:
+        logger.warning("Databaskontrollen saknar migrationslista.")
+        return {"status": "ej redo"}, 503
     latest = MIGRATIONS[-1][0]
     try:
         with functions.get_engine().connect() as conn:

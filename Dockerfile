@@ -41,8 +41,10 @@ ENV DEV_MODE=false \
     HTTPS_PORT=443 \
     PYTHONUNBUFFERED=1
 
+USER app:app
+
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=5 \
-  CMD curl --max-time 2 -fsS http://127.0.0.1:${APP_PORT:-${HTTP_PORT}}/ready || exit 1
+  CMD ["sh", "-ec", "exec curl --max-time 2 -fsS \"http://127.0.0.1:${APP_PORT:-${HTTP_PORT}}/ready\""]
 
 # Exponera höga portar (mappa 80:8080, 443:8443 vid körning)
 EXPOSE 80 443

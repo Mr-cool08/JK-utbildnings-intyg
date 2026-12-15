@@ -32,6 +32,14 @@ Stoppa nya importer och andra skrivningar, låt pågående utskick gå klart och
 ta en [verifierad backup](#backup). Notera den körande Git-revisionen, appbilden
 och Compose-projektet. Behåll den ursprungliga databasen och alla volymer.
 
+Appbilden körs som `app:app` från start. Kontrollera före bytet att den
+användaren kan skriva i den befintliga loggvolymen och öppna befintliga
+loggfiler för skrivning. Kontrollera även läsåtkomst till monterad
+konfiguration och integrationens nyckelfiler. Testa på en kopia med samma
+ägare och rättigheter. Bevara innehållet och rätta vid behov enbart
+ägarskapet för berörda loggfiler före uppdateringen. Appen ändrar inte
+längre ägarskap på monterade volymer vid start.
+
 Den äldre uppdateraren försöker stoppa den borttagna tjänsten `dev_http` efter
 hämtningen. Hämta därför koden först och starta sedan det uppdaterade skriptet
 i en ny process från projektroten. Använd projektets virtuella Python-miljö.
@@ -180,7 +188,7 @@ Kör från projektroten med samma Compose-projekt som den aktiva databasen.
 docker compose run --rm --no-deps postgres_backup bash /scripts/postgres_backup.sh --once
 ```
 
-Kräv returkod 0. Den nya versionen publicerar `backup-<UTC>.sql.gz` först efter
+Kräv returkod 0. Den nya versionen publicerar `backup-<UTC>-<unikt suffix>.sql.gz` först efter
 lyckad dump och gzip-kontroll. Kopiera filen med det exakta namnet från loggen
 via den ordinarie backupcontainern till en skyddad katalog utanför projektet.
 Ange namnet i `filnamn` och katalogen i `katalog`.
@@ -325,6 +333,13 @@ Compose-hälsokontrollerna för app och databas före API:t och startar
 aktiveringsjobbet sist. Kontrollera även jobbets logg eftersom det saknar egen
 hälsokontroll. Skriptet uppdaterar cron på Linux om `crontab` finns och
 rensar sedan stoppade containrar i samma Compose-projekt. Datavolymer bevaras.
+
+Om grundstarten misslyckas kan uppdateraren återstarta de tidigare körande
+integrationscontainrarna. Det kräver att samma app- och databascontainrar
+är friska före och efter försöket och att de stoppade integrationscontainrarna
+fortfarande har samma ID. Uppdateringen rapporteras ändå som misslyckad.
+Vid ändrat eller okänt läge ska integrationen vara pausad. Kontrollera
+containerstatus, schemaversion och loggar innan du återupptar jobbet.
 
 ## Debugläge med Docker
 

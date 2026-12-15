@@ -522,6 +522,62 @@ def _stop_integration(root: Path, env: dict[str, str]) -> None:
         _run(_compose_command("stop", *INTEGRATION_SERVICES, env=env), cwd=root, env=env)
 
 
+def _stop_after_start_error(root: Path, env: dict[str, str]) -> None:
+    try:
+        _stop_integration(root, env)
+    except (OSError, subprocess.CalledProcessError, KeyboardInterrupt):
+        print("Stoppet kunde inte bekräftas. Kontrollera integrationen direkt.", file=sys.stderr)
+
+
+def _integration_state(root: Path, env: dict[str, str]) -> dict[str, tuple[str, str, str]]:
+    result = _run(
+        _compose_command(
+            "ps", "--all", "--no-trunc", "--format", "{{.Service}}|{{.ID}}|{{.State}}|{{.Health}}",
+            "app", "postgres", *INTEGRATION_SERVICES, env=env,
+        ),
+        cwd=root, env=env, capture_output=True, text=True,
+    )
+    services = {}
+    for line in (result.stdout or "").splitlines():
+        service, container, state, health = line.split("|")
+        if service in services or not container:
+            return {}
+        services[service] = (container, state, health)
+    return services
+
+
+def _resume_integration(
+    root: Path, env: dict[str, str], before: dict[str, tuple[str, str, str]],
+) -> None:
+    restart = {
+        s: before[s][0] for s in INTEGRATION_SERVICES if s in before and before[s][1] == "running"
+    }
+    try:
+        after = _integration_state(root, env)
+        unchanged = all(
+            s in before and before[s][1:] == ("running", "healthy") and before[s] == after.get(s)
+            for s in ("app", "postgres")
+        )
+        stopped = all(
+            s in after and after[s][:2] == (container, "exited")
+            for s, container in restart.items()
+        )
+        if not (restart and unchanged and stopped):
+            print(
+                "Integrationen förblir pausad. Kontrollera app, databas och tidigare "
+                "driftstatus innan du startar integrationen manuellt.", file=sys.stderr,
+            )
+            return
+        _run(["docker", "container", "start", *restart.values()], cwd=root, env=env)
+        print("Tidigare körande integrationscontainrar har startats igen.", file=sys.stderr)
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyboardInterrupt):
+        print(
+            "Kunde inte återstarta integrationen säkert. Kontrollera containerstatus "
+            "och loggar före manuell återstart.", file=sys.stderr,
+        )
+        _stop_after_start_error(root, env)
+
+
 def _rollback_app(root: Path, env: dict[str, str], project: str, image_id: str) -> None:
     tag = _rollback_tag(project, image_id)
     image = _run(
@@ -547,9 +603,16 @@ def _deploy(root: Path, env: dict[str, str], config: dict[str, Any]) -> None:
     if external:
         _run(_compose_command("pull", *external, env=env), cwd=root, env=env)
     _run(_compose_command("build", "--no-cache", *images, env=env), cwd=root, env=env)
+    integration = env.get("JKUPDATE_INTEGRATION") == "true"
+    previous = _integration_state(root, env) if integration else {}
     _stop_integration(root, env)
-    _run(up, cwd=root, env=env)
-    if env.get("JKUPDATE_INTEGRATION") == "true":
+    try:
+        _run(up, cwd=root, env=env)
+    except (OSError, subprocess.CalledProcessError, KeyboardInterrupt):
+        if integration:
+            _resume_integration(root, env, previous)
+        raise
+    if integration:
         try:
             for service in INTEGRATION_SERVICES:
                 _run(
@@ -557,7 +620,7 @@ def _deploy(root: Path, env: dict[str, str], config: dict[str, Any]) -> None:
                     cwd=root, env=env,
                 )
         except (OSError, subprocess.CalledProcessError, KeyboardInterrupt):
-            _stop_integration(root, env)
+            _stop_after_start_error(root, env)
             raise
     if not debug:
         _ensure_expiry_reminder_cron(root)

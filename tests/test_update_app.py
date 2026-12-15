@@ -678,7 +678,7 @@ def test_integration_detected_and_started_after_app(monkeypatch):
 
     def inspect_running(cmd, **kwargs):
         result = fake_run(cmd, **kwargs)
-        if "ps" in cmd and "--format" in cmd:
+        if "ps" in cmd and "--format" in cmd and "--no-trunc" not in cmd:
             result.stdout = "app running id1\nintyg-api exited id2\n"
         if cmd[:3] == ["docker", "container", "inspect"]:
             assert cmd[-1] == "id1"
@@ -725,6 +725,71 @@ def test_update_failure_does_not_start_workers_or_prune(monkeypatch, failed_step
         assert not any("stop" in cmd or "up" in cmd for cmd in commands)
     if failed_step == "intyg-api":
         assert commands[-1][-3:] == ["stop", *ua.INTEGRATION_SERVICES]
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "restart"),
+    [
+        ("running", "unchanged", ["api", "worker"]),
+        ("exited", "unchanged", ["api"]),
+        ("running", "changed-app", []),
+        ("running", "changed-db", []),
+        ("running", "unhealthy", []),
+        ("running", "missing", []),
+        ("running", "ambiguous", []),
+        ("running", "changed-worker", []),
+        ("running", "unknown", []),
+        ("running", "start-error", ["api", "worker"]),
+        ("running", "stop-error", ["api", "worker"]),
+    ],
+)
+def test_failed_app_start_recovers_only_safe_integration(monkeypatch, capsys, before, after, restart):
+    calls = []
+    _patch_main_runtime(monkeypatch, calls)
+    fake_run = ua._run
+    app = "app|web|running|healthy\n"
+    db = "postgres|db|running|healthy\n"
+    stopped = "intyg-api|api|exited|healthy\nintyg-aktiveringsmejl|worker|exited|\n"
+    current = {
+        "changed-app": app.replace("web", "new") + db + stopped,
+        "changed-db": app + db.replace("|db|", "|new|") + stopped,
+        "unhealthy": app + db.replace("healthy", "unhealthy") + stopped,
+        "missing": db + stopped,
+        "ambiguous": app + app + db + stopped,
+        "changed-worker": app + db + stopped.replace("worker", "new"),
+        "unknown": "okänd status",
+    }.get(after, app + db + stopped)
+    snapshots = iter([
+        app + db + f"intyg-api|api|running|healthy\nintyg-aktiveringsmejl|worker|{before}|\n",
+        current,
+    ])
+    original = subprocess.CalledProcessError(13, "up")
+
+    def fail(cmd, **kwargs):
+        result = fake_run(cmd, **kwargs)
+        if "--no-trunc" in cmd:
+            result.stdout = next(snapshots)
+        if "up" in cmd:
+            raise original
+        if "start" in cmd and after in {"start-error", "stop-error"}:
+            raise subprocess.CalledProcessError(1, cmd)
+        if "stop" in cmd and after == "stop-error" and any("start" in c for c, _ in calls):
+            raise subprocess.CalledProcessError(1, cmd)
+        return result
+
+    monkeypatch.setattr(ua, "_run", fail)
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        ua.main(integration=True)
+    assert error.value is original
+    commands = [cmd for cmd, _ in calls]
+    starts = [cmd for cmd in commands if "start" in cmd]
+    assert starts == ([["docker", "container", "start", *restart]] if restart else [])
+    if after in {"start-error", "stop-error"}:
+        assert commands[-1][-3:] == ["stop", *ua.INTEGRATION_SERVICES]
+    if after == "stop-error":
+        assert "Stoppet kunde inte bekräftas" in capsys.readouterr().err
+    elif not restart or after == "start-error":
+        assert "Kontrollera" in capsys.readouterr().err
 
 
 def test_rollback_restores_only_verified_app_image(monkeypatch):

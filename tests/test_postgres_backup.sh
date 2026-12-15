@@ -19,7 +19,16 @@ if DUMP_EXIT_CODE=1 bash "$script" --once; then
 fi
 test -z "$(ls -A "$BACKUP_DIR")"
 
+date() {
+  printf '20261215T000000Z'
+}
+export -f date
 DUMP_EXIT_CODE=0 bash "$script" --once
-test "$(gzip -cd "$BACKUP_DIR"/backup-*.sql.gz)" = "SELECT 1;"
+DUMP_EXIT_CODE=0 bash "$script" --once
+copies=("$BACKUP_DIR"/backup-20261215T000000Z-*.sql.gz)
+test "${#copies[@]}" = 2
+for copy in "${copies[@]}"; do
+  test "$(gzip -cd "$copy")" = "SELECT 1;"
+done
 
 # Copyright (c) Liam Suorsa and Mika Suorsa

@@ -51,7 +51,6 @@ if [ "$DEV_MODE" = "true" ]; then
   preload=""
   log_level=debug
   mkdir -p /app/instance/debug
-  chown app:app /app/instance/debug
 elif [ -z "${DATABASE_URL:-}" ] && [ -z "${POSTGRES_HOST:-}" ]; then
   echo "Konfigurera DATABASE_URL eller POSTGRES_HOST i produktionsmiljön." >&2
   exit 1
@@ -59,7 +58,12 @@ fi
 
 # Starta Gunicorn som app:app.
 mkdir -p "${LOG_DIR}"
-chown -R app:app "${LOG_DIR}"
+for target in "$LOG_DIR" "$LOG_DIR/app.log" "$LOG_DIR/gunicorn-access.log" "$LOG_DIR/gunicorn-error.log"; do
+  if [ -e "$target" ] && [ ! -w "$target" ]; then
+    echo "Användaren app behöver skrivrättighet till $target. Kontrollera loggvolymens ägare." >&2
+    exit 1
+  fi
+done
 gunicorn --bind "0.0.0.0:${APP_PORT}" \
     --workers "${WEB_CONCURRENCY}" --threads "${THREADS}" \
     --log-level "$log_level" \
