@@ -40,7 +40,7 @@ from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.engine.url import make_url
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.schema import CreateIndex, DDL
 
@@ -1962,6 +1962,41 @@ MIGRATIONS: List[Tuple[str, MigrationFn]] = [
 ]
 
 
+def _ensure_postgres_reference_keys(conn: Connection) -> None:
+    # create_all behöver giltiga mål för främmande nycklar redan före migreringarna.
+    missing_keys = conn.scalars(text("""
+        SELECT t.relname
+        FROM pg_class t
+        JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = 'id'
+        WHERE t.relname IN (
+            'companies', 'company_users', 'pending_users',
+            'supervisor_connections', 'user_pdfs', 'users'
+        )
+          AND t.relkind IN ('r', 'p') AND pg_table_is_visible(t.oid)
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_index i
+              WHERE i.indrelid = t.oid AND i.indkey[0] = a.attnum
+                AND i.indnkeyatts = 1 AND i.indpred IS NULL
+                AND i.indisunique AND i.indisvalid AND i.indimmediate
+          )
+        ORDER BY t.relname
+    """))
+    inspector = inspect(conn)
+    for table_name in missing_keys:
+        table = _quote_sql_identifier(conn, table_name, "tabellnamn")
+        primary_key = inspector.get_pk_constraint(table_name)
+        key = "UNIQUE" if primary_key["constrained_columns"] else "PRIMARY KEY"
+        try:
+            conn.exec_driver_sql(
+                f"ALTER TABLE {table} ALTER COLUMN id SET NOT NULL, ADD {key} (id)"
+            )
+        except IntegrityError:
+            raise RuntimeError(
+                f"Kan inte skapa en unik nyckel för {table_name}.id. "
+                "Kontrollera om det finns tomma eller dubblerade ID:n."
+            ) from None
+
+
 @contextmanager
 def _schema_transaction(engine: Engine) -> Iterator[Connection]:
     dev_mode = is_dev_mode()
@@ -1972,6 +2007,7 @@ def _schema_transaction(engine: Engine) -> Iterator[Connection]:
             # Samma lås som äldre versioner tar vid sekvenssynk.
             lock_key = func.hashtext("jk_utbildnings_intyg:pk_sequence_sync")
             conn.execute(select(func.pg_advisory_xact_lock(lock_key)))
+            _ensure_postgres_reference_keys(conn)
         elif dev_mode:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
         yield conn

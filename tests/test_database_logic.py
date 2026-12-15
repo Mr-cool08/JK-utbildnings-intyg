@@ -283,6 +283,7 @@ def test_create_database_uses_postgres_timestamp_type_for_missing_sent_at(monkey
             return _FakeConn()
 
     monkeypatch.setattr(database_module, "get_engine", lambda: _FakeEngine())
+    monkeypatch.setattr(database_module, "_ensure_postgres_reference_keys", lambda _conn: None)
     monkeypatch.setattr(database_module.metadata, "create_all", lambda _engine: None)
     monkeypatch.setattr(database_module, "_apply_migrations", lambda _conn: None)
     monkeypatch.setattr(
@@ -383,6 +384,9 @@ def test_create_database_syncs_postgres_primary_key_sequences(monkeypatch):
 
     monkeypatch.setattr(database_module, "get_engine", lambda: _FakeEngine())
     monkeypatch.setattr(
+        database_module, "_ensure_postgres_reference_keys", lambda conn: steps.append(("keys", conn))
+    )
+    monkeypatch.setattr(
         database_module.metadata, "create_all", lambda conn: steps.append(("create", conn))
     )
     monkeypatch.setattr(
@@ -415,7 +419,7 @@ def test_create_database_syncs_postgres_primary_key_sequences(monkeypatch):
 
     database_module.create_database()
 
-    assert [step for step, _ in steps] == ["lock", "create", "migrate", "sync"]
+    assert [step for step, _ in steps] == ["lock", "keys", "create", "migrate", "sync"]
     assert len({conn for _, conn in steps}) == 1
 
 
@@ -471,6 +475,87 @@ def test_parallel_postgres_initialization(empty_postgres, upgrade):
             pdf.insert().values(personnummer="person", filename="nytt.pdf", content=b"nytt")
         )
         assert result.inserted_primary_key[0] == (82 if upgrade else 1)
+
+
+def test_postgres_upgrade_restores_reference_keys(empty_postgres):
+    tables = (
+        database_module.companies_table,
+        database_module.company_users_table,
+        database_module.pending_users_table,
+        database_module.supervisor_connections_table,
+        database_module.users_table,
+        database_module.user_pdfs_table,
+    )
+    with empty_postgres.begin() as conn:
+        _seed_0025(conn)
+        for table in tables:
+            table.create(conn, checkfirst=True)
+            conn.exec_driver_sql(f"ALTER TABLE {table.name} DROP CONSTRAINT {table.name}_pkey")
+
+    database_module.create_database()
+    database_module.create_database()
+
+    pdfs = database_module.user_pdfs_table
+    receipts = database_module.admin_upload_receipts_table
+    with empty_postgres.begin() as conn:
+        inspector = sqlalchemy_inspect(conn)
+        for table in tables:
+            assert inspector.get_pk_constraint(table.name)["constrained_columns"] == ["id"]
+        assert conn.execute(select(pdfs.c.id, pdfs.c.content)).one() == (81, b"intyg")
+        result = conn.execute(
+            pdfs.insert().values(personnummer="person", filename="nytt.pdf", content=b"nytt")
+        )
+        assert result.inserted_primary_key == (82,)
+        conn.execute(receipts.insert().values(upload_id="kvitto", digest="test", pdf_id=81))
+        conn.execute(pdfs.delete().where(pdfs.c.id == 81))
+        assert conn.execute(select(receipts.c.pdf_id)).scalar_one() is None
+
+
+def test_postgres_migrations_preserve_existing_composite_key(admin_postgres):
+    with admin_postgres.begin() as conn:
+        conn.exec_driver_sql("DROP TABLE admin_upload_receipts")
+        conn.exec_driver_sql(
+            "DELETE FROM schema_migrations WHERE version = '0028_admin_upload_receipts'"
+        )
+        conn.exec_driver_sql("ALTER TABLE user_pdfs DROP CONSTRAINT user_pdfs_pkey")
+        conn.exec_driver_sql("ALTER TABLE user_pdfs ADD PRIMARY KEY (personnummer, id)")
+        conn.exec_driver_sql("CREATE UNIQUE INDEX positive_ids ON user_pdfs (id) WHERE id > 0")
+
+    database_module.run_migrations(admin_postgres)
+    database_module.run_migrations(admin_postgres)
+
+    inspector = sqlalchemy_inspect(admin_postgres)
+    assert inspector.get_pk_constraint("user_pdfs")["constrained_columns"] == ["personnummer", "id"]
+    assert inspector.has_table("admin_upload_receipts")
+    assert len(inspector.get_unique_constraints("user_pdfs")) == 1
+
+
+@pytest.mark.parametrize("invalid_id", [81, None], ids=["duplicate", "null"])
+def test_postgres_upgrade_preserves_pdfs_with_invalid_ids(empty_postgres, invalid_id):
+    with empty_postgres.begin() as conn:
+        _seed_0025(conn)
+        database_module.companies_table.create(conn)
+        conn.exec_driver_sql("ALTER TABLE companies DROP CONSTRAINT companies_pkey")
+        conn.exec_driver_sql("ALTER TABLE user_pdfs DROP CONSTRAINT user_pdfs_pkey")
+        conn.exec_driver_sql("ALTER TABLE user_pdfs ALTER COLUMN id DROP NOT NULL")
+        conn.execute(
+            text(
+                "INSERT INTO user_pdfs (id, personnummer, filename, content) "
+                "VALUES (:id, 'annan', 'annat.pdf', :content)"
+            ),
+            {"id": invalid_id, "content": b"annat"},
+        )
+
+    with pytest.raises(RuntimeError, match=r"user_pdfs\.id"):
+        database_module.create_database()
+
+    pdfs = database_module.user_pdfs_table
+    with empty_postgres.connect() as conn:
+        rows = conn.execute(select(pdfs.c.id, pdfs.c.content).order_by(pdfs.c.filename))
+        assert rows.all() == [(invalid_id, b"annat"), (81, b"intyg")]
+        inspector = sqlalchemy_inspect(conn)
+        assert not inspector.has_table("admin_upload_receipts")
+        assert not inspector.get_pk_constraint("companies")["constrained_columns"]
 
 
 def test_failed_postgres_migration_rolls_back_initialization(empty_postgres, monkeypatch):
