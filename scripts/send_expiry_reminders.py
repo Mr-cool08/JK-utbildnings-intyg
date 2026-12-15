@@ -5,7 +5,6 @@ from calendar import monthrange
 from collections import defaultdict
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta, timezone
-from html import escape
 import hmac
 import json
 import os
@@ -518,7 +517,7 @@ def _build_private_admin_issue(
     account_rows = expiring_rows_by_owner.get(owner_hash, [])
     primary_row = account_rows[0] if account_rows else None
     account_payload = {
-        "owner_hash": owner_hash,
+        "owner_hash": _format_value_for_admin(owner_hash),
         "username": _format_value_for_admin(getattr(primary_row, "username", None)),
         "email": _format_value_for_admin(getattr(primary_row, "email", None)),
         "orgnr_normalized": _format_value_for_admin(
@@ -553,7 +552,7 @@ def _build_supervisor_admin_issue(
         primary_row = account_rows[0] if account_rows else None
         linked_accounts.append(
             {
-                "owner_hash": owner_hash,
+                "owner_hash": _format_value_for_admin(owner_hash),
                 "username": _format_value_for_admin(getattr(primary_row, "username", None)),
                 "email": _format_value_for_admin(getattr(primary_row, "email", None)),
                 "orgnr_normalized": _format_value_for_admin(
@@ -611,134 +610,6 @@ def _build_supervisor_admin_issue(
     )
 
 
-def _render_admin_kv_list(items: list[tuple[str, str]]) -> str:
-    return "".join(
-        f"<li><strong>{escape(label)}:</strong> {escape(value)}</li>"
-        for label, value in items
-    )
-
-
-def _render_admin_certificate_list(certificates: list[dict[str, str]]) -> str:
-    if not certificates:
-        return "<p>Inga berorda intyg hittades.</p>"
-    items = []
-    for certificate in certificates:
-        items.append(
-            "<li>"
-            f"<strong>PDF-ID:</strong> {escape(certificate['pdf_id'])} | "
-            f"<strong>Filnamn:</strong> {escape(certificate['filename'])} | "
-            f"<strong>Kategorier:</strong> {escape(certificate['categories'])} | "
-            f"<strong>Gar ut:</strong> {escape(certificate['expires_on'])} | "
-            f"<strong>Uppladdad:</strong> {escape(certificate['uploaded_at'])} | "
-            f"<strong>last_expiry_reminder_month:</strong> "
-            f"{escape(certificate['last_expiry_reminder_month'])} | "
-            f"<strong>last_expiry_reminder_sent_at:</strong> "
-            f"{escape(certificate['last_expiry_reminder_sent_at'])} | "
-            f"<strong>Anteckning:</strong> {escape(certificate['note'])}"
-            "</li>"
-        )
-    return f"<ul>{''.join(items)}</ul>"
-
-
-def _render_private_admin_issue(issue: ReminderAdminIssue) -> str:
-    payload = issue.account_payload
-    certificates = payload.get("certificates")
-    account_items = [
-        ("Problem", issue.reason),
-        ("Kontotyp", issue.recipient_type),
-        ("Personnummer-hash", _format_value_for_admin(payload.get("owner_hash"))),
-        ("Namn", _format_value_for_admin(payload.get("username"))),
-        ("E-post i users.email", _format_value_for_admin(payload.get("email"))),
-        (
-            "Organisationsnummer",
-            _format_value_for_admin(payload.get("orgnr_normalized")),
-        ),
-    ]
-    return (
-        "<section style='margin-top:24px;'>"
-        "<h2 style='margin:0 0 12px 0;font-size:20px;'>Privatkonto som kraver manuell atgard</h2>"
-        f"<ul>{_render_admin_kv_list(account_items)}</ul>"
-        "<p><strong>Berorda intyg:</strong></p>"
-        f"{_render_admin_certificate_list(certificates if isinstance(certificates, list) else [])}"
-        "</section>"
-    )
-
-
-def _render_supervisor_admin_issue(issue: ReminderAdminIssue) -> str:
-    payload = issue.account_payload
-    company_items = [
-        ("Problem", issue.reason),
-        ("Kontotyp", issue.recipient_type),
-        (
-            "supervisor_connections.supervisor_email",
-            _format_value_for_admin(payload.get("supervisor_reference")),
-        ),
-        ("company_users.id", _format_value_for_admin(payload.get("company_user_id"))),
-        ("company_users.company_id", _format_value_for_admin(payload.get("company_id"))),
-        ("company_users.name", _format_value_for_admin(payload.get("company_user_name"))),
-        (
-            "company_users.email",
-            _format_value_for_admin(payload.get("company_user_email")),
-        ),
-        ("companies.name", _format_value_for_admin(payload.get("company_name"))),
-        ("companies.orgnr", _format_value_for_admin(payload.get("company_orgnr"))),
-        (
-            "companies.invoice_address",
-            _format_value_for_admin(payload.get("invoice_address")),
-        ),
-        (
-            "companies.invoice_contact",
-            _format_value_for_admin(payload.get("invoice_contact")),
-        ),
-        (
-            "companies.invoice_reference",
-            _format_value_for_admin(payload.get("invoice_reference")),
-        ),
-        (
-            "company_users.created_via_application_id",
-            _format_value_for_admin(payload.get("created_via_application_id")),
-        ),
-        (
-            "company_users.created_at",
-            _format_value_for_admin(payload.get("company_user_created_at")),
-        ),
-        (
-            "company_users.updated_at",
-            _format_value_for_admin(payload.get("company_user_updated_at")),
-        ),
-        ("companies.created_at", _format_value_for_admin(payload.get("company_created_at"))),
-        ("companies.updated_at", _format_value_for_admin(payload.get("company_updated_at"))),
-    ]
-
-    linked_account_sections = []
-    for account in payload.get("linked_accounts", []):
-        linked_account_items = [
-            ("Personnummer-hash", _format_value_for_admin(account.get("owner_hash"))),
-            ("Namn", _format_value_for_admin(account.get("username"))),
-            ("E-post i users.email", _format_value_for_admin(account.get("email"))),
-            (
-                "Organisationsnummer",
-                _format_value_for_admin(account.get("orgnr_normalized")),
-            ),
-        ]
-        linked_account_sections.append(
-            "<div style='margin-top:16px;padding:12px;border:1px solid #e2e8f0;border-radius:8px;'>"
-            "<p style='margin:0 0 8px 0;'><strong>Anslutet konto</strong></p>"
-            f"<ul>{_render_admin_kv_list(linked_account_items)}</ul>"
-            "<p><strong>Berorda intyg:</strong></p>"
-            f"{_render_admin_certificate_list(list(account.get('certificates', [])))}"
-            "</div>"
-        )
-
-    return (
-        "<section style='margin-top:24px;'>"
-        "<h2 style='margin:0 0 12px 0;font-size:20px;'>Foretagskonto som kraver manuell atgard</h2>"
-        f"<ul>{_render_admin_kv_list(company_items)}</ul>"
-        f"{''.join(linked_account_sections) or '<p>Inga anslutna konton hittades.</p>'}"
-        "</section>"
-    )
-
-
 def _send_admin_issue_report(
     issues: list[ReminderAdminIssue],
     *,
@@ -757,30 +628,17 @@ def _send_admin_issue_report(
 
     private_issue_count = sum(1 for issue in issues if issue.issue_type == "private")
     supervisor_issue_count = len(issues) - private_issue_count
-    issue_sections = []
-    for issue in issues:
-        if issue.issue_type == "private":
-            issue_sections.append(_render_private_admin_issue(issue))
-        else:
-            issue_sections.append(_render_supervisor_admin_issue(issue))
-
-    content = (
-        "<p>Hej,</p>"
-        "<p>Utgangspaminnelsejobbet kraver manuell uppfoljning. Minst ett konto "
-        "kunde inte fa sitt paminnelsemejl eller hoppades over.</p>"
-        f"<p><strong>Kordatum:</strong> {escape(str(today))}<br>"
-        f"<strong>Paminnelsefonster:</strong> {escape(str(reminder_months))} manader<br>"
-        f"<strong>Privatkonton att folja upp:</strong> {private_issue_count}<br>"
-        f"<strong>Foretagskonton att folja upp:</strong> {supervisor_issue_count}</p>"
-        f"{''.join(issue_sections)}"
-        "<p>Kontrollera uppgifterna ovan och uppdatera databasen manuellt vid behov.</p>"
-    )
-    body = email_service.format_email_html(
-        "Manuell uppfoljning kravs for utgangspaminnelser",
-        content,
-        accent_color="#b91c1c",
-    )
     subject = "Manuell uppfoljning kravs for utgangspaminnelser"
+    body = email_service.render_email(
+        "reminder_report.html",
+        subject,
+        accent_color="#b91c1c",
+        today=today,
+        reminder_months=reminder_months,
+        private_issue_count=private_issue_count,
+        supervisor_issue_count=supervisor_issue_count,
+        issues=issues,
+    )
     for recipient in recipients:
         try:
             email_service.send_email(recipient, subject, body)

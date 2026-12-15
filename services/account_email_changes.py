@@ -171,13 +171,7 @@ def cancel_pending_supervisor(conn: Connection, pending_id: int) -> None:
 def _send(address: str, token: str, *, owner: bool) -> bool:
     title = "Godkänn e-postbyte" if owner else "Bekräfta ny e-postadress"
     url = mail.build_app_url(url_for("email_changes.confirm_link", token=token))
-    body = mail.format_email_html(
-        title,
-        "<p>En administratör har startat ett e-postbyte för ditt konto. "
-        "Öppna länken inom 24 timmar om du vill fortsätta.</p>"
-        + mail._render_action_button(url, title)
-        + "<p>Om du inte har bett om ändringen kan du låta begäran förfalla.</p>",
-    )
+    body = mail.render_email("account_email_change.html", title, url=url, label=title)
     try:
         return mail.send_email(address, title, body)
     except (mail.EmailDeliveryError, RuntimeError, ValueError):

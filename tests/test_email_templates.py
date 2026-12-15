@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from html import unescape
 
+from flask import Flask, current_app, request
+
 from functions.emails import service as email_service
 
 
@@ -23,15 +25,19 @@ def _capture_send_email(monkeypatch):
 
 def test_email_layout_preserves_html_and_escapes_text_and_button_url_once():
     url = "https://example.test/intyg?namn=O'Neil&kurs=\"HLR\""
-    button = email_service._render_action_button(url, "Öppna & läs <intyget>")
-    paragraph = "<p>Hej <strong>Åsa &amp; Örjan</strong>!</p>"
-    body = email_service.format_email_html(
+    body = email_service.render_email(
+        "supervisor_expiry.html",
         "Intyg & kurser <Väst>",
-        paragraph + button,
+        company="Redo <AB>",
+        users=[{"user_name": "Åsa & Örjan", "certificates": [{"display_name": "Test <A>"}]}],
+        url=url,
+        label="Öppna & läs <intyget>",
         footer_text="Frågor & svar <Göteborg>",
     )
 
-    assert paragraph in body
+    assert "<p><strong>Åsa &amp; Örjan</strong></p>" in body
+    assert "Redo &lt;AB&gt;" in body
+    assert "<strong>Test &lt;A&gt;</strong>" in body
     assert "Intyg &amp; kurser &lt;Väst&gt;" in body
     assert "Öppna &amp; läs &lt;intyget&gt;" in body
     assert "Frågor &amp; svar &lt;Göteborg&gt;" in body
@@ -39,6 +45,20 @@ def test_email_layout_preserves_html_and_escapes_text_and_button_url_once():
     assert href
     assert "&amp;kurs=" in href[1]
     assert unescape(href[1]) == url
+
+
+def test_creation_email_keeps_both_links_and_restores_web_context(monkeypatch):
+    captured = _capture_send_email(monkeypatch)
+    web = Flask(__name__)
+    url = "https://example.test/aktivera?namn=Åsa&val=1"
+    with web.test_request_context("/"):
+        email_service.send_creation_email("test@example.test", url)
+        assert current_app.name == web.name
+        assert request.path == "/"
+
+    hrefs = re.findall(r"href='([^']+)'", captured["body"])
+    assert [unescape(href) for href in hrefs] == [url, url]
+    assert captured["body"].count("Åsa&amp;val=1") == 3
 
 
 def test_application_notification_preserves_subject_and_escapes_account_type(monkeypatch):

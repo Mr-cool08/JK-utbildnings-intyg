@@ -1,0 +1,13 @@
+{% extends "layout.html" %}
+{% block content %}
+<p>Hej {{ recipient }},</p>
+<p>Följande intyg förfaller inom kort:</p>
+<ul>
+    {% for certificate in certificates %}
+    <li><strong>{{ certificate.get("display_name", "Intyg") }}</strong> – går ut {{ certificate.get("expires_on", "okänt datum") }}</li>
+    {% endfor %}
+</ul>
+<p>Logga in för att se dina intyg:</p>
+{% include "action_button.html" %}
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}
