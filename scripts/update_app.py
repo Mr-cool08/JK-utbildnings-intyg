@@ -284,14 +284,18 @@ def _run_os_upgrade_if_enabled() -> None:
         print("Hoppar över OS-uppdatering: apt-get finns inte i miljön.")
         return
 
+    prefix: list[str] = []
     if hasattr(os, "geteuid") and os.geteuid() != 0:
-        if not _command_exists("sudo"):
+        sudo = shutil.which("sudo")
+        if not sudo:
             print("Hoppar över OS-uppdatering: kräver root eller sudo -n utan prompt.")
             return
 
         # Kontrollera sudo separat så att fel från apt-get fortfarande avbryter.
-        validation = subprocess.run(["sudo", "-n", "-v"], check=False)
-        if validation.returncode != 0:
+        prefix = [sudo, "-n"]
+        try:
+            _run([*prefix, "-v"])
+        except subprocess.CalledProcessError:
             print(
                 "Varning! Hoppar över OS-uppdateringen eftersom sudo inte "
                 "kunde verifieras utan lösenordsfråga. Appuppdateringen "
@@ -301,26 +305,13 @@ def _run_os_upgrade_if_enabled() -> None:
             )
             return
 
-        _run(
-            [
-                "bash",
-                "-lc",
-                "sudo -n env DEBIAN_FRONTEND=noninteractive apt-get update && "
-                "sudo -n env DEBIAN_FRONTEND=noninteractive apt-get upgrade -y "
-                "-o Dpkg::Options::=--force-confdef "
-                "-o Dpkg::Options::=--force-confold",
-            ]
-        )
-        return
-
+    apt = [*prefix, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get"]
+    _run([*apt, "update"])
     _run(
         [
-            "bash",
-            "-lc",
-            "DEBIAN_FRONTEND=noninteractive apt-get update && "
-            "DEBIAN_FRONTEND=noninteractive apt-get upgrade -y "
-            "-o Dpkg::Options::=--force-confdef "
-            "-o Dpkg::Options::=--force-confold",
+            *apt, "upgrade", "-y",
+            "-o", "Dpkg::Options::=--force-confdef",
+            "-o", "Dpkg::Options::=--force-confold",
         ]
     )
 

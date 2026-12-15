@@ -166,14 +166,15 @@ def test_main_continues_without_apt_when_sudo_needs_password(
     _patch_main_runtime(monkeypatch, calls)
     monkeypatch.setenv("ENABLE_OS_UPGRADE", "true")
     monkeypatch.setattr(ua.os, "geteuid", lambda: 1000, raising=False)
-    monkeypatch.setattr(ua, "_command_exists", lambda command: True)
+    monkeypatch.setattr(ua.shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
+    fake_run = ua._run
 
-    def require_password(cmd, check):
-        assert cmd == ["sudo", "-n", "-v"]
-        assert check is False
-        return subprocess.CompletedProcess(cmd, 1)
+    def require_password(cmd, **kwargs):
+        if cmd == ["/usr/bin/sudo", "-n", "-v"]:
+            raise subprocess.CalledProcessError(1, cmd)
+        return fake_run(cmd, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", require_password)
+    monkeypatch.setattr(ua, "_run", require_password)
 
     ua.main()
 
@@ -182,30 +183,41 @@ def test_main_continues_without_apt_when_sudo_needs_password(
     _index_of_command(calls, ua._compose_command("up", "-d", "app", "postgres"))
 
 
-@pytest.mark.parametrize("uid,exit_code", [(0, 100), (1000, 100), (1000, 1)])
-def test_os_upgrade_propagates_command_errors(monkeypatch, uid, exit_code):
+@pytest.mark.parametrize(
+    "uid,failed_step,exit_code",
+    [(0, "upgrade", 100), (1000, "upgrade", 100), (1000, "update", 1)],
+)
+def test_os_upgrade_propagates_command_errors(
+    monkeypatch, uid, failed_step, exit_code
+):
     monkeypatch.setenv("ENABLE_OS_UPGRADE", "true")
     monkeypatch.setattr(ua.os, "geteuid", lambda: uid, raising=False)
-    monkeypatch.setattr(ua, "_command_exists", lambda command: True)
+    monkeypatch.setattr(ua.shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
     commands = []
 
-    def fail_apt(cmd, check):
+    def fail_apt(cmd):
         commands.append(cmd)
-        if cmd == ["sudo", "-n", "-v"]:
-            return subprocess.CompletedProcess(cmd, 0)
-        assert check is True
-        raise subprocess.CalledProcessError(exit_code, cmd)
+        if failed_step in cmd:
+            raise subprocess.CalledProcessError(exit_code, cmd)
+        return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(subprocess, "run", fail_apt)
+    monkeypatch.setattr(ua, "_run", fail_apt)
 
     with pytest.raises(subprocess.CalledProcessError) as error:
         ua._run_os_upgrade_if_enabled()
 
     assert error.value.returncode == exit_code
-    assert commands[:-1] == ([["sudo", "-n", "-v"]] if uid else [])
-    assert "apt-get update" in commands[-1][-1]
-    assert "apt-get upgrade" in commands[-1][-1]
-    assert ("sudo -n" in commands[-1][-1]) == (uid != 0)
+    prefix = ["/usr/bin/sudo", "-n"] if uid else []
+    apt = [*prefix, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get"]
+    expected = [[*prefix, "-v"]] if uid else []
+    expected.append([*apt, "update"])
+    if failed_step == "upgrade":
+        expected.append([
+            *apt, "upgrade", "-y",
+            "-o", "Dpkg::Options::=--force-confdef",
+            "-o", "Dpkg::Options::=--force-confold",
+        ])
+    assert commands == expected
 
 
 def test_disabled_os_upgrade_overrides_legacy_flag(monkeypatch):
