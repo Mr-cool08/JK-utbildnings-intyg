@@ -13,7 +13,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 
 ## Nuvarande omfattning
 
-- Totalt antal tester: **1817**
+- Totalt antal tester: **1837**
 - Antal testfiler: **101**
 - Testerna täcker publika flöden, adminpanel, användardashboard, företagskonton, PDF-hantering, PDF-skanning, loggning, säkerhet, Docker, statussida, prestanda och drift.
 
@@ -72,7 +72,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - `tests/test_critical_events.py` - 19 tester
 - `tests/test_custom_404.py` - 7 tester
 - `tests/test_dashboard.py` - 6 tester
-- `tests/test_database_logic.py` - 43 tester
+- `tests/test_database_logic.py` - 63 tester
 - `tests/test_debug_copy_ui.py` - 2 tester
 - `tests/test_debug_data.py` - 8 tester
 - `tests/test_debug_environment.py` - 13 tester

@@ -221,9 +221,26 @@ gzip -dc -- "$backup" | docker exec -i "${testcontainer:?}" \
 ```
 
 Jämför `schema_migrations`, antal rader i `users`, `companies` och `user_pdfs`
-samt `sum(octet_length(content))` i `user_pdfs` mot källan. Provöppna äldre
-intyg och verifiera konton, företagskopplingar och fakturaunderlag i den
-isolerade miljön. Testa migrering till 0038 med den avsedda appversionen.
+samt `sum(octet_length(content))` i `user_pdfs` mot källan.
+
+Starta den avsedda appversionen två gånger mot den återlästa kopian.
+Kontrollen körs även om migrering 0038 redan är registrerad. Vid behov
+återställer appen saknad ID-generering, synkroniserar sekvensen för
+`schema_migrations.id` och återskapar en saknad främmande nyckel från
+`internal_activations.pending_user_id` till `pending_users.id` med
+`ON DELETE SET NULL`. Kontrollera att verksamhetsdata och ursprungliga ID:n
+är oförändrade och att den andra starten inte upprepar migreringar.
+
+Starten avbryts vid `NULL` eller dubbletter i måltabellernas `id`, även med
+`UNIQUE`. En motstridig främmande nyckel eller en aktivering som pekar på
+ett saknat konto stoppar också starten. `pending_user_id` får däremot
+vara `NULL` efter aktivering. Vid fel, håll trafik och jobb pausade. Stäm av
+berörda rader mot en verifierad backup innan du går vidare. Radera inga
+rader och numrera inte om ID:n för att få igenom kontrollen.
+
+Logga in med ett befintligt konto på kopian och ladda upp ett nytt intyg.
+Öppna både det nya och ett äldre intyg. Kontrollera företagskopplingar
+och fakturaunderlag innan du släpper på trafik.
 
 Vid skarpt återställningsbehov, håll skrivningar och jobb pausade, säkra
 även den aktuella databasen och stäm av ändringar sedan kopian togs.

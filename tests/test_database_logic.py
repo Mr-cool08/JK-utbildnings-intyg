@@ -284,6 +284,7 @@ def test_create_database_uses_postgres_timestamp_type_for_missing_sent_at(monkey
 
     monkeypatch.setattr(database_module, "get_engine", lambda: _FakeEngine())
     monkeypatch.setattr(database_module, "_ensure_postgres_reference_keys", lambda _conn: None)
+    monkeypatch.setattr(database_module, "_sync_postgres_primary_key_sequences", lambda _conn: None)
     monkeypatch.setattr(database_module.metadata, "create_all", lambda _engine: None)
     monkeypatch.setattr(database_module, "_apply_migrations", lambda _conn: None)
     monkeypatch.setattr(
@@ -313,51 +314,26 @@ def test_create_database_uses_postgres_timestamp_type_for_missing_sent_at(monkey
     ) in executed_sql
 
 
-def test_sync_postgres_primary_key_sequences_realigns_known_sequences():
-    executed_statements = []
-
-    class _Result:
-        def __init__(self, value):
-            self.value = value
-
-        def scalar_one_or_none(self):
-            return self.value
-
-        def one_or_none(self):
-            return self.value
-
-    class _FakeConn:
-        dialect = postgresql.dialect()
-
-        def execute(self, statement, *_args, **_kwargs):
-            compiled = statement.compile(dialect=postgresql.dialect())
-            sql = str(compiled)
-            params = compiled.params
-            executed_statements.append((sql, params))
-
-            if "pg_get_serial_sequence" in sql and "user_pdfs" in params.values():
-                return _Result("public.user_pdfs_id_seq")
-            if "max(user_pdfs.id)" in sql:
-                return _Result(17)
-            if "SELECT last_value, is_called FROM public.user_pdfs_id_seq" in sql:
-                return _Result((21, True))
-            if "pg_get_serial_sequence" in sql:
-                return _Result(None)
-            return _Result(None)
-
-    database_module._sync_postgres_primary_key_sequences(_FakeConn())
-
-    assert any(
-        "pg_get_serial_sequence" in sql and "user_pdfs" in params.values()
-        for sql, params in executed_statements
-    )
-    assert any(
-        "setval" in sql
-        and "public.user_pdfs_id_seq" in params.values()
-        and 21 in params.values()
-        and True in params.values()
-        for sql, params in executed_statements
-    )
+@pytest.mark.parametrize(
+    ("last_value", "called", "expected"), [(1, False, 18), (17, False, 18), (21, True, 22)]
+)
+def test_sync_postgres_primary_key_sequences_realigns_known_sequences(
+    admin_postgres, last_value, called, expected,
+):
+    pdfs = database_module.user_pdfs_table
+    with admin_postgres.begin() as conn:
+        conn.execute(
+            pdfs.insert().values(id=17, personnummer="person", filename="intyg.pdf", content=b"pdf")
+        )
+        conn.execute(
+            text("SELECT setval('user_pdfs_id_seq', :value, :called)"),
+            {"value": last_value, "called": called},
+        )
+        database_module._sync_postgres_primary_key_sequences(conn)
+        result = conn.execute(
+            pdfs.insert().values(personnummer="person", filename="nytt.pdf", content=b"pdf")
+        )
+        assert result.inserted_primary_key == (expected,)
 
 
 def test_create_database_syncs_postgres_primary_key_sequences(monkeypatch):
@@ -530,14 +506,202 @@ def test_postgres_migrations_preserve_existing_composite_key(admin_postgres):
     assert len(inspector.get_unique_constraints("user_pdfs")) == 1
 
 
-@pytest.mark.parametrize("invalid_id", [81, None], ids=["duplicate", "null"])
-def test_postgres_upgrade_preserves_pdfs_with_invalid_ids(empty_postgres, invalid_id):
+def test_postgres_makes_unique_pdf_ids_non_nullable(empty_postgres):
+    with empty_postgres.begin() as conn:
+        _seed_0025(conn)
+        conn.exec_driver_sql(
+            "ALTER TABLE user_pdfs DROP CONSTRAINT user_pdfs_pkey, "
+            "ALTER COLUMN id DROP NOT NULL, ADD CONSTRAINT legacy_pdf_id UNIQUE (id)"
+        )
+
+    database_module.create_database()
+
+    with empty_postgres.connect() as conn:
+        inspector = sqlalchemy_inspect(conn)
+        columns = {col["name"]: col for col in inspector.get_columns("user_pdfs")}
+        assert not columns["id"]["nullable"]
+        assert [key["name"] for key in inspector.get_unique_constraints("user_pdfs")] == [
+            "legacy_pdf_id"
+        ]
+        pdfs = database_module.user_pdfs_table
+        assert conn.execute(select(pdfs.c.id, pdfs.c.content)).one() == (81, b"intyg")
+
+
+@pytest.mark.parametrize("generator", ["missing", "owned", "identity"])
+def test_postgres_pdf_ids_survive_restarts(empty_postgres, generator):
+    with empty_postgres.begin() as conn:
+        _seed_0025(conn)
+        conn.exec_driver_sql("ALTER TABLE user_pdfs ALTER COLUMN id DROP DEFAULT")
+        if generator == "owned":
+            conn.exec_driver_sql('ALTER SEQUENCE user_pdfs_id_seq RENAME TO "Äldre Intyg"')
+        else:
+            conn.exec_driver_sql("DROP SEQUENCE user_pdfs_id_seq")
+        if generator == "identity":
+            conn.exec_driver_sql(
+                "ALTER TABLE user_pdfs ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY"
+            )
+        elif generator == "missing":
+            conn.exec_driver_sql("ALTER TABLE user_pdfs DROP CONSTRAINT user_pdfs_pkey")
+
+    pdfs = database_module.user_pdfs_table
+    for expected in (82, 83):
+        database_module.create_database()
+        with empty_postgres.begin() as conn:
+            result = conn.execute(
+                pdfs.insert().values(
+                    personnummer="person", filename=f"{expected}.pdf", content=b"ny"
+                )
+            )
+            assert result.inserted_primary_key == (expected,)
+            assert conn.scalar(select(pdfs.c.content).where(pdfs.c.id == 81)) == b"intyg"
+            if generator == "identity":
+                identity = conn.scalar(text(
+                    "SELECT identity_generation FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = 'user_pdfs' "
+                    "AND column_name = 'id'"
+                ))
+                assert identity == "ALWAYS"
+
+
+@pytest.mark.parametrize(
+    ("startup", "last_value", "expected"),
+    [("create", 1, 38), ("migrate", 1, 38), ("migrate", 101, 101), ("migrate", None, 38)],
+)
+def test_postgres_migration_sequence_before_first_write(
+    admin_postgres, startup, last_value, expected,
+):
+    migrations = database_module.schema_migrations_table
+    version = "0038_company_email_lookups"
+    with admin_postgres.begin() as conn:
+        conn.execute(migrations.delete().where(migrations.c.version == version))
+        conn.exec_driver_sql("DROP TABLE company_email_lookups")
+        previous = conn.execute(select(migrations).order_by(migrations.c.id)).all()
+        if last_value is None:
+            conn.exec_driver_sql("DROP SEQUENCE schema_migrations_id_seq CASCADE")
+        else:
+            conn.execute(
+                text("SELECT setval('schema_migrations_id_seq', :value, false)"),
+                {"value": last_value},
+            )
+
+    if startup == "create":
+        database_module.create_database()
+    else:
+        database_module.run_migrations(admin_postgres)
+
+    with admin_postgres.connect() as conn:
+        rows = conn.execute(select(migrations).order_by(migrations.c.id)).all()
+        assert rows[:-1] == previous
+        assert (rows[-1].id, rows[-1].version) == (expected, version)
+        assert sqlalchemy_inspect(conn).has_table("company_email_lookups")
+
+
+def test_postgres_migration_0017_resyncs_after_renumbering(empty_postgres):
+    migrations = database_module.schema_migrations_table
+    versions = [name for name, _ in database_module.MIGRATIONS]
+    with empty_postgres.begin() as conn:
+        migrations.create(conn)
+        conn.execute(
+            migrations.insert(),
+            [{"id": i, "version": name} for i, name in enumerate(versions[:16])],
+        )
+        conn.exec_driver_sql("SELECT setval('schema_migrations_id_seq', 15, true)")
+
+    database_module.create_database()
+
+    with empty_postgres.connect() as conn:
+        rows = conn.execute(select(migrations.c.id, migrations.c.version).order_by(migrations.c.id))
+        assert rows.all() == list(enumerate(versions, 1))
+
+
+def _seed_pending_activation(conn):
+    conn.exec_driver_sql(
+        "INSERT INTO pending_users (id, username, email, personnummer) "
+        "VALUES (27, 'Person', 'person@example.test', 'person')"
+    )
+    conn.exec_driver_sql(
+        "INSERT INTO internal_activations "
+        "(id, pending_user_id, state, attempts, expires_at, next_attempt_at, history_version) "
+        "VALUES ('historik', 27, 'koat', 2, now(), now(), 9)"
+    )
+
+
+_DROP_ACTIVATION_KEY = (
+    "ALTER TABLE internal_activations DROP CONSTRAINT internal_activations_pending_user_id_fkey"
+)
+_ACTIVATION_HISTORY = (
+    "SELECT pending_user_id, state, attempts, history_version FROM internal_activations"
+)
+
+
+@pytest.mark.parametrize("damage", ["cascade", "not_valid"])
+def test_postgres_repairs_pending_activation_key_on_current_schema(admin_postgres, damage):
+    with admin_postgres.begin() as conn:
+        _seed_pending_activation(conn)
+        if damage == "cascade":
+            conn.exec_driver_sql(
+                "ALTER TABLE pending_users DROP CONSTRAINT pending_users_pkey CASCADE"
+            )
+        else:
+            conn.exec_driver_sql(_DROP_ACTIVATION_KEY)
+            conn.exec_driver_sql(
+                "ALTER TABLE internal_activations ADD CONSTRAINT legacy_pending "
+                "FOREIGN KEY (pending_user_id) REFERENCES pending_users(id) "
+                "ON DELETE SET NULL NOT VALID"
+            )
+
+    database_module.create_database()
+    database_module.create_database()
+
+    with admin_postgres.begin() as conn:
+        validated = conn.exec_driver_sql(
+            "SELECT convalidated FROM pg_constraint WHERE contype = 'f' "
+            "AND conrelid = 'internal_activations'::regclass "
+            "AND confrelid = 'pending_users'::regclass"
+        ).scalar_one()
+        assert validated
+        assert conn.exec_driver_sql(_ACTIVATION_HISTORY).one() == (27, "koat", 2, 9)
+        conn.exec_driver_sql("DELETE FROM pending_users WHERE id = 27")
+        assert conn.exec_driver_sql(_ACTIVATION_HISTORY).one() == (None, "koat", 2, 9)
+
+
+@pytest.mark.parametrize("damage", ["orphan", "wrong_action"])
+def test_postgres_preserves_invalid_activation_history(admin_postgres, damage):
+    with admin_postgres.begin() as conn:
+        _seed_pending_activation(conn)
+        conn.exec_driver_sql(_DROP_ACTIVATION_KEY)
+        if damage == "orphan":
+            conn.exec_driver_sql("DELETE FROM pending_users WHERE id = 27")
+        else:
+            conn.exec_driver_sql(
+                "ALTER TABLE internal_activations ADD FOREIGN KEY (pending_user_id) "
+                "REFERENCES pending_users(id) ON DELETE CASCADE"
+            )
+        conn.exec_driver_sql("SELECT setval('schema_migrations_id_seq', 1, false)")
+        before = conn.exec_driver_sql("SELECT * FROM internal_activations").one()
+
+    with pytest.raises(RuntimeError, match="internal_activations"):
+        database_module.create_database()
+
+    with admin_postgres.connect() as conn:
+        assert conn.exec_driver_sql("SELECT * FROM internal_activations").one() == before
+        state = conn.exec_driver_sql("SELECT last_value, is_called FROM schema_migrations_id_seq")
+        assert state.one() == (1, False)
+
+
+@pytest.mark.parametrize(
+    ("invalid_id", "unique"), [(81, False), (None, False), (None, True)],
+    ids=["duplicate", "null", "nullable_unique"],
+)
+def test_postgres_upgrade_preserves_pdfs_with_invalid_ids(empty_postgres, invalid_id, unique):
     with empty_postgres.begin() as conn:
         _seed_0025(conn)
         database_module.companies_table.create(conn)
         conn.exec_driver_sql("ALTER TABLE companies DROP CONSTRAINT companies_pkey")
         conn.exec_driver_sql("ALTER TABLE user_pdfs DROP CONSTRAINT user_pdfs_pkey")
         conn.exec_driver_sql("ALTER TABLE user_pdfs ALTER COLUMN id DROP NOT NULL")
+        if unique:
+            conn.exec_driver_sql("ALTER TABLE user_pdfs ADD UNIQUE (id)")
         conn.execute(
             text(
                 "INSERT INTO user_pdfs (id, personnummer, filename, content) "
