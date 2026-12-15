@@ -146,6 +146,16 @@ Uppdateringssekvens:
 python scripts/update_app.py
 ```
 
+Skriptet kör `git pull --ff-only` före systemuppgraderingen. Om grenarna har
+gått isär avbryts uppdateringen innan några containrar stoppas. Kör
+`git status -sb` och kontrollera lokala ändringar och egna commits innan du
+synkroniserar grenen manuellt.
+
+Om du har aktiverat OS-uppdatering och kör som vanlig användare kontrollerar
+skriptet först `sudo -n -v`. Om kontrollen misslyckas visas en varning och
+appuppdateringen fortsätter utan att köra `apt-get`. Fel när själva
+paketkommandona körs avbryter fortfarande uppdateringen.
+
 I slutet av uppdateringen rensar skriptet stoppade containrar med samma
 Compose-projektnamn som används för `docker-compose.yml`. Använd samma
 `COMPOSE_PROJECT_NAME` vid uppdatering som när stacken startades, om du

@@ -8,10 +8,11 @@ been implemented inline so the module can be invoked independently.
 The sequence executed by :func:`main` is:
 
 1. display current Docker container status
+2. pull Git updates only if the branch can fast-forward
 3. pause five seconds and optionally run OS package update/upgrade
 4. display Docker storage usage
-5. git pull to fetch updates
-6. locate virtualenv commands
+5. locate virtualenv commands
+6. find Python requirements
 7. install Python requirements found in the repo tree
 8. run the test suite with pytest
 9. pull latest images and read the Compose configuration
@@ -279,15 +280,25 @@ def _run_os_upgrade_if_enabled() -> None:
         print("OS-uppdatering är avstängd. Sätt ENABLE_OS_UPGRADE=true för att aktivera.")
         return
 
-    apt_get_available = _command_exists("apt-get")
-    sudo_available = _command_exists("sudo")
-    if not apt_get_available:
+    if not _command_exists("apt-get"):
         print("Hoppar över OS-uppdatering: apt-get finns inte i miljön.")
         return
 
-    if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
-        if not sudo_available:
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        if not _command_exists("sudo"):
             print("Hoppar över OS-uppdatering: kräver root eller sudo -n utan prompt.")
+            return
+
+        # Kontrollera sudo separat så att fel från apt-get fortfarande avbryter.
+        validation = subprocess.run(["sudo", "-n", "-v"], check=False)
+        if validation.returncode != 0:
+            print(
+                "Varning! Hoppar över OS-uppdateringen eftersom sudo inte "
+                "kunde verifieras utan lösenordsfråga. Appuppdateringen "
+                "fortsätter. Sätt ENABLE_OS_UPGRADE=false om du hanterar "
+                "systempaket separat.",
+                file=sys.stderr,
+            )
             return
 
         _run(
@@ -323,21 +334,24 @@ def main() -> None:
     compose_env = os.environ.copy()
     compose_env["POSTGRES_PUBLIC_PORT"] = _get_valid_postgres_public_port()
 
-    # 1. container status
+    # Visa status innan uppdateringen börjar.
     _run(_compose_command("ps", "--all", env=compose_env), cwd=root, env=compose_env)
 
+    # Låt aldrig en automatisk uppdatering slå ihop olika grenhistoriker.
+    try:
+        _run(["git", "pull", "--ff-only"], cwd=root)
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit(
+            "Uppdateringen avbröts eftersom git pull --ff-only misslyckades. "
+            "Läs Git-felet ovan och kör git status -sb i projektmappen. "
+            "Om grenarna har gått isär behöver du hantera det manuellt. "
+            "Inga containrar har stoppats."
+        ) from exc
 
-    # 3. wait and optionally update OS packages
     time.sleep(5)
     _run_os_upgrade_if_enabled()
-
-    # 4. storage stats
     _run(["docker", "system", "df"])
 
-    # 5. git pull
-    _run(["git", "pull"], cwd=root)
-
-    # 6. prepare venv commands
     pip_cmd = _build_venv_command(root, "pip", "pip.exe")
     pytest_cmd = [*_build_venv_command(root, "pytest", "pytest.exe"), "-n", "auto", "-q"]
 

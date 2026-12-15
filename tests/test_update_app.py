@@ -36,7 +36,7 @@ def _patch_main_runtime(
     monkeypatch.setattr(ua, "_run", fake_run)
     monkeypatch.setattr(ua, "_build_venv_command", lambda root, a, b: [venv_bin])
     monkeypatch.setattr(ua, "_find_requirements", lambda root: [])
-    monkeypatch.setattr(ua, "_run_os_upgrade_if_enabled", lambda: None)
+    monkeypatch.setenv("ENABLE_OS_UPGRADE", "false")
     if cron_marker is None:
         monkeypatch.setattr(ua, "_ensure_expiry_reminder_cron", lambda root: None)
     else:
@@ -132,8 +132,88 @@ def test_main_sequence_runs_expected_commands(monkeypatch):
     ua.main()
 
     assert calls[0][0][:5] == ["docker", "compose", "-f", "docker-compose.yml", "ps"]
-    assert any(c[0][0] == "git" for c in calls)
+    assert calls[1][0] == ["git", "pull", "--ff-only"]
     assert any(c[0] and c[0][0] == "Y" for c in calls)
+
+
+def test_main_stops_before_upgrades_when_git_pull_fails(monkeypatch):
+    calls = []
+    _patch_main_runtime(monkeypatch, calls)
+
+    def fail_pull(cmd, **kwargs):
+        calls.append(list(cmd))
+        if cmd[0] == "git":
+            raise subprocess.CalledProcessError(128, cmd)
+
+    monkeypatch.setattr(ua, "_run", fail_pull)
+    monkeypatch.setattr(
+        ua, "_run_os_upgrade_if_enabled", lambda: pytest.fail("OS-uppdatering")
+    )
+
+    with pytest.raises(SystemExit, match="git status -sb"):
+        ua.main()
+
+    assert calls == [
+        ua._compose_command("ps", "--all"),
+        ["git", "pull", "--ff-only"],
+    ]
+
+
+def test_main_continues_without_apt_when_sudo_needs_password(
+    monkeypatch, capsys
+):
+    calls = []
+    _patch_main_runtime(monkeypatch, calls)
+    monkeypatch.setenv("ENABLE_OS_UPGRADE", "true")
+    monkeypatch.setattr(ua.os, "geteuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(ua, "_command_exists", lambda command: True)
+
+    def require_password(cmd, check):
+        assert cmd == ["sudo", "-n", "-v"]
+        assert check is False
+        return subprocess.CompletedProcess(cmd, 1)
+
+    monkeypatch.setattr(subprocess, "run", require_password)
+
+    ua.main()
+
+    assert "Hoppar över OS-uppdateringen" in capsys.readouterr().err
+    assert not any("apt-get" in " ".join(cmd) for cmd, _ in calls)
+    _index_of_command(calls, ua._compose_command("up", "-d", "app", "postgres"))
+
+
+@pytest.mark.parametrize("uid,exit_code", [(0, 100), (1000, 100), (1000, 1)])
+def test_os_upgrade_propagates_command_errors(monkeypatch, uid, exit_code):
+    monkeypatch.setenv("ENABLE_OS_UPGRADE", "true")
+    monkeypatch.setattr(ua.os, "geteuid", lambda: uid, raising=False)
+    monkeypatch.setattr(ua, "_command_exists", lambda command: True)
+    commands = []
+
+    def fail_apt(cmd, check):
+        commands.append(cmd)
+        if cmd == ["sudo", "-n", "-v"]:
+            return subprocess.CompletedProcess(cmd, 0)
+        assert check is True
+        raise subprocess.CalledProcessError(exit_code, cmd)
+
+    monkeypatch.setattr(subprocess, "run", fail_apt)
+
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        ua._run_os_upgrade_if_enabled()
+
+    assert error.value.returncode == exit_code
+    assert commands[:-1] == ([["sudo", "-n", "-v"]] if uid else [])
+    assert "apt-get update" in commands[-1][-1]
+    assert "apt-get upgrade" in commands[-1][-1]
+    assert ("sudo -n" in commands[-1][-1]) == (uid != 0)
+
+
+def test_disabled_os_upgrade_overrides_legacy_flag(monkeypatch):
+    monkeypatch.setenv("ENABLE_OS_UPGRADE", "false")
+    monkeypatch.setenv("CHECK_OS_UPDATES", "true")
+    monkeypatch.setattr(ua, "_command_exists", lambda cmd: pytest.fail(cmd))
+
+    ua._run_os_upgrade_if_enabled()
 
 
 def test_main_runs_pytest_with_deterministic_test_env(monkeypatch):
