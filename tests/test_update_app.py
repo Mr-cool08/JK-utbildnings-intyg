@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 from contextlib import nullcontext
 from pathlib import Path
@@ -138,6 +139,25 @@ def test_main_sequence_runs_expected_commands(monkeypatch):
     assert calls[0][0][:5] == ["docker", "compose", "-f", "docker-compose.yml", "ps"]
     assert calls[1][0] == ["git", "pull", "--ff-only"]
     assert any(c[0] and c[0][0] == "Y" for c in calls)
+
+
+def test_update_normalizes_admin_only_before_compose(monkeypatch):
+    calls = []
+    _patch_main_runtime(monkeypatch, calls)
+    monkeypatch.setenv("DEV_MODE", "true")
+    monkeypatch.setenv("EMAILS_ADMIN_ONLY", "  TRuE ")
+    monkeypatch.setattr(ua, "ensure_browser", lambda *_: None)
+    fake_run = ua._run
+
+    def check_env(cmd, **kwargs):
+        if cmd[:2] == ["docker", "compose"]:
+            assert kwargs["env"]["EMAILS_ADMIN_ONLY"] == "true"
+        return fake_run(cmd, **kwargs)
+
+    monkeypatch.setattr(ua, "_run", check_env)
+    ua.main(no_pull=True)
+    assert any(cmd[:2] == ["docker", "compose"] for cmd, _ in calls)
+    assert os.environ["EMAILS_ADMIN_ONLY"] == "  TRuE "
 
 
 def test_main_stops_before_upgrades_when_git_pull_fails(monkeypatch):

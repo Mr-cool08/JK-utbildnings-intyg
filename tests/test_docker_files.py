@@ -393,7 +393,7 @@ def test_debug_storage_and_config_are_separate_from_production():
         assert value not in debug.split("services:", 1)[1]
 
 
-@pytest.mark.parametrize("admin_only", [None, "false", "true"])
+@pytest.mark.parametrize("admin_only", [None, "false", "true", "True", "TRUE", "False", "FALSE"])
 def test_debug_smtp_requires_admin_only(monkeypatch, tmp_path, admin_only):
     if shutil.which("docker") is None:
         pytest.skip("Docker CLI finns inte installerad i testmiljön.")
@@ -428,7 +428,7 @@ def test_debug_smtp_requires_admin_only(monkeypatch, tmp_path, admin_only):
     environment = app["environment"]
     assert environment["EMAILS_ADMIN_ONLY"] == (admin_only or "false")
     assert environment["DISABLE_EMAILS"] == "true"
-    if admin_only == "true":
+    if (admin_only or "").lower() == "true":
         assert set(app["networks"]) == {"dev_net", "debug_smtp"}
         assert mail_settings.items() <= environment.items()
     else:

@@ -19,6 +19,7 @@ from dotenv import dotenv_values
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from config_loader import emails_admin_only, is_dev_mode, load_environment  # noqa: E402
+from scripts.compose_settings import admin_only_value
 
 
 class ActionError(RuntimeError):
@@ -29,23 +30,25 @@ class ActionError(RuntimeError):
 def _compose_environment(env_file: str | None) -> Iterator[None]:
     if env_file is None:
         load_environment()
-        yield
-        return
-
-    # Öppna filen själv så att ett läsfel avbryter före val av projekt.
-    try:
-        with Path(env_file).open(encoding="utf-8-sig") as source:
-            values = dotenv_values(stream=source)
-    except (OSError, UnicodeError) as exc:
-        raise ActionError(f"Kunde inte läsa miljöfilen {env_file}.") from exc
+        values = {}
+    else:
+        try:
+            with Path(env_file).open(encoding="utf-8-sig") as source:
+                values = dotenv_values(stream=source)
+        except (OSError, UnicodeError) as exc:
+            raise ActionError(f"Kunde inte läsa miljöfilen {env_file}.") from exc
 
     # Compose prioriterar processmiljön framför --env-file. Använd samma
     # DEV_MODE i skriptet och dess underprocesser, även för stop och config.
     mode = values.get("DEV_MODE", os.getenv("DEV_MODE")) or "false"
-    selected = {"DEV_MODE": mode}
+    raw = values.get("EMAILS_ADMIN_ONLY", os.getenv("EMAILS_ADMIN_ONLY"))
+    try:
+        selected = {"DEV_MODE": mode, "EMAILS_ADMIN_ONLY": admin_only_value(raw)}
+    except ValueError as exc:
+        raise ActionError(str(exc)) from exc
     for key in (
         "ADMIN_EMAIL", "smtp_server", "smtp_user", "smtp_from", "smtp_password",
-        "smtp_port", "smtp_timeout", "DISABLE_EMAILS", "EMAILS_ADMIN_ONLY",
+        "smtp_port", "smtp_timeout", "DISABLE_EMAILS",
     ):
         if key in values:
             selected[key] = values[key] or ""

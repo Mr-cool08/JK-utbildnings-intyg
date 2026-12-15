@@ -42,8 +42,9 @@ from typing import TYPE_CHECKING, Any, Iterable, List
 from dotenv import load_dotenv
 
 if TYPE_CHECKING or __package__:
-    from . import dev_browser
+    from . import compose_settings, dev_browser
 else:
+    import compose_settings
     import dev_browser
 
 COMPOSE_FILE = "docker-compose.yml"
@@ -553,6 +554,9 @@ def main(*, integration: bool = False, no_pull: bool = False, rollback: str | No
     root = Path(__file__).resolve().parent.parent
     _load_project_environment(root)
     compose_env = os.environ.copy()
+    compose_env["EMAILS_ADMIN_ONLY"] = compose_settings.admin_only_value(
+        compose_env.get("EMAILS_ADMIN_ONLY")
+    )
     compose_env["POSTGRES_PUBLIC_PORT"] = _get_valid_postgres_public_port()
     compose_env.pop("JKUPDATE_INTEGRATION", None)
     if integration:

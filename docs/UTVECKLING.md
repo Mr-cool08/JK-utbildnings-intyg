@@ -70,6 +70,8 @@ För att börja om lokalt, stäng av appen och byt namn på **endast** katalogen
 
 Som standard sparar debugläget utgående mejl med länkar och bilagor som `.eml` i `instance/debug/post`. Öppna dem i en e-postklient för att prova exempelvis lösenordsåterställning. Externa analysverktyg i sidmallen är avstängda.
 
+Använd gemenerna `true` och `false` utan extra blanksteg i miljöfilen när du kör Docker Compose direkt. Uppdaterings- och underhållsskripten normaliserar versaler och blanksteg och avbryter vid ogiltiga värden.
+
 Sätt `EMAILS_ADMIN_ONLY=true` i `.env` för att skicka riktiga mejl enbart till adresserna i `ADMIN_EMAIL`, även med `DEV_MODE=true`. Ange flera adresser med komma mellan dem och fyll i SMTP-inställningarna. Även felaviseringar med loggbilagor kan då skickas. Övriga mejl stoppas utan att vidarebefordras eller sparas lokalt. Om adminadresser saknas stoppas alla mejl.
 
 Starta om appen efter ändringen. Med Docker kör du startkommandot nedan igen. Debugappen får då SMTP-inställningar och utgående nätåtkomst när flaggan är på. Sätt `EMAILS_ADMIN_ONLY=false` för att återgå till standardläget. `DISABLE_EMAILS=true` har alltid högst prioritet och stoppar både SMTP och lokala kopior.

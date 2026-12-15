@@ -129,6 +129,29 @@ def test_stop_uses_selected_env_file_for_project_and_notifications(
         module.send_notification.assert_called_once_with("stop")
 
 
+@pytest.mark.parametrize("selected", [True, False])
+def test_admin_only_normalized_before_compose(tmp_path, monkeypatch, selected):
+    module = _load_module()
+    monkeypatch.setattr(module, "load_environment", lambda: None)
+    previous = "false" if selected else "  TrUe "
+    monkeypatch.setenv("EMAILS_ADMIN_ONLY", previous)
+    path = tmp_path / "debug.env"
+    path.write_text('EMAILS_ADMIN_ONLY="  TrUe "\n', encoding="utf-8")
+    with module._compose_environment(str(path) if selected else None):
+        assert os.getenv("EMAILS_ADMIN_ONLY") == "true"
+    assert os.getenv("EMAILS_ADMIN_ONLY") == previous
+
+
+def test_invalid_admin_only_aborts_before_compose(tmp_path, monkeypatch, compose_cli, capsys):
+    module, calls = compose_cli
+    path = tmp_path / "debug.env"
+    path.write_text("EMAILS_ADMIN_ONLY=felskrivet\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["manage_compose", "--env-file", str(path), "--action", "up"])
+    assert module.main() == 1
+    assert "EMAILS_ADMIN_ONLY" in capsys.readouterr().err
+    assert not calls
+
+
 def test_stop_loads_default_environment_when_no_file_is_selected(monkeypatch, compose_cli):
     module, calls = compose_cli
     monkeypatch.delenv("DEV_MODE", raising=False)
