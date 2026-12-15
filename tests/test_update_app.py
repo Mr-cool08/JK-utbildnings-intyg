@@ -9,6 +9,9 @@ import pytest
 import scripts.update_app as ua
 
 
+WAIT_UP = ["up", "-d", "--wait", "--wait-timeout", "300", "--no-build", "--pull", "never"]
+
+
 def _patch_main_runtime(
     monkeypatch,
     calls,
@@ -182,7 +185,7 @@ def test_main_continues_without_apt_when_sudo_needs_password(
 
     assert "Hoppar över OS-uppdateringen" in capsys.readouterr().err
     assert not any("apt-get" in " ".join(cmd) for cmd, _ in calls)
-    _index_of_command(calls, ua._compose_command("up", "-d", "app", "postgres"))
+    _index_of_command(calls, ua._compose_command(*WAIT_UP, "app", "postgres"))
 
 
 @pytest.mark.parametrize(
@@ -340,8 +343,8 @@ def test_main_keeps_debug_stack_separate(monkeypatch, dev_mode, debug):
     for command in commands:
         if command[:2] == ["docker", "compose"]:
             assert command[:len(prefix)] == prefix
-    assert [*prefix, "stop"] in commands
-    assert [*prefix, "up", "-d", *services] in commands
+    assert not any("stop" in command for command in commands)
+    assert [*prefix, *WAIT_UP, *services] in commands
     assert (["cron-ensure"] in commands) is not debug
     assert prepared == (["webbläsare", "postgres"] if debug else [])
 
@@ -474,7 +477,7 @@ def test_main_prunes_only_its_compose_project_after_startup(monkeypatch):
     ua.main()
 
     up_idx = _index_of_command(
-        calls, ua._compose_command("up", "-d", "app", "postgres")
+        calls, ua._compose_command(*WAIT_UP, "app", "postgres")
     )
     stats_idx = _index_of_command(calls, ["docker", "stats", "--all"])
     project_root = calls[up_idx][1]
@@ -506,16 +509,7 @@ def test_build_compose_up_command_excludes_expiry_reminder():
     services = {name: {} for name in ("app", "expiry_reminder", "postgres")}
     command = ua._build_compose_up_command({"services": services}, {})
 
-    assert command == [
-        "docker",
-        "compose",
-        "-f",
-        "docker-compose.yml",
-        "up",
-        "-d",
-        "app",
-        "postgres",
-    ]
+    assert command == ["docker", "compose", "-f", "docker-compose.yml", *WAIT_UP, "app", "postgres"]
 
 
 def test_compose_up_ignores_dev_services_in_production():
@@ -524,7 +518,7 @@ def test_compose_up_ignores_dev_services_in_production():
     )}
     command = ua._build_compose_up_command({"services": services}, {})
     expected = ["app", "postgres", "postgres_backup"]
-    assert command == ua._compose_command("up", "-d", *expected)
+    assert command == ua._compose_command(*WAIT_UP, *expected)
 
 
 def test_build_expiry_reminder_cron_line_uses_env_schedule(monkeypatch):
@@ -616,19 +610,7 @@ def test_main_ensures_expiry_reminder_cron_after_compose_up(monkeypatch):
 
     ua.main()
 
-    up_index = _index_of_command(
-        calls,
-        [
-            "docker",
-            "compose",
-            "-f",
-            "docker-compose.yml",
-            "up",
-            "-d",
-            "app",
-            "postgres",
-        ],
-    )
+    up_index = _index_of_command(calls, ua._compose_command(*WAIT_UP, "app", "postgres"))
     cron_index = _index_of_command(calls, ["cron-ensure"])
     assert cron_index == up_index + 1
 
@@ -645,6 +627,164 @@ def test_main_compose_config_failure_prevents_stopping_services(monkeypatch):
         ua.main()
     assert not any({"stop", "up", "prune"}.intersection(cmd) for cmd, _ in calls)
     assert any("pull" in cmd for cmd, _ in calls)
+
+
+def test_managed_cron_replaces_only_this_project_and_keeps_other_lines(monkeypatch):
+    root = Path("/srv/jk intyg")
+    monkeypatch.setenv("CERTIFICATE_EXPIRY_REMINDER_CRON_SCHEDULE", "30 7 1 * *")
+    old = ua._build_expiry_reminder_cron_line(root)
+    other = ua._build_expiry_reminder_cron_line(Path("/srv/annan"))
+    monkeypatch.setenv("CERTIFICATE_EXPIRY_REMINDER_CRON_SCHEDULE", "45 6 1 * *")
+    expected = ua._build_expiry_reminder_cron_line(root)
+    installed = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd == ["crontab", "-l"]:
+            contents = f"# Sparas\n{old}\n{other}\n{old}\n"
+            return subprocess.CompletedProcess(cmd, 0, contents, "")
+        installed.append(kwargs["input"])
+
+    monkeypatch.setattr(ua.os, "name", "posix")
+    monkeypatch.setattr(ua, "_command_exists", lambda name: name == "crontab")
+    monkeypatch.setattr(ua.subprocess, "run", fake_run)
+    ua._ensure_expiry_reminder_cron(root)
+    assert installed == [f"# Sparas\n{expected}\n{other}\n"]
+
+
+@pytest.mark.parametrize("paused", [True, False])
+def test_cron_preserves_paused_job_or_unreadable_table(monkeypatch, paused):
+    root = Path("/srv/jk")
+    line = ua._build_expiry_reminder_cron_line(root)
+
+    def fake_run(cmd, **kwargs):
+        assert cmd == ["crontab", "-l"]
+        if paused:
+            return subprocess.CompletedProcess(cmd, 0, f"# {line}\n", "")
+        return subprocess.CompletedProcess(cmd, 1, "", "Permission denied")
+
+    monkeypatch.setattr(ua.os, "name", "posix")
+    monkeypatch.setattr(ua, "_command_exists", lambda name: name == "crontab")
+    monkeypatch.setattr(ua.subprocess, "run", fake_run)
+    with nullcontext() if paused else pytest.raises(subprocess.CalledProcessError):
+        ua._ensure_expiry_reminder_cron(root)
+
+
+def test_integration_detected_and_started_after_app(monkeypatch):
+    calls = []
+    services = ("app", "postgres", "postgres_backup", *ua.INTEGRATION_SERVICES)
+    _patch_main_runtime(monkeypatch, calls, compose_services=services, cron_marker="cron")
+    fake_run = ua._run
+    image = "a" * 64
+
+    def inspect_running(cmd, **kwargs):
+        result = fake_run(cmd, **kwargs)
+        if "ps" in cmd and "--format" in cmd:
+            result.stdout = "app running id1\nintyg-api exited id2\n"
+        if cmd[:3] == ["docker", "container", "inspect"]:
+            assert cmd[-1] == "id1"
+            result.stdout = f"sha256:{image}\n"
+        return result
+
+    monkeypatch.setattr(ua, "_run", inspect_running)
+    ua.main(no_pull=True)
+    prefix = ua._compose_command("-f", "docker-compose.integration.yml")
+    commands = [cmd for cmd, _ in calls]
+    assert not any(cmd[0] == "git" for cmd in commands)
+    assert [*prefix, "config", "--format", "json"] in commands
+    sequence = [
+        ["docker", "image", "tag", f"sha256:{image}", f"utbildningsintyg-test-app:rollback-{image}"],
+        [*prefix, "build", "--no-cache", "app", "expiry_reminder"],
+        [*prefix, "stop", *ua.INTEGRATION_SERVICES],
+        [*prefix, *WAIT_UP, "app", "postgres", "postgres_backup"],
+        [*prefix, *WAIT_UP, "--no-deps", "intyg-api"],
+        [*prefix, *WAIT_UP, "--no-deps", "intyg-aktiveringsmejl"],
+        ["cron"],
+    ]
+    assert [cmd for cmd in commands if cmd in sequence] == sequence
+
+
+@pytest.mark.parametrize("failed_step", ["build", "app", "intyg-api"])
+def test_update_failure_does_not_start_workers_or_prune(monkeypatch, failed_step):
+    calls = []
+    _patch_main_runtime(monkeypatch, calls, cron_marker="cron")
+    fake_run = ua._run
+
+    def fail(cmd, **kwargs):
+        result = fake_run(cmd, **kwargs)
+        if failed_step in cmd and ("build" in cmd if failed_step == "build" else "up" in cmd):
+            raise subprocess.CalledProcessError(1, cmd)
+        return result
+
+    monkeypatch.setattr(ua, "_run", fail)
+    with pytest.raises(subprocess.CalledProcessError):
+        ua.main(integration=True)
+    commands = [cmd for cmd, _ in calls]
+    assert not any("prune" in cmd or "cron" in cmd for cmd in commands)
+    assert not any("up" in cmd and "intyg-aktiveringsmejl" in cmd for cmd in commands)
+    if failed_step == "build":
+        assert not any("stop" in cmd or "up" in cmd for cmd in commands)
+    if failed_step == "intyg-api":
+        assert commands[-1][-3:] == ["stop", *ua.INTEGRATION_SERVICES]
+
+
+def test_rollback_restores_only_verified_app_image(monkeypatch):
+    calls = []
+    _patch_main_runtime(monkeypatch, calls, cron_marker="cron")
+    fake_run = ua._run
+    image = "b" * 64
+    tag = f"utbildningsintyg-test-app:rollback-{image}"
+
+    def verify(cmd, **kwargs):
+        result = fake_run(cmd, **kwargs)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            assert cmd[-1] == tag
+            result.stdout = f"sha256:{image}"
+        if "up" in cmd:
+            assert json.loads(kwargs["input"]) == {"services": {"app": {"image": tag}}}
+        return result
+
+    monkeypatch.setattr(ua, "_run", verify)
+    ua.main(integration=True, rollback=image)
+    commands = [cmd for cmd, _ in calls]
+    assert commands[-2][-3:] == ["stop", *ua.INTEGRATION_SERVICES]
+    assert commands[-1] == ua._compose_command(
+        "-f", "docker-compose.integration.yml", "-f", "-", *WAIT_UP, "--no-deps", "app",
+    )
+    assert not any({"pull", "build", "prune", "cron", "down", "volume"} & set(cmd) for cmd in commands)
+
+
+def test_rollback_rejects_mismatched_image_before_stop(monkeypatch):
+    calls = []
+    _patch_main_runtime(monkeypatch, calls)
+    fake_run = ua._run
+
+    def wrong_image(cmd, **kwargs):
+        result = fake_run(cmd, **kwargs)
+        if "inspect" in cmd:
+            result.stdout = "sha256:" + "c" * 64
+        return result
+
+    monkeypatch.setattr(ua, "_run", wrong_image)
+    with pytest.raises(RuntimeError, match="stämmer inte"):
+        ua.main(integration=True, rollback="b" * 64)
+    assert not any("stop" in cmd or "up" in cmd for cmd, _ in calls)
+
+
+def test_update_leaves_running_reminder_alone(monkeypatch):
+    calls = []
+    _patch_main_runtime(monkeypatch, calls)
+    fake_run = ua._run
+
+    def running_reminder(cmd, **kwargs):
+        result = fake_run(cmd, **kwargs)
+        if "ps" in cmd and "--format" in cmd:
+            result.stdout = "expiry_reminder running abc\n"
+        return result
+
+    monkeypatch.setattr(ua, "_run", running_reminder)
+    with pytest.raises(RuntimeError, match="pågående påminnelsejobb"):
+        ua.main()
+    assert not any("stop" in cmd or "up" in cmd or "build" in cmd for cmd, _ in calls)
 
 
 # Copyright (c) Liam Suorsa and Mika Suorsa

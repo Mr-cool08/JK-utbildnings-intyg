@@ -33,6 +33,7 @@ from flask import (
     url_for,
 )
 from flask.typing import ResponseReturnValue
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -54,6 +55,7 @@ from course_categories import (
     labels_for_slugs,
 )
 
+from functions.database import MIGRATIONS
 from functions.emails import service as email_service
 from functions.pdf import service as pdf
 from functions.pdf_storage import DUPLICATE_PDF_FILENAME_MESSAGE
@@ -558,6 +560,8 @@ def _logging_path() -> str:
 
 @app.before_request
 def _before_first_request():
+    if request.endpoint in ("health", "ready"):
+        return
     session.permanent = True
     app.permanent_session_lifetime = timedelta(days=30)
 
@@ -567,8 +571,7 @@ def _log_request_start() -> None:
     if _is_pytest_running() or admin_core.is_admin_path() or _is_account_link_path():
         return
 
-    # Skip logging for health check endpoint and other non-essential endpoints
-    if request.endpoint in ("health", "robots_txt"):
+    if request.endpoint in ("health", "ready", "robots_txt"):
         return
     
     g.request_start = time.monotonic()
@@ -610,6 +613,9 @@ def _log_request_start() -> None:
 
 @app.after_request
 def _log_request_end(response: Response) -> Response:
+    if request.endpoint in ("health", "ready"):
+        response.headers["Cache-Control"] = "no-store"
+        return response
     if _is_account_link_path():
         response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -622,8 +628,7 @@ def _log_request_end(response: Response) -> Response:
     if _is_pytest_running() or admin_core.is_admin_path() or _is_account_link_path():
         return response
 
-    # Skip logging for health check endpoint and other non-essential endpoints
-    if request.endpoint in ("health", "robots_txt", "sitemap_xml"):
+    if request.endpoint in ("robots_txt", "sitemap_xml"):
         return response
     
     start = getattr(g, "request_start", None)
@@ -691,6 +696,20 @@ def _teardown(exception=None):
 def health() -> tuple[dict, int]:
     # Basic health check endpoint.
     return {"status": "ok"}, 200
+
+
+@app.get("/ready")
+def ready() -> tuple[dict, int]:
+    version = functions.schema_migrations_table.c.version
+    latest = MIGRATIONS[-1][0]
+    try:
+        with functions.get_engine().connect() as conn:
+            if conn.scalar(select(version).where(version == latest)) is not None:
+                return {"status": "ok"}, 200
+        logger.warning("Databasen saknar aktuell schemaversion.")
+    except SQLAlchemyError as exc:
+        logger.warning("Databaskontrollen misslyckades (%s).", type(exc).__name__)
+    return {"status": "ej redo"}, 503
 
 
 def _require_admin() -> str:

@@ -26,19 +26,24 @@ fi
 
 mkdir -p "${BACKUP_DIR}"
 
-run_backup() {
-  local timestamp filename
+run_backup() (
+  local timestamp filename temporary
   timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
   filename="${BACKUP_DIR}/backup-${timestamp}.sql.gz"
 
+  temporary="$(mktemp "$BACKUP_DIR/.backup-XXXXXXXX")"
+  trap 'rm -f -- "$temporary"' EXIT
   echo "Skapar backup: ${filename}"
   export PGPASSWORD="${POSTGRES_PASSWORD}"
   pg_dump -h "${POSTGRES_HOST}" -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" \
-    | gzip > "${filename}"
+    | gzip > "$temporary"
+  gzip -t -- "$temporary"
+  # Publicera först efter en lyckad dump. Skriv aldrig över en samtidig kopia.
+  ln -- "$temporary" "$filename"
 
   find "${BACKUP_DIR}" -type f -name "backup-*.sql.gz" \
-    -mtime "+${BACKUP_RETENTION_DAYS}" -print -delete || true
-}
+    -mtime "+${BACKUP_RETENTION_DAYS}" -print -delete
+)
 
 if [ "${MODE}" = "--once" ]; then
   run_backup

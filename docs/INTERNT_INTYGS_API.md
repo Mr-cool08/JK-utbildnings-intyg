@@ -268,15 +268,26 @@ networks:
 
 Sätt `BASE_URL` till den publika HTTPS-adressen i `.env` och kontrollera den befintliga SMTP-konfigurationen. Sätt `DEV_MODE=false` i produktion.
 
-Använd båda Compose-filerna för start och uppdatering på integrationsservern.
+Vid nyinstallation, använd båda Compose-filerna och invänta webbappen
+och API:t innan du startar jobbet för aktiveringsmejl.
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.integration.yml config --quiet
-docker compose -f docker-compose.yml -f docker-compose.integration.yml build app
-docker compose -f docker-compose.yml -f docker-compose.integration.yml up -d app intyg-api intyg-aktiveringsmejl
+docker compose -f docker-compose.yml -f docker-compose.integration.yml build app expiry_reminder
+docker compose -f docker-compose.yml -f docker-compose.integration.yml up -d --wait --wait-timeout 300 postgres app postgres_backup
+docker compose -f docker-compose.yml -f docker-compose.integration.yml up -d --wait --wait-timeout 300 --no-deps intyg-api
+docker compose -f docker-compose.yml -f docker-compose.integration.yml up -d --wait --no-deps intyg-aktiveringsmejl
 ```
 
-`scripts/update_app.py` använder grundfilen och kan återskapa webbappen utan integrationskonfigurationen. Verifiera integrationen efter varje uppdatering.
+Vid uppdatering, följ [ordningen för första uppdateringen](DEPLOYMENT.md#första-uppdateringen-från-tidigare-main).
+Pausa importer, låt pågående utskick gå klart och kontrollera att inga
+aktiveringsmejl väntar. Efter hämtning och kontroll av rätt Git-revision
+kör du `python scripts/update_app.py --no-pull --integration`.
+Uppdateraren startar aktiveringsjobbet sist. Vid
+[återgång](DEPLOYMENT.md#återgång-till-tidigare-appbild) lämnas båda
+integrationsprocesserna stoppade.
+
+Verifiera integrationen efter varje uppdatering.
 
 1. Kontrollera att API:t och webbappen är friska med `docker compose -f docker-compose.yml -f docker-compose.integration.yml ps`.
 2. Kontrollera att `jk_intyg_integration_net` är internt och att API- och klientcontainern är anslutna. Testa `http://intyg-api:8080/health` från klienten samt ett API-anrop utan nyckel för att få `401`.

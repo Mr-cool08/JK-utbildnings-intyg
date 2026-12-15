@@ -310,6 +310,27 @@ def test_supervisor_dashboard_lists_users(supervisor_setup):
     assert "intyg.pdf" in body
 
 
+def test_dashboard_counts_plain_and_hashed_connection_once(empty_db, supervisor_setup, monkeypatch):
+    with empty_db.begin() as conn:
+        conn.execute(functions.supervisor_connections_table.insert().values(
+            supervisor_email=functions.hash_value(supervisor_setup["email"]),
+            user_personnummer=supervisor_setup["personnummer_hash"],
+        ))
+    client = _supervisor_client(
+        supervisor_setup["email_hash"], supervisor_setup["name"], supervisor_setup["orgnr"]
+    )
+    captured = {}
+
+    def render(_template, **context):
+        captured.update(context)
+        return "Företagsportal"
+
+    monkeypatch.setattr(app, "render_template", render)
+    assert client.get("/foretagskonto").status_code == 200
+    assert len(captured["users"]) == 1
+    assert captured["total_pdf_count"] == 1
+
+
 def test_supervisor_dashboard_batches_connected_users_pdf_lookup(
     monkeypatch, supervisor_setup, second_connected_user
 ):

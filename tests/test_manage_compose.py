@@ -24,6 +24,51 @@ def _load_module():
     return module
 
 
+def test_compose_notification_uses_selected_recipients_before_exit(tmp_path, monkeypatch):
+    from functions.notifications import critical_events
+    from scripts import manage_compose
+
+    selected = tmp_path / "compose.env"
+    selected.write_text(
+        "DEV_MODE=false\nADMIN_EMAIL=a@example.test,b@example.test\n"
+        "smtp_server=mail.example.test\nDISABLE_EMAILS=false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ADMIN_EMAIL", "previous@example.test")
+    monkeypatch.setenv("smtp_server", "previous.example.test")
+    delivery = Mock(return_value=True)
+    monkeypatch.setattr(critical_events.email_service, "send_email", delivery)
+    monkeypatch.setattr(critical_events, "collect_log_attachments", pytest.fail)
+    monkeypatch.setattr(critical_events, "Thread", pytest.fail)
+    with manage_compose._compose_environment(str(selected)):
+        assert os.getenv("smtp_server") == "mail.example.test"
+        manage_compose.send_notification("up")
+        assert [call.args[0] for call in delivery.call_args_list] == [
+            "a@example.test", "b@example.test",
+        ]
+        for call in delivery.call_args_list:
+            assert "startades" in call.args[1] and "startades" in call.args[2]
+            assert not call.kwargs
+
+    assert os.getenv("ADMIN_EMAIL") == "previous@example.test"
+    assert os.getenv("smtp_server") == "previous.example.test"
+
+
+def test_compose_notification_failure_is_reported_without_details(monkeypatch, capsys):
+    from functions.notifications import critical_events
+    from scripts import manage_compose
+
+    monkeypatch.setenv("ADMIN_EMAIL", "admin@example.test")
+    monkeypatch.setenv("DEV_MODE", "false")
+    monkeypatch.setattr(
+        critical_events, "send_unified_notification", Mock(side_effect=RuntimeError("intern text")),
+    )
+    manage_compose.send_notification("stop")
+    message = capsys.readouterr().err
+    assert "aviseringen misslyckades" in message
+    assert "intern text" not in message
+
+
 @pytest.fixture
 def compose_cli(tmp_path, monkeypatch):
     calls = []
@@ -175,7 +220,6 @@ def test_build_venv_command_raises_clear_error(tmp_path):
 
 def test_run_compose_action_cycle_orders_commands():
     module = _load_module()
-    module._gather_statuses = lambda args: "Simulerad status"
     events: list[dict[str, object]] = []
 
     module.build_pytest_command = lambda root: ["venv/bin/pytest"]

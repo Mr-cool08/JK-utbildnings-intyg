@@ -1,13 +1,24 @@
 import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine, insert, inspect as sqlalchemy_inspect, select, text
+from sqlalchemy import create_engine, event, insert, inspect as sqlalchemy_inspect, select, text
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 import functions
 import functions.database as database_module
+
+
+@pytest.fixture
+def sqlite_engine():
+    engine = create_engine("sqlite:///:memory:", future=True)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
 
 
 def _postgres_engine(host="postgres"):
@@ -32,20 +43,17 @@ def _dns_error():
     )
 
 
-def test_run_migrations_creates_schema_migrations_table(monkeypatch):
-    engine = create_engine("sqlite:///:memory:", future=True)
+def test_run_migrations_creates_schema_migrations_table(sqlite_engine, monkeypatch):
     monkeypatch.setattr(database_module, "MIGRATIONS", [])
 
-    database_module.run_migrations(engine)
+    database_module.run_migrations(sqlite_engine)
 
-    inspector = sqlalchemy_inspect(engine)
+    inspector = sqlalchemy_inspect(sqlite_engine)
     assert database_module.schema_migrations_table.name in inspector.get_table_names()
 
 
-def test_run_migrations_skips_applied_versions(monkeypatch):
-    engine = create_engine("sqlite:///:memory:", future=True)
-
-    with engine.begin() as conn:
+def test_run_migrations_skips_applied_versions(sqlite_engine, monkeypatch):
+    with sqlite_engine.begin() as conn:
         database_module.schema_migrations_table.create(bind=conn)
         conn.execute(
             insert(database_module.schema_migrations_table).values(version="0001_dummy")
@@ -65,9 +73,9 @@ def test_run_migrations_skips_applied_versions(monkeypatch):
         [("0001_dummy", _migration_0001), ("0002_dummy", _migration_0002)],
     )
 
-    database_module.run_migrations(engine)
+    database_module.run_migrations(sqlite_engine)
 
-    with engine.connect() as conn:
+    with sqlite_engine.connect() as conn:
         versions = conn.execute(
             select(database_module.schema_migrations_table.c.version)
         ).scalars().all()
@@ -76,10 +84,8 @@ def test_run_migrations_skips_applied_versions(monkeypatch):
     assert set(versions) == {"0001_dummy", "0002_dummy"}
 
 
-def test_migration_0017_reassigns_colliding_schema_migration_ids():
-    engine = create_engine("sqlite:///:memory:", future=True)
-
-    with engine.begin() as conn:
+def test_migration_0017_reassigns_colliding_schema_migration_ids(sqlite_engine):
+    with sqlite_engine.begin() as conn:
         database_module.schema_migrations_table.create(bind=conn)
         conn.execute(
             insert(database_module.schema_migrations_table),
@@ -92,10 +98,10 @@ def test_migration_0017_reassigns_colliding_schema_migration_ids():
             ],
         )
 
-    with engine.begin() as conn:
+    with sqlite_engine.begin() as conn:
         database_module._migration_0017_fix_schema_migrations_duplicate_ids(conn)
 
-    with engine.connect() as conn:
+    with sqlite_engine.connect() as conn:
         rows = conn.execute(
             select(
                 database_module.schema_migrations_table.c.version,
@@ -112,10 +118,8 @@ def test_migration_0017_reassigns_colliding_schema_migration_ids():
     }
 
 
-def test_migration_0017_handles_duplicate_version_prefixes_from_older_databases():
-    engine = create_engine("sqlite:///:memory:", future=True)
-
-    with engine.begin() as conn:
+def test_migration_0017_handles_duplicate_version_prefixes_from_older_databases(sqlite_engine):
+    with sqlite_engine.begin() as conn:
         database_module.schema_migrations_table.create(bind=conn)
         conn.execute(
             insert(database_module.schema_migrations_table),
@@ -137,10 +141,10 @@ def test_migration_0017_handles_duplicate_version_prefixes_from_older_databases(
             ],
         )
 
-    with engine.begin() as conn:
+    with sqlite_engine.begin() as conn:
         database_module._migration_0017_fix_schema_migrations_duplicate_ids(conn)
 
-    with engine.connect() as conn:
+    with sqlite_engine.connect() as conn:
         rows = conn.execute(
             select(
                 database_module.schema_migrations_table.c.version,
@@ -214,7 +218,7 @@ def test_create_database_backfills_columns_and_aux_tables(monkeypatch):
 
     monkeypatch.setattr(database_module, "get_engine", lambda: _FakeEngine())
     monkeypatch.setattr(database_module.metadata, "create_all", lambda _engine: None)
-    monkeypatch.setattr(database_module, "run_migrations", lambda _engine: None)
+    monkeypatch.setattr(database_module, "_apply_migrations", lambda _conn: None)
     monkeypatch.setattr(
         database_module,
         "inspect",
@@ -280,7 +284,7 @@ def test_create_database_uses_postgres_timestamp_type_for_missing_sent_at(monkey
 
     monkeypatch.setattr(database_module, "get_engine", lambda: _FakeEngine())
     monkeypatch.setattr(database_module.metadata, "create_all", lambda _engine: None)
-    monkeypatch.setattr(database_module, "run_migrations", lambda _engine: None)
+    monkeypatch.setattr(database_module, "_apply_migrations", lambda _conn: None)
     monkeypatch.setattr(
         database_module,
         "inspect",
@@ -330,8 +334,6 @@ def test_sync_postgres_primary_key_sequences_realigns_known_sequences():
             params = compiled.params
             executed_statements.append((sql, params))
 
-            if "pg_advisory_xact_lock" in sql:
-                return _Result(None)
             if "pg_get_serial_sequence" in sql and "user_pdfs" in params.values():
                 return _Result("public.user_pdfs_id_seq")
             if "max(user_pdfs.id)" in sql:
@@ -344,7 +346,6 @@ def test_sync_postgres_primary_key_sequences_realigns_known_sequences():
 
     database_module._sync_postgres_primary_key_sequences(_FakeConn())
 
-    assert any("pg_advisory_xact_lock" in sql for sql, _params in executed_statements)
     assert any(
         "pg_get_serial_sequence" in sql and "user_pdfs" in params.values()
         for sql, params in executed_statements
@@ -359,7 +360,7 @@ def test_sync_postgres_primary_key_sequences_realigns_known_sequences():
 
 
 def test_create_database_syncs_postgres_primary_key_sequences(monkeypatch):
-    sync_calls = []
+    steps = []
 
     class _FakeConn:
         dialect = postgresql.dialect()
@@ -370,8 +371,9 @@ def test_create_database_syncs_postgres_primary_key_sequences(monkeypatch):
         def __exit__(self, exc_type, exc, tb):
             return False
 
-        def execute(self, *_args, **_kwargs):
-            return None
+        def execute(self, statement):
+            assert "pg_advisory_xact_lock" in str(statement)
+            steps.append(("lock", self))
 
     class _FakeEngine:
         url = SimpleNamespace(get_backend_name=lambda: "postgresql")
@@ -380,8 +382,12 @@ def test_create_database_syncs_postgres_primary_key_sequences(monkeypatch):
             return _FakeConn()
 
     monkeypatch.setattr(database_module, "get_engine", lambda: _FakeEngine())
-    monkeypatch.setattr(database_module.metadata, "create_all", lambda _engine: None)
-    monkeypatch.setattr(database_module, "run_migrations", lambda _engine: None)
+    monkeypatch.setattr(
+        database_module.metadata, "create_all", lambda conn: steps.append(("create", conn))
+    )
+    monkeypatch.setattr(
+        database_module, "_apply_migrations", lambda conn: steps.append(("migrate", conn))
+    )
     monkeypatch.setattr(
         database_module,
         "inspect",
@@ -404,12 +410,80 @@ def test_create_database_syncs_postgres_primary_key_sequences(monkeypatch):
     monkeypatch.setattr(
         database_module,
         "_sync_postgres_primary_key_sequences",
-        lambda conn: sync_calls.append(conn.dialect.name),
+        lambda conn: steps.append(("sync", conn)),
     )
 
     database_module.create_database()
 
-    assert sync_calls == ["postgresql"]
+    assert [step for step, _ in steps] == ["lock", "create", "migrate", "sync"]
+    assert len({conn for _, conn in steps}) == 1
+
+
+def _seed_0025(conn):
+    migrations = database_module.schema_migrations_table
+    migrations.create(conn)
+    conn.execute(
+        migrations.insert(),
+        [{"version": name} for name, _ in database_module.MIGRATIONS if name[:4] <= "0025"],
+    )
+    database_module.user_pdfs_table.create(conn)
+    conn.exec_driver_sql("ALTER TABLE user_pdfs DROP COLUMN reminder_key")
+    conn.execute(
+        text(
+            "INSERT INTO user_pdfs (id, personnummer, filename, content) "
+            "VALUES (81, 'person', 'intyg.pdf', :content)"
+        ),
+        {"content": b"intyg"},
+    )
+
+
+@pytest.mark.parametrize("upgrade", [False, True], ids=["empty", "0025"])
+def test_parallel_postgres_initialization(empty_postgres, upgrade):
+    if upgrade:
+        with empty_postgres.begin() as conn:
+            _seed_0025(conn)
+
+    workers = 4
+    ready = Barrier(workers, timeout=20)
+
+    def synchronize(_conn):
+        ready.wait()
+
+    event.listen(empty_postgres, "begin", synchronize)
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            starts = [pool.submit(database_module.create_database) for _ in range(workers)]
+            for start in starts:
+                start.result(timeout=60)
+    finally:
+        event.remove(empty_postgres, "begin", synchronize)
+
+    with empty_postgres.begin() as conn:
+        versions = conn.scalars(select(database_module.schema_migrations_table.c.version))
+        assert sorted(versions) == [name for name, _ in database_module.MIGRATIONS]
+        assert conn.scalars(select(database_module.admin_write_guard_table.c.id)).all() == [1]
+        pdf = database_module.user_pdfs_table
+        if upgrade:
+            previous = conn.execute(select(pdf).where(pdf.c.id == 81)).one()
+            assert previous.content == b"intyg"
+            assert previous.reminder_key
+        result = conn.execute(
+            pdf.insert().values(personnummer="person", filename="nytt.pdf", content=b"nytt")
+        )
+        assert result.inserted_primary_key[0] == (82 if upgrade else 1)
+
+
+def test_failed_postgres_migration_rolls_back_initialization(empty_postgres, monkeypatch):
+    def fail(_conn):
+        raise RuntimeError("Avbruten migrering")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(database_module, "MIGRATIONS", [("test", fail)])
+        with pytest.raises(RuntimeError, match="Avbruten migrering"):
+            database_module.create_database()
+    assert sqlalchemy_inspect(empty_postgres).get_table_names() == []
+    database_module.create_database()
+    assert sqlalchemy_inspect(empty_postgres).has_table("user_pdfs")
 
 
 def test_debug_database_ignores_configured_postgres(monkeypatch, tmp_path):
@@ -465,18 +539,17 @@ def test_create_database_does_not_fallback_to_sqlite_without_dev_mode(monkeypatc
         lambda _engine, _exc: False,
     )
 
+    attempts = []
+
     class _FakeEngine:
         url = SimpleNamespace(get_backend_name=lambda: "postgresql")
 
-    attempts = []
-
-    def _always_fail(_engine):
-        attempts.append(1)
-        raise OperationalError("SELECT 1", {}, Exception("connection refused"))
+        def begin(self):
+            attempts.append(1)
+            raise OperationalError("SELECT 1", {}, Exception("connection refused"))
 
     reset_calls = []
     monkeypatch.setattr(database_module, "get_engine", lambda: _FakeEngine())
-    monkeypatch.setattr(database_module.metadata, "create_all", _always_fail)
     monkeypatch.setattr(database_module, "reset_engine", lambda: reset_calls.append(True))
 
     with pytest.raises(OperationalError):
@@ -487,10 +560,8 @@ def test_create_database_does_not_fallback_to_sqlite_without_dev_mode(monkeypatc
     assert os.environ["DATABASE_URL"] == database_url
 
 
-def test_migration_0010_sqlite_adds_indexes_and_duplicate_protection():
-    engine = create_engine("sqlite:///:memory:", future=True)
-
-    with engine.begin() as conn:
+def test_migration_0010_sqlite_adds_indexes_and_duplicate_protection(sqlite_engine):
+    with sqlite_engine.begin() as conn:
         conn.execute(
             text(
                 """
@@ -610,7 +681,7 @@ def test_migration_0010_sqlite_adds_indexes_and_duplicate_protection():
         )
         database_module._migration_0010_add_orgnr_to_users_and_org_requests(conn)
 
-    inspector = sqlalchemy_inspect(engine)
+    inspector = sqlalchemy_inspect(sqlite_engine)
     pending_columns = {
         column["name"]: column for column in inspector.get_columns("pending_users")
     }
@@ -625,7 +696,7 @@ def test_migration_0010_sqlite_adds_indexes_and_duplicate_protection():
     assert any(index["column_names"] == ["orgnr_normalized"] for index in pending_indexes)
     assert any(index["column_names"] == ["orgnr_normalized"] for index in user_indexes)
 
-    with engine.begin() as conn:
+    with sqlite_engine.begin() as conn:
         pending_row = conn.execute(text("SELECT orgnr_normalized FROM pending_users")).first()
         user_row = conn.execute(text("SELECT orgnr_normalized FROM users")).first()
         supervisor_rows = conn.execute(
@@ -758,10 +829,8 @@ def test_migration_0010_postgres_adds_missing_constraints_and_indexes(monkeypatc
     ) in executed_sql_texts
 
 
-def test_migration_0020_sqlite_restores_orgnr_defaults():
-    engine = create_engine("sqlite:///:memory:", future=True)
-
-    with engine.begin() as conn:
+def test_migration_0020_sqlite_restores_orgnr_defaults(sqlite_engine):
+    with sqlite_engine.begin() as conn:
         conn.execute(
             text(
                 """
@@ -1005,8 +1074,7 @@ def test_migration_0022_postgres_repairs_supervisor_connection_created_at(
     ) in executed_sql_texts
 
 
-def test_migration_0023_consolidates_legacy_course_categories_idempotently():
-    engine = create_engine("sqlite:///:memory:", future=True)
+def test_migration_0023_consolidates_legacy_course_categories_idempotently(sqlite_engine):
 
     source_categories = [
         "heta-arbeten",
@@ -1035,7 +1103,7 @@ def test_migration_0023_consolidates_legacy_course_categories_idempotently():
         "arbetsmiljo-sakerhet",
     ]
 
-    with engine.begin() as conn:
+    with sqlite_engine.begin() as conn:
         conn.execute(
             text(
                 "CREATE TABLE user_pdfs ("
@@ -1068,21 +1136,19 @@ def test_migration_0023_consolidates_legacy_course_categories_idempotently():
     assert second_result == expected_categories
 
 
-def test_migration_0023_is_registered_and_handles_missing_storage():
+def test_migration_0023_is_registered_and_handles_missing_storage(sqlite_engine):
     migration_fn = dict(database_module.MIGRATIONS)["0023_migrate_legacy_course_categories"]
     assert migration_fn is database_module._migration_0023_migrate_legacy_course_categories
 
-    engine = create_engine("sqlite:///:memory:", future=True)
-    with engine.begin() as conn:
+    with sqlite_engine.begin() as conn:
         database_module._migration_0023_migrate_legacy_course_categories(conn)
         conn.execute(text("CREATE TABLE user_pdfs (id INTEGER PRIMARY KEY)"))
         database_module._migration_0023_migrate_legacy_course_categories(conn)
 
 
-def test_migration_0024_marks_existing_pdf_filenames_as_legacy():
+def test_migration_0024_marks_existing_pdf_filenames_as_legacy(sqlite_engine):
     migration_fn = dict(database_module.MIGRATIONS)["0024_mark_original_pdf_filenames"]
-    engine = create_engine("sqlite:///:memory:", future=True)
-    with engine.begin() as conn:
+    with sqlite_engine.begin() as conn:
         migration_fn(conn)
         conn.execute(text("CREATE TABLE user_pdfs (id INTEGER PRIMARY KEY, filename TEXT)"))
         conn.execute(text("INSERT INTO user_pdfs (filename) VALUES ('1717171717_intyg.pdf')"))
@@ -1160,10 +1226,8 @@ def test_migration_0014_postgres_repairs_org_request_defaults(monkeypatch):
     ) in executed_sql_texts
 
 
-def test_migration_0011_keeps_existing_certificates_non_expiring():
-    engine = create_engine("sqlite:///:memory:", future=True)
-
-    with engine.begin() as conn:
+def test_migration_0011_keeps_existing_certificates_non_expiring(sqlite_engine):
+    with sqlite_engine.begin() as conn:
         conn.execute(
             text(
                 """
@@ -1195,10 +1259,8 @@ def test_migration_0011_keeps_existing_certificates_non_expiring():
     assert row.expires_on is None
 
 
-def test_migration_0012_keeps_existing_certificates_without_reminder_marker():
-    engine = create_engine("sqlite:///:memory:", future=True)
-
-    with engine.begin() as conn:
+def test_migration_0012_keeps_existing_certificates_without_reminder_marker(sqlite_engine):
+    with sqlite_engine.begin() as conn:
         conn.execute(
             text(
                 """
@@ -1244,10 +1306,8 @@ def test_migration_0012_keeps_existing_certificates_without_reminder_marker():
     assert row.last_expiry_reminder_month is None
 
 
-def test_migration_0013_keeps_existing_certificates_without_sent_timestamp():
-    engine = create_engine("sqlite:///:memory:", future=True)
-
-    with engine.begin() as conn:
+def test_migration_0013_keeps_existing_certificates_without_sent_timestamp(sqlite_engine):
+    with sqlite_engine.begin() as conn:
         conn.execute(
             text(
                 """
@@ -1327,10 +1387,8 @@ def test_migration_0013_uses_postgres_timestamp_with_time_zone(monkeypatch):
     ) in executed_sql_texts
 
 
-def test_migration_0015_backfills_sqlite_uploaded_at():
-    engine = create_engine("sqlite:///:memory:", future=True)
-
-    with engine.begin() as conn:
+def test_migration_0015_backfills_sqlite_uploaded_at(sqlite_engine):
+    with sqlite_engine.begin() as conn:
         conn.execute(
             text(
                 """

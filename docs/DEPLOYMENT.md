@@ -16,18 +16,53 @@ en egen datavolym och ett eget projektnamn.
 databas, konton eller e-postflöden. Vid `DEV_MODE=true` vägrar den publika
 webbcontainern att starta.
 
-Viktiga variabler att gå igenom:
+Kontrollera följande i både serverns miljö och `.env` innan du uppdaterar.
 
-- `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`
-- `ADMIN_EMAIL`
-- `admin_username`, `admin_password`
-- `SECRET_KEY`, `HASH_SALT`
-- `TRUSTED_PROXY_COUNT`
+- Behåll `COMPOSE_PROJECT_NAME`, `POSTGRES_DB`, `POSTGRES_USER` och `POSTGRES_PASSWORD`. Vid lokal Compose-drift ska backupjobbet ansluta till samma databas som appen på `POSTGRES_HOST=postgres`.
+- Appen läser **`secret_key` med gemener**. På Linux är `SECRET_KEY` en annan variabel. Behåll tidigare `secret_key`, `HASH_SALT` och `HASH_ITERATIONS`. Ändrade hashinställningar kan göra att befintliga konton och intyg inte längre hittas.
+- Behåll `admin_username` och `admin_password` tills den första inloggningen har skapat ett administratörskonto i databasen. Testa ett andra konto och återställningsadressen innan de gamla uppgifterna tas bort. Spara dem separat för eventuell återgång.
+- Kontrollera `smtp_server`, `smtp_port`, `smtp_user`, `smtp_password`, `smtp_from`, `smtp_timeout` och `ADMIN_EMAIL`. Ange publik HTTPS-adress i `BASE_URL` och kontrollera `TRUSTED_PROXY_COUNT`. `DISABLE_EMAILS=true` stoppar även aktiveringar och påminnelser.
+- Ange `DEV_MODE=false` i produktion. Lämna `TEST_ADMIN_POSTGRES_URL` utanför driftmiljön. Behåll det befintliga integrationsnätet och de två nyckelfilerna vid uppdatering.
 
-## Starta stacken
+## Första uppdateringen från tidigare main
+
+Pausa schemalagda uppdateringar och påminnelser under servicefönstret. Kommentera
+den hanterade raden med `#` i `crontab -e` och kontrollera med `crontab -l`.
+Stoppa nya importer och andra skrivningar, låt pågående utskick gå klart och
+ta en [verifierad backup](#backup). Notera den körande Git-revisionen, appbilden
+och Compose-projektet. Behåll den ursprungliga databasen och alla volymer.
+
+Den äldre uppdateraren försöker stoppa den borttagna tjänsten `dev_http` efter
+hämtningen. Hämta därför koden först och starta sedan det uppdaterade skriptet
+i en ny process från projektroten. Använd projektets virtuella Python-miljö.
 
 ```bash
-docker compose -f docker-compose.yml up -d --build
+git status -sb
+git pull --ff-only
+git rev-parse HEAD
+```
+
+Fortsätt bara om hämtningen lyckades, arbetskopian är ren och revisionen
+är den som godkänts. På en server med intern intygsintegration lägger du till
+`--integration` på kommandot nedan.
+
+```bash
+python scripts/update_app.py --no-pull
+```
+
+Spara det utskrivna bild-ID:t för [återgång](#återgång-till-tidigare-appbild).
+Kontrollera att appen och databasen är friska, att migreringarna har körts
+och att tidigare intyg finns kvar. Följ
+[adminpanelens kontroller](ADMIN_PANEL.md#införande-och-återställning).
+Kontrollera schemat innan du tar bort kommentaren i cron. Släpp på trafik,
+importer och schemalagda jobb först när kontrollerna är klara.
+
+## Nyinstallation utan intern intygsintegration
+
+```bash
+docker compose -f docker-compose.yml config --quiet
+docker compose -f docker-compose.yml build app expiry_reminder
+docker compose -f docker-compose.yml up -d --wait --wait-timeout 300 postgres app postgres_backup
 ```
 
 Serverinstallationer som använder intygsintegrationen kör med en extra
@@ -42,7 +77,10 @@ Compose-fil. Se [start, uppdatering och verifiering av det interna API:t](INTERN
 
 ## Utgångspåminnelser
 
-Tjänsten `expiry_reminder` kör bara `python -m scripts.send_expiry_reminders` och avslutas direkt när jobbet är klart.
+Tjänsten `expiry_reminder` ligger i profilen `jobs`. Den kör
+`python -m scripts.send_expiry_reminders` en gång och avslutas sedan.
+Ange tjänsten direkt vid bygge och körning. Aktivera aldrig `jobs` globalt
+i `COMPOSE_PROFILES` eller vid en allmän start av stacken.
 
 Schema och dublettskydd styrs via miljövariabler:
 
@@ -51,15 +89,25 @@ CERTIFICATE_EXPIRY_REMINDER_CRON_SCHEDULE=0 7 1 * *
 CERTIFICATE_EXPIRY_REMINDER_DUPLICATE_GUARD_MINUTES=60
 ```
 
-`update_app.py` läser `CERTIFICATE_EXPIRY_REMINDER_CRON_SCHEDULE` från projektets `.env` när cron-raden skapas på Linux-servrar.
+`update_app.py` använder `CERTIFICATE_EXPIRY_REMINDER_CRON_SCHEDULE` när det
+skapar eller uppdaterar den märkta cronraden för projektet. En kommenterad
+rad förblir pausad. Kontrollera alltid serverns tidszon och att det bara finns
+ett aktivt schema. En manuellt tillagd omärkt rad hanteras separat.
 
-Kör manuellt:
+Kommandot nedan kan skicka riktiga mejl när
+`CERTIFICATE_EXPIRY_REMINDERS_ENABLED=true`. Förhandsgranska urvalet i
+adminpanelen före en manuell körning.
 
 ```bash
 docker compose -f docker-compose.yml run --rm expiry_reminder
 ```
 
-Exempel på cron den första dagen varje månad klockan 07:00:
+Granska körhistoriken vid returkod 1. Även status `partial` ger den koden.
+Kontrollera mottagare och leveransstatus innan du försöker igen. En avstängd
+körning kan avslutas med kod 0 utan att mejl har skickats.
+
+Exempel på ett separat manuellt schema den första dagen i månaden klockan 07.00
+för installationer som saknar uppdaterarens cronrad
 
 ```bash
 0 7 1 * * cd /path/till/projekt && docker compose -f docker-compose.yml run --rm expiry_reminder
@@ -91,12 +139,12 @@ Se också [den kompletta Cloudflare-guiden](PUBLIC_DEPLOYMENT_CLOUDFLARE.md).
 
 ### Säker migrering till Cloudflare Tunnel
 
-**Merga/driftsätt inte denna PR #530 förrän Cloudflare Tunnel kan nå nätverket `jk_tunnel_net`.** Ett fungerande Kursplan-upplägg innebär inte automatiskt att Utbildningsintygets hostname är konfigurerat.
+Kontrollera före bytet att Cloudflare Tunnel kan nå `jk_tunnel_net` och att Utbildningsintygets värdnamn är konfigurerade.
 
 1. **Förbered:** notera aktuellt Compose-projektnamn, Git-revision, fungerande `.env`, befintliga tjänster och nätverk. Verifiera databasbackup och behåll befintliga volymer, särskilt `jk-utbildnings-intyg_pgdata`.
 2. **Kontrollera infrastrukturen:** `docker network inspect jk_tunnel_net`, och se att gemensam `cloudflared` ansluter till nätverket. Konfigurera tre publicerade hostnamn/rutter i Cloudflare inklusive MTA-STS; kontrollera DNS och edge-certifikat.
 3. **Planera avbrott:** om gammal lokal Traefik fortfarande serverar trafik på 80/443 ska den tas ur drift kontrollerat, utan att ändra databasvolymer. Stäng inte av fungerande routing innan den nya är verifierbar.
-4. **Uppdatera appen:** använd **samma Compose-projektnamn**, befintlig `.env` och volymer. Kör `docker compose -f docker-compose.yml config --quiet` och `docker compose -f docker-compose.yml up -d --build` vid planerad migrering. Kontrollera att `app` ansluts med aliaset `utbildningsintyg`, och att PostgreSQL inte publiceras till hosten.
+4. Använd **samma Compose-projektnamn**, befintlig `.env` och volymer. Följ [uppdateringsordningen](#första-uppdateringen-från-tidigare-main). Kontrollera att `app` ansluts med aliaset `utbildningsintyg` och att PostgreSQL inte publiceras på värden.
 5. **Verifiera:** testa `https://utbildningsintyg.se/health`, `https://www.utbildningsintyg.se/health`, `https://mta-sts.utbildningsintyg.se/.well-known/mta-sts.txt`, 404 för andra vägar på MTA-STS-domänen, korrekt HTTPS, säkerhetsheaders, inloggning, filuppladdningar och e-postutskick. Kontrollera också databasbackup.
 6. **Städa först efter godkänd verifiering:** frigör gamla 80/443-bindningar och tidigare Traefik-filer när återställningsmöjlighet inte längre behövs. Återuppta uppdateringsjobb sist.
 
@@ -118,14 +166,97 @@ Om annan programvara på värden tidigare har använt `127.0.0.1:1543` måste de
 
 ## Backup
 
-Lokal återkommande backup sköts av `postgres_backup`.
+`postgres_backup` kör `pg_dump` med PostgreSQL 16 och sparar komprimerad SQL i
+`jk-utbildnings-intyg_pgdata_backups`. Standardintervallet är 86 400 sekunder
+efter avslutad körning (`BACKUP_INTERVAL_SECONDS`). Efter en lyckad körning
+rensas kopior vars ålder i hela dygn överstiger `BACKUP_RETENTION_DAYS`
+(standard 7). Bevaka den senaste filens ålder, fel i jobbets logg och ledigt
+utrymme. En lokal volym skyddar inte mot förlust av Docker-värden.
 
-Tidigare dokumentation för separat molnsynk är legacy och gäller inte längre för nuvarande `docker-compose.yml`.
-Om molnsynk behövs måste den sättas upp utanför den här Compose-konfigurationen.
+Pausa skrivningar och invänta pågående jobb. Ta en extra kopia före migrering.
+Kör från projektroten med samma Compose-projekt som den aktiva databasen.
+
+```bash
+docker compose run --rm --no-deps postgres_backup bash /scripts/postgres_backup.sh --once
+```
+
+Kräv returkod 0. Den nya versionen publicerar `backup-<UTC>.sql.gz` först efter
+lyckad dump och gzip-kontroll. Kopiera filen med det exakta namnet från loggen
+via den ordinarie backupcontainern till en skyddad katalog utanför projektet.
+Ange namnet i `filnamn` och katalogen i `katalog`.
+
+```bash
+umask 077
+docker compose cp "postgres_backup:/backups/${filnamn:?}" "${katalog:?}/$filnamn"
+gzip -t -- "$katalog/$filnamn"
+```
+
+Förvara även en krypterad kopia på en annan värd. Säkra `.env`,
+integrationsnycklar och uppgifter för att återskapa databasroller separat.
+Kontrollera att det går att läsa tillbaka kopian från den andra värden.
+
+### Provåterställning och databasbyte
+
+Använd en **ny tom databas i en isolerad testcontainer** utan koppling till
+drift, aktiva jobb eller SMTP. Skapa nödvändiga ägarroller i förväg.
+Använd uppdaterad `postgres:16` med `psql` på samma eller senare patchnivå
+som `pg_dump`. Äldre klienter kan sakna stöd för kommandon i SQL-filen.
+Ange sökvägen till den återlästa filen i `backup` och ange testcontainern,
+dess användare och testdatabas uttryckligen. Kör i Bash.
+
+```bash
+set -euo pipefail
+gzip -t -- "${backup:?}"
+gzip -dc -- "$backup" | docker exec -i "${testcontainer:?}" \
+  psql -X -v ON_ERROR_STOP=1 --single-transaction -U "${testuser:?}" -d "${testdb:?}"
+```
+
+Jämför `schema_migrations`, antal rader i `users`, `companies` och `user_pdfs`
+samt `sum(octet_length(content))` i `user_pdfs` mot källan. Provöppna äldre
+intyg och verifiera konton, företagskopplingar och fakturaunderlag i den
+isolerade miljön. Testa migrering till 0038 med den avsedda appversionen.
+
+Vid skarpt återställningsbehov, håll skrivningar och jobb pausade, säkra
+även den aktuella databasen och stäm av ändringar sedan kopian togs.
+Återställ till en separat tom databas med en egen volym och kontrollera den
+mot vald appversion. Växla app, jobb och backup till samma verifierade databas
+först när nytillkomna data och redan genomförda utskick har hanterats.
+Behåll ursprungsvolymen tills återställningen är godkänd.
+
+## Återgång till tidigare appbild
+
+Vid byggfel kör den tidigare versionen vidare. Vid fel efter tjänstebyte,
+håll trafik, importer och cron pausade. Kontrollera att databasen är igång
+och att den tidigare appversionen fungerar med aktuellt schema och befintliga
+konton. Följ [adminpanelens råd om gamla länkar och utskick](ADMIN_PANEL.md#införande-och-återställning).
+Om schemat är inkompatibelt måste databasen först återställas kontrollerat.
+
+Ange det sparade bild-ID:t från uppdateraren (64 hextecken) i `bild_id`.
+Lägg till `--integration` på integrationsservern.
+
+```bash
+python scripts/update_app.py --rollback "${bild_id:?}"
+```
+
+Skriptet kontrollerar bildens ID, stoppar integrationsprocesserna och
+startar bara appen med den sparade bilden och nuvarande Compose-inställningar.
+Det väntar på appens hälsokontroll. Ingen databasåterställning eller
+nedgradering av schema ingår. Git och cron ändras inte.
+En senare vanlig Compose-start kan byta ut bilden igen. Återställ därför
+även rätt Git-revision och matchande tjänstebilder innan du återupptar
+automatisk drift. Om ingen bild sparades måste föregående revision byggas
+om. Kontrollera inloggning och intyg innan du släpper på trafik. Återuppta
+jobb först när deras version och leveranshistorik har kontrollerats.
 
 ## Hälsokontroll och aviseringar
 
-Applikationen exponerar fortsatt `GET /health` för extern monitorering.
+`GET /health` svarar när webbprocessen är igång. Den inbyggda övervakningen i
+`entrypoint.sh` använder den adressen så att ett databasfel inte orsakar en omstartsloop.
+
+Docker kontrollerar `GET /ready` med en startperiod på 60 sekunder. Använd samma
+adress före trafikpåsläpp. HTTP 200 betyder att appen kan läsa den senaste
+migreringsposten. Vid HTTP 503 ska du kontrollera databasanslutningen och
+migreringsloggen innan trafiken släpps på.
 
 Inbyggd serverövervakning, interna smoke-tester och nattlig antivirusskanning ingår inte längre i Compose-stacken.
 Kritiska appnotifieringar använder `ADMIN_EMAIL` via applikationens ordinarie notifieringsflöde.
@@ -146,7 +277,7 @@ Uppdateringssekvens:
 python scripts/update_app.py
 ```
 
-Skriptet kör `git pull --ff-only` före systemuppgraderingen. Om grenarna har
+Skriptet kör normalt `git pull --ff-only` före systemuppgraderingen. Om grenarna har
 gått isär avbryts uppdateringen innan några containrar stoppas. Kör
 `git status -sb` och kontrollera lokala ändringar och egna commits innan du
 synkroniserar grenen manuellt.
@@ -178,17 +309,22 @@ varje gång för att återanvända webbläsaren.
   Det påverkar inte appens devläge.
 
 Om förberedelserna eller testerna misslyckas avbryts uppdateringen före
-omstart. Utan `DEV_MODE=true` körs det vanliga teststeget utan att starta
-en testcontainer eller installera webbläsaren.
+omstart. Vid `DEV_MODE=false` förbereds varken den tillfälliga testdatabasen
+eller webbläsaren. PostgreSQL- och webbläsartester kan därför hoppas över.
+Kontrollera att dessa tester har passerat för rätt revision i separat testmiljö.
 
 ### Efter testkörningen
 
-I slutet av uppdateringen rensar skriptet stoppade containrar med samma
-Compose-projektnamn som används för `docker-compose.yml`. Använd samma
-`COMPOSE_PROJECT_NAME` vid uppdatering som när stacken startades, om du
-anger ett eget projektnamn.
+Skriptet identifierar befintliga integrationscontainrar i samma Compose-projekt.
+Använd `--integration` om de ännu inte skapats. Skriptet sparar en tagg för
+den körande appbilden och bygger app och påminnelsejobb innan tjänster byts.
+Vid byggfel fortsätter den gamla stacken att köra.
 
-I produktion på Linux-servrar där `crontab` finns installerat säkerställer skriptet också att månadsjobbet för `expiry_reminder` finns inlagt en gång, utan dubbletter.
+När bygget är klart stoppas integrationsprocesserna. Skriptet inväntar
+Compose-hälsokontrollerna för app och databas före API:t och startar
+aktiveringsjobbet sist. Kontrollera även jobbets logg eftersom det saknar egen
+hälsokontroll. Skriptet uppdaterar cron på Linux om `crontab` finns och
+rensar sedan stoppade containrar i samma Compose-projekt. Datavolymer bevaras.
 
 ## Debugläge med Docker
 

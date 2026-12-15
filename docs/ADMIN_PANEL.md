@@ -37,7 +37,24 @@ använder sina befintliga gränssnitt.
 
 Använd de aktuella arbetsvyerna för ansökningsbeslut, intygsändringar,
 kontoåtgärder och företagskopplingar. De ersatta skrivvägarna svarar med
-HTTP 410 och hänvisar till arbetsvyn.
+HTTP 410 och hänvisar till arbetsvyn. Generella skrivningar i de avancerade
+tabellvyerna svarar med HTTP 405. Stoppa automatiska återförsök och flytta
+arbetet till rätt vy innan uppgraderingen.
+
+| Tidigare åtgärd | Arbetsvy |
+|---|---|
+| Besluta om en ansökan | Ansökningar |
+| Ladda upp, ändra eller ta bort intyg | Intyg |
+| Ändra konto eller skapa lösenordslänk | Konton |
+| Följ upp återställningsmejl | Utskick |
+| Hantera företagsinloggningar och kopplingar | Företag |
+
+Kontrollera även externa klienter som använder den gamla publika
+intygskontrollen eller administratörens verifierings-API. Båda ger HTTP 410
+och saknar direkt ersättning. Fastställ ett nytt arbetssätt med berörda
+klientägare före bytet. Planera för att både privatpersoner och
+företagsanvändare kan behöva logga in på nytt. Prova åtkomst till ett
+befintligt intyg med båda kontotyperna efter uppgraderingen.
 
 ## Standardkonton med intyg
 
@@ -104,14 +121,16 @@ Varje Gunicorn-process i produktionsbilden använder en egen PostgreSQL-pool.
 
 ## Införande och återställning
 
-1. Verifiera aktuell PostgreSQL-backup och anteckna den körande Git-revisionen.
+1. Följ [ordningen för första uppdateringen](DEPLOYMENT.md#första-uppdateringen-från-tidigare-main).
+   Verifiera aktuell PostgreSQL-backup och anteckna den körande Git-revisionen.
 2. Låt pågående körningar av det schemalagda påminnelsejobbet och jobbet för
    interna aktiveringsmejl slutföras och pausa nya körningar. Uppdatera appen
    och jobben tillsammans i befintligt Compose-projekt. Behåll datavolymer,
    normala proxyvägar och driftens övriga inställningar. Låt `DEV_MODE` vara avstängt.
 3. Databasen migreras vid uppstart. Logga in med det befintliga
    administratörskontot, registrera återställningsadressen och prova en extra
-   administratör innan bootstrapuppgifter tas bort.
+   administratör innan bootstrapuppgifter tas bort. Kontrollera att
+   `schema_migrations` innehåller alla versioner till och med 0038.
 4. Prova kontostatus, ansökningsbeslut, en intygsuppladdning, en
    påminnelseförhandsgranskning och ett kontrollerat utskick. Kontrollera
    det ordinarie backupjobbet separat. Starta sedan de schemalagda jobben
@@ -139,6 +158,9 @@ säker intygskoppling ligger kvar i den äldre historiken. Migration 0032
 skyddar uppladdningskvitton i SQLite när ett intyg raderas. I PostgreSQL
 bryter den befintliga främmande nyckeln länken från kvittot vid radering.
 
+Migration 0033 lagrar administratörers förslag till företagskopplingar.
+Migration 0034 lagrar ärenden för byte av e-postadress.
+
 Migration 0035 skapar två tabeller för översikten. Räkningen börjar när
 den nya versionen tas i bruk. `daily_visitors` innehåller datum och antal
 webbläsarsessioner som har besökt publika sidor. Appen markerar dagens
@@ -165,7 +187,22 @@ manuella utskick och schemalagda utskick använder den sparade framförhållning
 även efter omstart eller uppdatering. Innan första sparningen gäller
 `CERTIFICATE_EXPIRY_REMINDER_MONTHS` med sex månader som standard.
 
-Vid återgång till äldre kod behöver appen och utskicksjobben hanteras
+Migration 0038 lägger till `company_email_lookups`. Förbered gärna uppslagen
+innan trafik släpps på, med samma databas och hashinställningar som appen.
+Kör `python -m scripts.prepare_company_email_lookups` från projektroten eller
+i appcontainern med följande kommando.
+
+```bash
+docker compose exec app python -m scripts.prepare_company_email_lookups
+```
+
+Kommandot behandlar 100 rader åt gången och kan köras om efter avbrott.
+Det beräknar saknade eller ändrade uppslag för företagsinloggningar med
+läsbar adress. Adresser lagras inte i klartext i uppslagstabellen. Första
+körningen kan ta tid. Utan förberäkningen görs beräkningen vid behov.
+
+Vid [återgång till äldre kod](DEPLOYMENT.md#återgång-till-tidigare-appbild)
+behöver appen och utskicksjobben hanteras
 tillsammans. En gammal revision använder sin tidigare inloggningsmodell
 och behöver de tidigare bootstrapuppgifterna. Den kan även godta äldre
 aktiveringslänkar som har spärrats genom en adressrättning. Håll då den
@@ -176,7 +213,7 @@ den tidigare historiktabellen. Om databasåterställning behövs används en
 kontrollerad backup med plan för verksamhetsdata som har tillkommit sedan
 backupen skapades.
 
-Personer med aktiva företagssessioner behöver logga in igen efter införandet.
+Personer med aktiva privat- eller företagssessioner behöver logga in igen efter införandet.
 Inloggningen knyts då till kontots aktuella lösenordsversion. Ett redan öppet
 kundformulär för att godkänna en företagskoppling behöver också öppnas igen.
 Godkännandet bekräftar den organisation och inloggning som visas i formuläret. Ett borttaget företagskonto förlorar åtkomst även om

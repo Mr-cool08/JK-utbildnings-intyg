@@ -63,6 +63,14 @@ class ReminderJobResult:
     def had_failures(self) -> bool:
         return bool(self.failed_emails or self.uncertain_emails or self.exhausted_recipients)
 
+    @property
+    def partial(self) -> bool:
+        return bool(
+            self.had_failures or self.unresolved_private_recipients
+            or self.unresolved_supervisor_recipients or self.skipped_concurrent
+            or self.suppressed_emails or self.skipped_changed
+        )
+
 
 @dataclass(frozen=True)
 class ReminderPreviewCertificate:
@@ -1527,13 +1535,8 @@ def run_expiry_reminder_job(
             finish_expiry_reminder_run(run_id, status="failed", result={"error_codes": [error_code]})
         raise
 
-    partial = (
-        result.had_failures or result.unresolved_private_recipients
-        or result.unresolved_supervisor_recipients or result.skipped_concurrent
-        or result.suppressed_emails or result.skipped_changed
-    )
     finish_expiry_reminder_run(
-        run_id, status="partial" if partial else "complete",
+        run_id, status="partial" if result.partial else "complete",
         result=asdict(result),
     )
     logger.info(
@@ -1555,7 +1558,12 @@ def main() -> int:
     except ReminderConfigurationError as exc:
         logger.error("Ogiltig konfiguration för utgångspåminnelser: %s", str(exc))
         return 1
-    return 1 if result.had_failures else 0
+    if result.partial:
+        logger.warning(
+            "Ofullständig påminnelsekörning. Kontrollera körhistoriken före nytt försök."
+        )
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

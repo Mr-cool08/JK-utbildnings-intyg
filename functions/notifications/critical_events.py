@@ -253,6 +253,19 @@ def send_unified_notification(
         error_message=error_message,
     )
 
+    if notification_type == "compose":
+        # Kommandot avslutas direkt efter utskicket. Bifoga inga driftloggar.
+        if email_service.should_disable_email_sending():
+            return
+        for recipient in recipients:
+            try:
+                email_service.send_email(recipient, title, html_body)
+            except Exception as exc:
+                _EMAIL_FAILURE_LOGGER.error(
+                    "Compose-aviseringen misslyckades (%s).", type(exc).__name__,
+                )
+        return
+
     if _should_send_email_inline():
         _send_email_async(recipients, title, html_body)
         return

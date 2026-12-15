@@ -2,18 +2,25 @@
 from __future__ import annotations
 
 import secrets
-from collections.abc import Callable, Mapping, Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from hashlib import sha256
+from threading import Lock
 from typing import Any, Dict, List, NamedTuple, Optional
 
 from sqlalchemy import (
-    LargeBinary, Table, and_, cast, delete, func, insert, or_, select, union, update,
+    Column, ForeignKey, Integer, LargeBinary, MetaData, Select, String, Table,
+    and_, cast, delete, func, insert, or_, select, union, update,
 )
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Result, Row
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql import ColumnElement
 
+from functions import hashing
 from functions.database import (
     admin_company_link_proposals_table,
     companies_table,
@@ -194,6 +201,111 @@ def company_login_dependencies(
     return CompanyLoginDependencies(connection_count, request_count, reset_count, active_reset_count)
 
 
+company_email_lookups_table = Table(
+    "company_email_lookups",
+    MetaData(),
+    Column(
+        "membership_id", Integer, ForeignKey(company_users_table.c.id, ondelete="CASCADE"),
+        primary_key=True, autoincrement=False,
+    ),
+    Column("lookup_key", String(64), nullable=False),
+    Column("email_hash", String(64), nullable=False),
+)
+_email_hashes: OrderedDict[str, str] = OrderedDict()
+_email_hash_lock = Lock()
+
+
+def migrate_company_email_lookups(conn: Connection) -> None:
+    company_email_lookups_table.create(conn, checkfirst=True)
+    if conn.dialect.name == "sqlite":
+        # SQLite-anslutningar kan ha foreign_keys avstängt.
+        conn.exec_driver_sql(
+            "CREATE TRIGGER IF NOT EXISTS trg_company_email_lookups_delete "
+            "AFTER DELETE ON company_users BEGIN "
+            "DELETE FROM company_email_lookups WHERE membership_id = OLD.id; END"
+        )
+
+
+def _email_lookup_key(address: str) -> str:
+    values = (hashing.SALT, hashing._pbkdf2_iterations(), address)
+    return sha256(repr(values).encode()).hexdigest()
+
+
+def _company_email_hash(address: str, key: str) -> str:
+    # Nya och ändrade adresser kan användas direkt, även före nästa förberäkning.
+    with _email_hash_lock:
+        if key in _email_hashes:
+            _email_hashes.move_to_end(key)
+            return _email_hashes[key]
+    digest = hashing.hash_value(address)
+    with _email_hash_lock:
+        _email_hashes[key] = digest
+        if len(_email_hashes) > 32_768:
+            _email_hashes.popitem(last=False)
+    return digest
+
+
+def _with_email_lookups(query: Select) -> Select:
+    cache = company_email_lookups_table
+    return query.add_columns(cache.c.lookup_key, cache.c.email_hash).outerjoin(
+        cache, cache.c.membership_id == company_users_table.c.id,
+    )
+
+
+def company_email_hash_pairs(conn: Connection, query: Select) -> Iterator[tuple[str, str]]:
+    with conn.execute(_with_email_lookups(query).execution_options(yield_per=100)) as rows:
+        for value, stored_key, stored_hash in rows:
+            try:
+                address = normalize_email(value)
+            except ValueError:
+                continue
+            key = _email_lookup_key(address)
+            digest = stored_hash if stored_key == key else _company_email_hash(address, key)
+            yield address, digest
+
+
+def prepare_company_email_lookups() -> int:
+    members = company_users_table.c
+    cache = company_email_lookups_table
+    query = _with_email_lookups(
+        select(members.id, members.email)
+        .where(members.role == "foretagskonto", members.email.contains("@"))
+        .order_by(members.id)
+    )
+    engine = get_engine()
+    dialect_insert = postgresql_insert if engine.dialect.name == "postgresql" else sqlite_insert
+    statement = dialect_insert(cache)
+    upsert = statement.on_conflict_do_update(
+        index_elements=[cache.c.membership_id],
+        set_={"lookup_key": statement.excluded.lookup_key, "email_hash": statement.excluded.email_hash},
+    )
+    total = 0
+    after = None
+    while True:
+        batch = query if after is None else query.where(members.id > after)
+        with engine.connect() as conn:
+            rows = conn.execute(batch.limit(100)).all()
+        if not rows:
+            return total
+        after = rows[-1].id
+        values = []
+        for row in rows:
+            try:
+                address = normalize_email(row.email)
+            except ValueError:
+                continue
+            key = _email_lookup_key(address)
+            if row.lookup_key != key:
+                values.append({
+                    "membership_id": row.id, "lookup_key": key,
+                    "email_hash": _company_email_hash(address, key),
+                })
+        if values:
+            with engine.begin() as conn:
+                conn.execute(upsert, values)
+            total += len(values)
+
+
 def find_company_login_addresses(
     conn: Connection, unresolved: set[str]
 ) -> dict[str, str]:
@@ -202,27 +314,19 @@ def find_company_login_addresses(
         return {}
 
     account = company_users_table.c
-    normalized_email = func.lower(func.trim(account.email))
     candidates = (
-        select(normalized_email)
+        select(account.email)
         .select_from(
             company_users_table.join(companies_table, companies_table.c.id == account.company_id)
         )
         .where(account.role == "foretagskonto", account.email.contains("@"))
-        .distinct()
-        .execution_options(yield_per=100)
     )
     addresses = {}
-    with conn.execute(candidates) as rows:
-        for candidate in rows.scalars():
-            try:
-                address, hashed = email_lookup_values(candidate)
-            except ValueError:
-                continue
-            if hashed in unresolved:
-                addresses[hashed] = address
-                if len(addresses) == len(unresolved):
-                    break
+    for address, hashed in company_email_hash_pairs(conn, candidates):
+        if hashed in unresolved:
+            addresses[hashed] = address
+            if len(addresses) == len(unresolved):
+                break
     return addresses
 
 
@@ -779,6 +883,7 @@ def list_supervisor_connections(
                 )
             )
             .where(supervisor_connections_table.c.supervisor_email.in_(email_values))
+            .distinct()
             .order_by(users_table.c.username.asc())
         )
         if orgnr is not None:

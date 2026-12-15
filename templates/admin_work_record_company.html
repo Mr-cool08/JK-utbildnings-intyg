@@ -35,7 +35,7 @@
             <input type="hidden" name="version" value="{{ values.get('version') }}">
             {{ field('name__company', 'Företagsnamn', values.get('name'), required=true, maximum=200, invalid=error_field == 'name') }}
             {{ field('invoice_contact', 'Fakturakontakt', values.get('invoice_contact'), maximum=500, invalid=error_field == 'invoice_contact') }}
-            {{ field('invoice_address', 'Fakturaadress', values.get('invoice_address'), type='textarea', maximum=500, invalid=error_field == 'invoice_address') }}
+            {{ field('invoice_address', 'Fakturaadress', values.get('invoice_address'), type='textarea', maximum=1000, invalid=error_field == 'invoice_address') }}
             {{ field('invoice_reference', 'Fakturareferens', values.get('invoice_reference'), maximum=500, invalid=error_field == 'invoice_reference') }}
             <button type="submit" class="button">Spara företagsuppgifter</button>
         </form>
@@ -46,7 +46,7 @@
     <h2 id="company-logins-heading">Företagsinloggningar</h2>
     {% set portal_login = item.logins|selectattr('portal_selected')|first %}
     {% if item.logins %}
-    <p>Öppna inloggningen nedan och välj <strong>Spara inloggningsuppgifter</strong> efter att du har ändrat kontaktpersonen eller e-postadressen.</p>
+    <p>Välj <strong>Spara namn</strong> för att ändra kontaktperson eller <strong>Starta e-postbyte</strong> för att byta adress.</p>
     {% if item.logins|length > 1 %}
     <p>Företagsportalen använder en inloggning per organisationsnummer. De äldre inloggningarna visas var för sig för granskning och rättning.</p>
     {% endif %}

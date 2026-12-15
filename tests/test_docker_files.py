@@ -100,6 +100,15 @@ def test_dockerfile_exposes_port_and_runs_entrypoint():
     assert 'CMD ["./entrypoint.sh"]' in dockerfile
 
 
+def test_docker_waits_for_readiness_but_watchdog_checks_liveness():
+    dockerfile = _read(ROOT / "Dockerfile")
+    watchdog = _read(ROOT / "entrypoint.sh")
+    assert "--start-period=60s" in dockerfile
+    assert "http://127.0.0.1:${APP_PORT:-${HTTP_PORT}}/ready" in dockerfile
+    assert "http://127.0.0.1:${APP_PORT}/health" in watchdog
+    assert "/ready" not in watchdog
+
+
 def test_compose_avoids_host_volumes():
     compose = _read(ROOT / "docker-compose.yml")
     app_service_match = re.search(
@@ -183,6 +192,7 @@ def test_compose_runs_postgres_backup_script_with_bash():
 def test_compose_has_expiry_reminder_service_that_only_runs_script():
     compose = _read(ROOT / "docker-compose.yml")
     expiry_service = _extract_service_block(compose, "expiry_reminder")
+    assert 'profiles: ["jobs"]' in expiry_service
     assert 'command: ["python", "-m", "scripts.send_expiry_reminders"]' in expiry_service
     assert "ports:" not in expiry_service
     assert "expose:" not in expiry_service

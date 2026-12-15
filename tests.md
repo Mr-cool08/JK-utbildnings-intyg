@@ -13,8 +13,8 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 
 ## Nuvarande omfattning
 
-- Totalt antal tester: **1691**
-- Antal testfiler: **99**
+- Totalt antal tester: **1758**
+- Antal testfiler: **100**
 - Testerna täcker publika flöden, adminpanel, användardashboard, företagskonton, PDF-hantering, PDF-skanning, loggning, säkerhet, Docker, statussida, prestanda och drift.
 
 ## Praktiska noter
@@ -25,6 +25,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - `pytest.ini` och `tests/conftest.py` placerar temporära testfiler under `.pytest_tmp/`.
 - Vissa Docker-relaterade tester hoppar över automatiskt om Docker inte finns tillgängligt i miljön.
 - Flera tester är stora regressionspaket för admin- och dashboardflöden. Räkna med att hela sviten kan ta tid att köra.
+- Kör också `bash tests/test_postgres_backup.sh` för att kontrollera att en avbruten dump inte publiceras. Detta prov ingår i Docker-arbetsflödet och räknas separat från pytest.
 
 ## Testfiler och antal tester
 
@@ -47,7 +48,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - `tests/test_admin_work_application_service.py` - 40 tester
 - `tests/test_admin_work_certificates.py` - 13 tester
 - `tests/test_admin_work_company_login_email_change.py` - 32 tester
-- `tests/test_admin_work_company_service.py` - 132 tester
+- `tests/test_admin_work_company_service.py` - 140 tester
 - `tests/test_admin_work_deletion_notice.py` - 17 tester
 - `tests/test_admin_work_legacy_company_history.py` - 2 tester
 - `tests/test_admin_work_legacy_company_logins.py` - 33 tester
@@ -71,22 +72,23 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - `tests/test_critical_events.py` - 19 tester
 - `tests/test_custom_404.py` - 7 tester
 - `tests/test_dashboard.py` - 6 tester
-- `tests/test_database_logic.py` - 40 tester
+- `tests/test_database_logic.py` - 43 tester
 - `tests/test_debug_copy_ui.py` - 2 tester
 - `tests/test_debug_data.py` - 8 tester
 - `tests/test_debug_environment.py` - 12 tester
-- `tests/test_docker_files.py` - 27 tester
+- `tests/test_dev_browser.py` - 15 tester
+- `tests/test_docker_files.py` - 28 tester
 - `tests/test_e2e_flows.py` - 11 tester
 - `tests/test_email_env.py` - 11 tester
 - `tests/test_email_templates.py` - 10 tester
 - `tests/test_error_notifications.py` - 1 test
-- `tests/test_expiry_reminders.py` - 19 tester
+- `tests/test_expiry_reminders.py` - 29 tester
 - `tests/test_functions_additional.py` - 17 tester
 - `tests/test_functions_extra.py` - 14 tester
 - `tests/test_functions_more.py` - 7 tester
 - `tests/test_functions_text_utils.py` - 2 tester
 - `tests/test_hash_value_deterministic.py` - 200 tester
-- `tests/test_health.py` - 1 test
+- `tests/test_health.py` - 4 tester
 - `tests/test_internal_activation.py` - 33 tester
 - `tests/test_internal_api.py` - 35 tester
 - `tests/test_legacy_company_email_compatibility.py` - 3 tester
@@ -96,7 +98,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - `tests/test_logging_utils_additional.py` - 24 tester
 - `tests/test_login.py` - 6 tester
 - `tests/test_logout.py` - 2 tester
-- `tests/test_manage_compose.py` - 26 tester
+- `tests/test_manage_compose.py` - 28 tester
 - `tests/test_normalize_personnummer.py` - 2 tester
 - `tests/test_organization_link_decision_locking.py` - 23 tester
 - `tests/test_orgnr_validator.py` - 4 tester
@@ -117,11 +119,11 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - `tests/test_sitemap.py` - 4 tester
 - `tests/test_sql_injection_protection.py` - 1 test
 - `tests/test_supervisor_connection_revocation.py` - 15 tester
-- `tests/test_supervisor_features.py` - 45 tester
+- `tests/test_supervisor_features.py` - 46 tester
 - `tests/test_supervisor_link_request_serialization.py` - 5 tester
 - `tests/test_supervisor_password_reset_atomic.py` - 8 tester
 - `tests/test_ui_rendering.py` - 27 tester
-- `tests/test_update_app.py` - 24 tester
+- `tests/test_update_app.py` - 48 tester
 - `tests/test_user_create.py` - 1 test
 - `tests/test_user_management.py` - 2 tester
 - `tests/test_user_queries.py` - 2 tester

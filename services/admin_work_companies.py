@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-from collections import Counter, OrderedDict, defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from hashlib import sha256
 from hmac import compare_digest
 from itertools import groupby, takewhile
-from threading import Lock
 from typing import Any
 
 from functions.admin_csv import csv_line
@@ -36,7 +34,6 @@ from sqlalchemy.engine import Connection, Row
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql import ColumnElement
 
-from functions import hashing
 from functions.admin import log_admin_action
 from functions.outbound_mail import sqlite_company_application_mail_running
 from functions.database import (
@@ -64,6 +61,7 @@ from functions.supervisors import (
     _person_link_references,
     _portal_owner_for_link_reference,
     company_credential_rows,
+    company_email_hash_pairs,
     company_email_reference_matches,
     company_login_dependencies,
     company_portal_membership_references,
@@ -99,10 +97,10 @@ _INVOICE_FIELDS = {
     "invoice_reference": "Fakturareferens",
 }
 LINK_REASON_MAX_LENGTH = 500
+_WHITESPACE = " \t\n\v\f\r\x1c\x1d\x1e\x1f\x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000" + "".join(
+    chr(code) for code in range(0x2000, 0x200B)
+)
 _BATCH = 50
-_STATUS_HASH_LIMIT = 32_768
-_status_hashes: OrderedDict[bytes, str] = OrderedDict()
-_status_hash_lock = Lock()
 _LINK_APPROVED = "Godkände kopplingsförfrågan"
 _LINK_REJECTED = "Avslog kopplingsförfrågan"
 _PROPOSAL_PENDING = "Begärde privatkontots godkännande"
@@ -174,7 +172,9 @@ def _company_values(data: Mapping[str, str]) -> dict[str, str]:
     return {
         "name": _field(data, "name", "Företagsnamn", length=200),
         **{
-            key: _field(data, key, label, length=500, required=False)
+            key: _field(
+                data, key, label, length=1000 if key == "invoice_address" else 500, required=False
+            )
             for key, label in _INVOICE_FIELDS.items()
         },
     }
@@ -248,23 +248,6 @@ def _accounts(
     return groups[0], groups[1]
 
 
-def _status_email_hash(address: str) -> str:
-    # Spara bara beräkningen, aldrig klartexten eller kontots status. En lång
-    # resultatlista kan annars tränga ut sin egen början ur den vanliga cachen.
-    inputs = (hashing.SALT, hashing._pbkdf2_iterations(), address)
-    key = sha256(repr(inputs).encode()).digest()
-    with _status_hash_lock:
-        if key in _status_hashes:
-            _status_hashes.move_to_end(key)
-            return _status_hashes[key]
-    digest = hashing.hash_value(address)
-    with _status_hash_lock:
-        _status_hashes[key] = digest
-        if len(_status_hashes) > _STATUS_HASH_LIMIT:
-            _status_hashes.popitem(last=False)
-    return digest
-
-
 def _status_aliases(conn: Connection, query: Select) -> dict[str, str]:
     # Endast en lagrad hash i någon av kontotabellerna kan ge en extra träff.
     active = supervisors_table.c.email
@@ -289,21 +272,14 @@ def _status_aliases(conn: Connection, query: Select) -> dict[str, str]:
             members.email.contains("@"),
         )
         .order_by(direct, members.id)
-        .execution_options(yield_per=_BATCH)
     )
     aliases = {}
-    with conn.execute(candidates) as rows:
-        for value in rows.scalars():
-            try:
-                address = normalize_email_reference(value)
-            except ValueError:
-                continue
-            digest = _status_email_hash(address)
-            if digest in unresolved:
-                aliases[address] = digest
-                unresolved.remove(digest)
-                if not unresolved:
-                    break
+    for address, digest in company_email_hash_pairs(conn, candidates):
+        if digest in unresolved:
+            aliases[address] = digest
+            unresolved.remove(digest)
+            if not unresolved:
+                break
     return aliases
 
 
@@ -2198,6 +2174,12 @@ def delete_company(company_id: int, *, actor: int, version: str) -> None:
         _delete_login_data(conn, _logins(conn, (company_id,))[company_id])
         requests = organization_link_requests_table
         conn.execute(delete(requests).where(requests.c.orgnr_normalized == row.orgnr))
+        # Äldre medlemsrader ska behållas, men får inte peka på ett återanvänt företags-ID.
+        conn.execute(
+            update(company_users_table)
+            .where(company_users_table.c.company_id == company_id)
+            .values(company_id=None)
+        )
         delete_company_notes(conn, company_id)
         proposals = admin_company_link_proposals_table
         conn.execute(delete(proposals).where(or_(
@@ -2227,7 +2209,7 @@ def _billing_query(q: str, missing_only: bool, sort: str):
         query = query.where(
             or_(
                 *(
-                    func.trim(func.coalesce(companies_table.c[field], "")) == ""
+                    func.trim(func.coalesce(companies_table.c[field], ""), _WHITESPACE) == ""
                     for field in _INVOICE_FIELDS
                 )
             )
@@ -2266,14 +2248,12 @@ def _billing_aliases(conn: Connection) -> dict[str, tuple[str, ...]]:
         candidates = select(members.email).where(
             members.role == "foretagskonto", members.email.contains("@")
         )
-        with conn.execute(candidates.execution_options(yield_per=100)) as rows:
-            for address in rows.scalars():
-                refs = _available_references(address)
-                if len(refs) == 2 and refs[1] in unresolved:
-                    aliases[refs[0]] = aliases[refs[1]] = refs
-                    unresolved.remove(refs[1])
-                    if not unresolved:
-                        break
+        for address, digest in company_email_hash_pairs(conn, candidates):
+            if digest in unresolved:
+                aliases[address] = aliases[digest] = (address, digest)
+                unresolved.remove(digest)
+                if not unresolved:
+                    break
         for reference in unresolved:
             aliases[reference] = (reference,)
     return aliases
@@ -2367,6 +2347,24 @@ def get_billing_people(
         return [dict(row) for row in rows], _count(conn, select(participants.c.order_id))
 
 
+def _billing_snapshot(query: Select, sort: str) -> Iterator[dict[str, Any]]:
+    with get_engine().connect() as conn:
+        if conn.dialect.name == "postgresql":
+            conn = conn.execution_options(isolation_level="REPEATABLE READ")
+        else:
+            # sqlite3 börjar annars inte en lästransaktion vid första SELECT.
+            conn.exec_driver_sql("BEGIN")
+        aliases = _billing_aliases(conn)
+        boundary = None
+        while True:
+            batch = _after_position(query, sort, boundary)
+            rows = conn.execute(batch.limit(_BATCH)).all()
+            yield from _billing_rows(conn, rows, aliases=aliases)
+            if len(rows) < _BATCH:
+                break
+            boundary = rows[-1].csv_position, rows[-1].id
+
+
 def billing_csv(*, q: str = "", missing_only: bool = False, sort: str = "name") -> Iterator[str]:
     date = datetime.now(timezone.utc).isoformat(timespec="seconds")
     yield "\ufeff" + csv_line(
@@ -2383,31 +2381,19 @@ def billing_csv(*, q: str = "", missing_only: bool = False, sort: str = "name") 
     )
     sort_field, _ = _company_sort(sort)
     query = _billing_query(q, missing_only, sort).add_columns(sort_field.label("csv_position"))
-    boundary = None
-    aliases = None
-    while True:
-        batch = _after_position(query, sort, boundary)
-        with get_engine().connect() as conn:
-            rows = conn.execute(batch.limit(_BATCH)).all()
-            if aliases is None:
-                aliases = _billing_aliases(conn)
-            result = _billing_rows(conn, rows, aliases=aliases)
-        for company in result:
-            yield csv_line(
-                (
-                    company["name"],
-                    company["orgnr"],
-                    company["invoice_contact"],
-                    company["invoice_address"],
-                    company["invoice_reference"],
-                    company["user_count"],
-                    ", ".join(company["billing_missing"]),
-                    date,
-                )
+    for company in _billing_snapshot(query, sort):
+        yield csv_line(
+            (
+                company["name"],
+                company["orgnr"],
+                company["invoice_contact"],
+                company["invoice_address"],
+                company["invoice_reference"],
+                company["user_count"],
+                ", ".join(company["billing_missing"]),
+                date,
             )
-        if len(rows) < _BATCH:
-            break
-        boundary = rows[-1].csv_position, rows[-1].id
+        )
 
 
 # Copyright (c) Liam Suorsa and Mika Suorsa

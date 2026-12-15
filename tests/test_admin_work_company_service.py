@@ -10,6 +10,7 @@ import pytest
 from sqlalchemy import event, select
 
 from admin_test_helpers import decide_admin_link_for_test
+from functions import hashing, supervisors
 from functions.applications import list_companies_for_invoicing
 from functions.database import (
     companies_table,
@@ -182,7 +183,7 @@ def test_company_status_hashes_only_unresolved_aliases_across_pages(empty_db, mo
         return hash_value(address)
 
     monkeypatch.setattr(companies, "_BATCH", 2)
-    monkeypatch.setattr(companies, "_status_hashes", OrderedDict())
+    monkeypatch.setattr(supervisors, "_email_hashes", OrderedDict())
     monkeypatch.setattr("functions.hashing.hash_value", count_hash)
 
     def assert_active_pages(expected):
@@ -1294,6 +1295,108 @@ def test_billing_export_keeps_existing_counts_and_quotes_cells(company_db):
 @pytest.fixture(params=["empty_db", "admin_postgres"], ids=["sqlite", "postgres"])
 def legacy_company_references_db(request):
     return request.getfixturevalue(request.param)
+
+
+def test_billing_export_keeps_snapshot_during_renames(legacy_company_references_db, monkeypatch):
+    engine = legacy_company_references_db
+    if engine.dialect.name == "sqlite":
+        with engine.connect() as conn:
+            conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+    first = _company(FIRST_ORG, "one@example.test", name="A")
+    second = _company(SECOND_ORG, "two@example.test", name="B")
+    monkeypatch.setattr(companies, "_BATCH", 1)
+    export = companies.billing_csv()
+    header = next(export).lstrip("\ufeff")
+    first_line = next(export)
+    with engine.begin() as writer:
+        for company_id, name in ((first, "Z"), (second, "0")):
+            writer.execute(
+                companies_table.update().where(companies_table.c.id == company_id).values(name=name)
+            )
+    rows = csv.DictReader([header, first_line, *export], delimiter=";")
+    assert [(row["Organisationsnummer"], row["Företagsnamn"]) for row in rows] == [
+        (FIRST_ORG, "A"), (SECOND_ORG, "B"),
+    ]
+    assert "Z;" in "".join(companies.billing_csv())
+
+
+def test_legacy_invoice_whitespace_and_long_address(legacy_company_references_db):
+    engine = legacy_company_references_db
+    company_id = _company(FIRST_ORG, "long@example.test")
+    address = "A" * 1000
+    with engine.begin() as conn:
+        conn.execute(companies_table.update().values(
+            invoice_reference="\t\u00a0\n", invoice_address=address,
+        ))
+        assert conn.scalar(companies.missing_billing_count_query()) == 1
+    rows, total = companies.list_billing(missing_only=True)
+    assert total == 1
+    assert rows[0]["billing_missing"] == ["Fakturareferens"]
+    companies.update_company(
+        company_id, {**rows[0], "invoice_reference": "Ny referens"},
+        actor=ACTOR, version=rows[0]["version"],
+    )
+    assert companies.get_company(company_id)["invoice_address"] == address
+    assert companies.list_billing(missing_only=True) == ([], 0)
+
+
+def test_company_deletion_detaches_legacy_standard_membership(legacy_company_references_db):
+    engine = legacy_company_references_db
+    company_id = _company(FIRST_ORG, "old@example.test")
+    assert supervisors.prepare_company_email_lookups() == 1
+    with engine.begin() as conn:
+        conn.execute(company_users_table.insert().values(
+            company_id=company_id, role="standard", name="Person", email="person@example.test",
+        ))
+    detail = companies.get_company(company_id)
+    companies.delete_company(company_id, actor=ACTOR, version=detail["version"])
+    with engine.connect() as conn:
+        assert conn.execute(select(supervisors.company_email_lookups_table)).first() is None
+        member = conn.execute(select(company_users_table)).one()
+        assert (member.company_id, member.role, member.email) == (None, "standard", "person@example.test")
+
+
+def test_prepared_email_lookups_avoid_cold_hash_scan(legacy_company_references_db, monkeypatch):
+    engine = legacy_company_references_db
+    address = "one@example.test"
+    first = _company(FIRST_ORG, address)
+    _company(SECOND_ORG, "two@example.test")
+    _, identity = _person(engine)
+    digest = hash_value(address)
+    unknown = hash_value("unknown@example.test")
+    with engine.begin() as conn:
+        supervisors.migrate_company_email_lookups(conn)
+        conn.execute(supervisor_connections_table.insert(), [
+            {"supervisor_email": value, "user_personnummer": identity}
+            for value in (digest, unknown)
+        ])
+        conn.execute(pending_supervisors_table.insert().values(name="Okänd", email=unknown))
+
+    assert supervisors.prepare_company_email_lookups() == 2
+    monkeypatch.setattr(supervisors, "_email_hashes", OrderedDict())
+    with monkeypatch.context() as patch:
+        def unexpected_hash(_address):
+            pytest.fail("Förberedda adresser ska inte behöva hashberäknas på nytt.")
+
+        patch.setattr(hashing, "hash_value", unexpected_hash)
+        assert supervisors.prepare_company_email_lookups() == 0
+        assert companies.list_companies(status="active")[1] == 2
+        with engine.connect() as conn:
+            assert companies.billing_counts(conn, (first,))[first]["user_count"] == 1
+            assert supervisors.find_company_login_addresses(conn, {digest, unknown}) == {
+                digest: address
+            }
+
+    with engine.begin() as conn:
+        conn.execute(company_users_table.update().where(
+            company_users_table.c.company_id == first,
+        ).values(email="new@example.test"))
+        assert supervisors.find_company_login_addresses(conn, {digest}) == {}
+    assert supervisors.prepare_company_email_lookups() == 1
+    monkeypatch.setattr(hashing, "SALT", "annat-testvärde")
+    assert supervisors.prepare_company_email_lookups() == 2
+    monkeypatch.setattr(hashing, "TEST_HASH_ITERATIONS", hashing.TEST_HASH_ITERATIONS + 1)
+    assert supervisors.prepare_company_email_lookups() == 2
 
 
 def _assert_billing_matches_companies(expected_people, *, sort="name"):

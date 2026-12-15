@@ -163,7 +163,7 @@ def test_create_database_retries_on_operational_error(monkeypatch):
             raise OperationalError("SELECT 1", {}, Exception("dns"))
 
     monkeypatch.setattr(database_module.metadata, "create_all", fake_create_all)
-    monkeypatch.setattr(database_module, "run_migrations", lambda _engine: None)
+    monkeypatch.setattr(database_module, "_apply_migrations", lambda _conn: None)
 
     class _FakeConn:
         dialect = sqlite.dialect()

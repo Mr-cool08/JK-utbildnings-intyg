@@ -6,8 +6,9 @@ import os
 import re
 import secrets
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import quote_plus
 from uuid import uuid4
 
@@ -1874,6 +1875,12 @@ def _migration_0037_expiry_reminder_settings(conn: Connection) -> None:
     reminder_settings_table.create(conn, checkfirst=True)
 
 
+def _migration_0038_company_email_lookups(conn: Connection) -> None:
+    from functions.supervisors import migrate_company_email_lookups
+
+    migrate_company_email_lookups(conn)
+
+
 MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0001_companies", _migration_0001_companies),
     ("0002_remove_phone_columns", _migration_0002_remove_phone_columns),
@@ -1951,25 +1958,38 @@ MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0035_overview_statistics", _migration_0035_overview_statistics),
     ("0036_organization_request_generation", _migration_0036_organization_request_generation),
     ("0037_expiry_reminder_settings", _migration_0037_expiry_reminder_settings),
+    ("0038_company_email_lookups", _migration_0038_company_email_lookups),
 ]
 
 
-def run_migrations(engine: Engine) -> None:
+@contextmanager
+def _schema_transaction(engine: Engine) -> Iterator[Connection]:
+    dev_mode = is_dev_mode()
+    if dev_mode and not is_debug_database(engine):
+        raise RuntimeError("Debugläget kräver en isolerad databas.")
     with engine.begin() as conn:
-        if is_debug_database(engine):
+        if conn.dialect.name == "postgresql":
+            # Samma lås som äldre versioner tar vid sekvenssynk.
+            lock_key = func.hashtext("jk_utbildnings_intyg:pk_sequence_sync")
+            conn.execute(select(func.pg_advisory_xact_lock(lock_key)))
+        elif dev_mode:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
-        inspector = inspect(conn)
-        existing_tables = set(inspector.get_table_names())
-        if schema_migrations_table.name not in existing_tables:
-            schema_migrations_table.create(bind=conn)
-        applied_versions = {
-            row.version for row in conn.execute(select(schema_migrations_table.c.version))
-        }
-        for version, migration_fn in MIGRATIONS:
-            if version in applied_versions:
-                continue
-            migration_fn(conn)
-            conn.execute(insert(schema_migrations_table).values(version=version, applied_at=func.now()))
+        yield conn
+
+
+def run_migrations(engine: Engine) -> None:
+    with _schema_transaction(engine) as conn:
+        _apply_migrations(conn)
+
+
+def _apply_migrations(conn: Connection) -> None:
+    schema_migrations_table.create(bind=conn, checkfirst=True)
+    applied_versions = set(conn.scalars(select(schema_migrations_table.c.version)))
+    for version, migration_fn in MIGRATIONS:
+        if version in applied_versions:
+            continue
+        migration_fn(conn)
+        conn.execute(insert(schema_migrations_table).values(version=version, applied_at=func.now()))
 
 
 _ENGINE: Optional[Engine] = None
@@ -2169,16 +2189,6 @@ def _sync_postgres_primary_key_sequences(conn: Connection) -> None:
     if conn.dialect.name != "postgresql":
         return
 
-    # Serialisera synken inom transaktionen så att parallella körningar inte
-    # kan flytta en sekvens bakåt mellan MAX(id)- och setval-anrop.
-    conn.execute(
-        select(
-            func.pg_advisory_xact_lock(
-                func.hashtext("jk_utbildnings_intyg:pk_sequence_sync")
-            )
-        )
-    )
-
     for table in metadata.sorted_tables:
         primary_key_columns = list(table.primary_key.columns)
         if len(primary_key_columns) != 1:
@@ -2251,6 +2261,39 @@ def _sync_postgres_primary_key_sequences(conn: Connection) -> None:
         )
 
 
+def _ensure_legacy_schema(conn: Connection) -> None:
+    inspector = inspect(conn)
+    columns = {col["name"] for col in inspector.get_columns("user_pdfs")}
+    if "categories" not in columns:
+        conn.execute(
+            text("ALTER TABLE user_pdfs ADD COLUMN categories TEXT DEFAULT '' NOT NULL")
+        )
+    if "note" not in columns:
+        conn.execute(text("ALTER TABLE user_pdfs ADD COLUMN note TEXT DEFAULT '' NOT NULL"))
+    if "expires_on" not in columns:
+        conn.execute(text("ALTER TABLE user_pdfs ADD COLUMN expires_on DATE"))
+    if "last_expiry_reminder_month" not in columns:
+        conn.execute(
+            text("ALTER TABLE user_pdfs ADD COLUMN last_expiry_reminder_month TEXT")
+        )
+    if "last_expiry_reminder_sent_at" not in columns:
+        datetime_type = _compile_sql_type(conn, DateTime(timezone=True))
+        conn.execute(
+            text(
+                "ALTER TABLE user_pdfs "
+                f"ADD COLUMN last_expiry_reminder_sent_at {datetime_type}"
+            )
+        )
+    existing_tables = set(inspector.get_table_names())
+    for table in (
+        password_resets_table,
+        supervisor_password_resets_table,
+        admin_audit_log_table,
+    ):
+        if table.name not in existing_tables:
+            table.create(bind=conn)
+
+
 def create_database() -> None:
     # Create required tables if they do not exist.
     attempts = int(os.getenv("DATABASE_INIT_MAX_ATTEMPTS", "5"))
@@ -2258,15 +2301,11 @@ def create_database() -> None:
     for attempt in range(1, max_attempts + 1):
         engine = get_engine()
         try:
-            if is_dev_mode():
-                if not is_debug_database(engine):
-                    raise RuntimeError("Debugläget kräver en isolerad databas.")
-                # Flera webbprocesser kan starta samtidigt med samma tomma fil.
-                with engine.begin() as conn:
-                    conn.exec_driver_sql("BEGIN IMMEDIATE")
-                    metadata.create_all(conn)
-            else:
-                metadata.create_all(engine)
+            with _schema_transaction(engine) as conn:
+                metadata.create_all(conn)
+                _apply_migrations(conn)
+                _ensure_legacy_schema(conn)
+                _sync_postgres_primary_key_sequences(conn)
             break
         except OperationalError as exc:
             switched_host = _switch_postgres_host_after_dns_error(engine, exc)
@@ -2289,39 +2328,6 @@ def create_database() -> None:
                     max_attempts,
                 )
             time.sleep(wait_seconds)
-    run_migrations(engine)
-    with engine.begin() as conn:
-        inspector = inspect(conn)
-        columns = {col["name"] for col in inspector.get_columns("user_pdfs")}
-        if "categories" not in columns:
-            conn.execute(
-                text("ALTER TABLE user_pdfs ADD COLUMN categories TEXT DEFAULT '' NOT NULL")
-            )
-        if "note" not in columns:
-            conn.execute(text("ALTER TABLE user_pdfs ADD COLUMN note TEXT DEFAULT '' NOT NULL"))
-        if "expires_on" not in columns:
-            conn.execute(text("ALTER TABLE user_pdfs ADD COLUMN expires_on DATE"))
-        if "last_expiry_reminder_month" not in columns:
-            conn.execute(
-                text("ALTER TABLE user_pdfs ADD COLUMN last_expiry_reminder_month TEXT")
-            )
-        if "last_expiry_reminder_sent_at" not in columns:
-            datetime_type = _compile_sql_type(conn, DateTime(timezone=True))
-            conn.execute(
-                text(
-                    "ALTER TABLE user_pdfs "
-                    f"ADD COLUMN last_expiry_reminder_sent_at {datetime_type}"
-                )
-            )
-        existing_tables = set(inspector.get_table_names())
-        for table in (
-            password_resets_table,
-            supervisor_password_resets_table,
-            admin_audit_log_table,
-        ):
-            if table.name not in existing_tables:
-                table.create(bind=conn)
-        _sync_postgres_primary_key_sequences(conn)
     logger.info("Databasen har initialiserats")
 
 

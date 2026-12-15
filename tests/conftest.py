@@ -120,7 +120,7 @@ def debug_db(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def admin_postgres(monkeypatch):
+def empty_postgres(monkeypatch):
     from uuid import uuid4
 
     from sqlalchemy import create_engine
@@ -145,7 +145,6 @@ def admin_postgres(monkeypatch):
             monkeypatch.setenv("DEV_MODE", "false")
             monkeypatch.setenv("DATABASE_INIT_MAX_ATTEMPTS", "1")
             functions.reset_engine()
-            functions.create_database()
             yield functions.get_engine()
         finally:
             functions.reset_engine()
@@ -153,6 +152,12 @@ def admin_postgres(monkeypatch):
                 conn.exec_driver_sql(f"DROP DATABASE {name}")
     finally:
         server.dispose()
+
+
+@pytest.fixture
+def admin_postgres(empty_postgres):
+    functions.create_database()
+    return empty_postgres
 
 
 @pytest.fixture

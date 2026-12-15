@@ -155,8 +155,8 @@ def test_daily_visitors_count_public_sessions_once_per_day(empty_db, operator, m
     monkeypatch.setattr(visitor_stats, "now", lambda: clock)
     monkeypatch.setitem(app.app.config, "APP_TIMEZONE", "Europe/Stockholm")
     assert visitor.head("/").status_code == 200
-    for path in ("/health", "/robots.txt", "/login_admin", "/admin", "/saknas"):
-        visitor.get(path)
+    for path in ("/health", "/ready", "/robots.txt", "/login_admin", "/admin", "/saknas"):
+        visitor.get(path).close()
     assert admin.get("/").status_code == 200
     assert _statistics(admin.get("/admin").text)["Besökare i dag"] == 0
 

@@ -14,7 +14,7 @@
         {{ field('name', 'Företagsnamn', data.get('name'), required=true, maximum=200, invalid=error_field == 'name') }}
         {{ field('orgnr', 'Organisationsnummer', data.get('orgnr'), required=true, maximum=20, invalid=error_field == 'orgnr') }}
         {{ field('invoice_contact', 'Fakturakontakt (valfri)', data.get('invoice_contact'), maximum=500, invalid=error_field == 'invoice_contact') }}
-        {{ field('invoice_address', 'Fakturaadress (valfri)', data.get('invoice_address'), type='textarea', maximum=500, invalid=error_field == 'invoice_address') }}
+        {{ field('invoice_address', 'Fakturaadress (valfri)', data.get('invoice_address'), type='textarea', maximum=1000, invalid=error_field == 'invoice_address') }}
         {{ field('invoice_reference', 'Fakturareferens (valfri)', data.get('invoice_reference'), maximum=500, invalid=error_field == 'invoice_reference') }}
     </section>
     <section class="panel" aria-labelledby="create-login-heading">

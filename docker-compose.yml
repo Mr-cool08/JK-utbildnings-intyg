@@ -29,6 +29,9 @@ services:
     restart: unless-stopped
 
   expiry_reminder:
+    profiles: ["jobs"]
+    healthcheck:
+      disable: true
     build: .
     command: ["python", "-m", "scripts.send_expiry_reminders"]
     env_file:

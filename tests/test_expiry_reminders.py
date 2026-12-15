@@ -1,6 +1,7 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -23,6 +24,31 @@ def _set_reminder_config(monkeypatch, *, enabled: bool, months: str = "6") -> No
 
 def _personnummer_hash(personnummer: str) -> str:
     return functions.hash_value(functions.normalize_personnummer(personnummer))
+
+
+@pytest.mark.parametrize(
+    ("counts", "expected"),
+    [
+        ({}, 0),
+        ({"skipped_duplicate_guard": 1}, 0),
+        ({"failed_emails": 1}, 1),
+        ({"suppressed_emails": 1}, 1),
+        ({"uncertain_emails": 1}, 1),
+        ({"exhausted_recipients": 1}, 1),
+        ({"unresolved_private_recipients": 1}, 1),
+        ({"unresolved_supervisor_recipients": 1}, 1),
+        ({"skipped_concurrent": 1}, 1),
+        ({"skipped_changed": 1}, 1),
+    ],
+)
+def test_job_exit_code_matches_run_status(monkeypatch, counts, expected):
+    _set_reminder_config(monkeypatch, enabled=True)
+    complete = expiry_reminders.ReminderJobResult(1, 0, 0, 0, 0, 0, 0, 0)
+    monkeypatch.setattr(expiry_reminders, "create_database", lambda: None)
+    monkeypatch.setattr(
+        expiry_reminders, "run_expiry_reminder_job", lambda: replace(complete, **counts),
+    )
+    assert expiry_reminders.main() == expected
 
 
 def test_reminders_enabled_accepts_uppercase_value(monkeypatch):

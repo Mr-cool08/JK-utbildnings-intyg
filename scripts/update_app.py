@@ -14,8 +14,8 @@ The sequence executed by :func:`main` is:
 7. install Python requirements found in the repo tree
 8. prepare PostgreSQL and Chromium in dev mode and run pytest
 9. pull latest images and read the Compose configuration
-10. stop main compose containers
-11. rebuild and bring up the main compose services without cache
+10. retain the current app image and build before stopping any service
+11. wait for healthy services before starting the integration
 12. ensure cron is configured for expiry reminders
 13. display live ``docker stats`` for sixty seconds
 14. remove stopped containers belonging to the Compose project
@@ -40,18 +40,20 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Iterable, Iterator, List
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, List
 
 from dotenv import load_dotenv
 
-if __package__:
-    from .dev_browser import ensure_browser
+if TYPE_CHECKING or __package__:
+    from . import dev_browser
 else:
-    from dev_browser import ensure_browser
+    import dev_browser
 
 COMPOSE_FILE = "docker-compose.yml"
 DEBUG_COMPOSE_FILE = "docker-compose.debug.yml"
 DEBUG_PROJECT = "jk-utbildnings-intyg-debug"
+INTEGRATION_SERVICES = ("intyg-api", "intyg-aktiveringsmejl")
+UP_OPTIONS = ("up", "-d", "--wait", "--wait-timeout", "300", "--no-build", "--pull", "never")
 DEFAULT_EXPIRY_REMINDER_CRON_SCHEDULE = "0 7 1 * *"
 EXPIRY_REMINDER_CRON_MARKER = "# jk-utbildnings-intyg expiry_reminder"
 
@@ -106,7 +108,10 @@ def _compose_command(*args: str, env: dict[str, str] | None = None) -> list[str]
             "docker", "compose", "-f", DEBUG_COMPOSE_FILE,
             "--project-name", DEBUG_PROJECT, *args,
         ]
-    return ["docker", "compose", "-f", COMPOSE_FILE, *args]
+    command = ["docker", "compose", "-f", COMPOSE_FILE]
+    if env and env.get("JKUPDATE_INTEGRATION") == "true":
+        command.extend(["-f", "docker-compose.integration.yml"])
+    return [*command, *args]
 
 
 def _get_valid_postgres_public_port(default: str = "1543") -> str:
@@ -157,7 +162,7 @@ def _build_compose_up_command(
     """Build a compose up command that excludes one-shot reminder services."""
 
     services = list((config.get("services") or {}).keys())
-    excluded_services = {"expiry_reminder"}
+    excluded_services = {"expiry_reminder", *INTEGRATION_SERVICES}
     if not _is_debug_environment(compose_env):
         excluded_services.update({"dev_http", "vscode"})
     filtered_services = [
@@ -168,7 +173,7 @@ def _build_compose_up_command(
     if not filtered_services:
         raise RuntimeError("Inga docker compose-tjanster kunde startas.")
 
-    return _compose_command("up", "-d", *filtered_services, env=compose_env)
+    return _compose_command(*UP_OPTIONS, *filtered_services, env=compose_env)
 
 
 def _load_project_environment(root: Path) -> None:
@@ -267,6 +272,30 @@ def _remove_test_postgres(container: str) -> None:
         print(f"Kontrollera att testcontainern {container} är borttagen.", file=sys.stderr)
 
 
+def ensure_browser(python: str, root: Path) -> None:
+    def probe(command: list[str]) -> bytes | None:
+        try:
+            _run(command, cwd=root, capture_output=True)
+        except subprocess.CalledProcessError as exc:
+            return exc.stderr or b""
+        return None
+
+    def install(
+        command: list[str], message: str, *, system: bool = False,
+        start_new_session: bool = False,
+    ) -> None:
+        try:
+            _run(
+                command, cwd=root, start_new_session=start_new_session,
+                env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"} if system else None,
+                stdin=subprocess.DEVNULL if system else None,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(message) from exc
+
+    dev_browser.prepare_browser(python, probe, install)
+
+
 def _run_tests(root: Path, compose_env: dict[str, str]) -> None:
     test_env = _build_pytest_environment(root)
     if not _is_debug_environment(compose_env):
@@ -293,7 +322,7 @@ def _get_expiry_reminder_cron_schedule() -> str:
         ).strip()
         or DEFAULT_EXPIRY_REMINDER_CRON_SCHEDULE
     )
-    if len(schedule.split()) != 5:
+    if len(schedule.split()) != 5 or any(char in schedule for char in "\n\r%"):
         raise ValueError(
             "CERTIFICATE_EXPIRY_REMINDER_CRON_SCHEDULE måste vara ett cron-uttryck med fem fält."
         )
@@ -324,6 +353,7 @@ def _ensure_expiry_reminder_cron(root: Path) -> None:
 
     result = subprocess.run(
         ["crontab", "-l"],
+        env={**os.environ, "LC_ALL": "C"},
         capture_output=True,
         check=False,
         text=True,
@@ -331,7 +361,7 @@ def _ensure_expiry_reminder_cron(root: Path) -> None:
 
     if result.returncode == 0:
         current_crontab = result.stdout
-    elif result.returncode == 1 and not result.stdout.strip():
+    elif result.returncode == 1 and result.stderr.startswith("no crontab for "):
         current_crontab = ""
     else:
         raise subprocess.CalledProcessError(
@@ -343,22 +373,33 @@ def _ensure_expiry_reminder_cron(root: Path) -> None:
 
     cron_line = _build_expiry_reminder_cron_line(root)
     existing_lines = current_crontab.splitlines()
-    if any(
-        EXPIRY_REMINDER_CRON_MARKER in line or line.strip() == cron_line
-        for line in existing_lines
-    ):
+    # Behåll andra projekt och användarens manuellt pausade jobb.
+    command = cron_line.split(maxsplit=5)[5]
+    updated_lines = []
+    replaced = False
+    for line in existing_lines:
+        if line.lstrip().startswith("#") and line.rstrip().endswith(command):
+            print("Påminnelsejobbet är pausat. Kontrollera schemat före återstart.")
+            return
+        if line.split(maxsplit=5)[5:] != [command]:
+            updated_lines.append(line)
+        elif not replaced:
+            updated_lines.append(cron_line)
+            replaced = True
+    if not replaced:
+        updated_lines.append(cron_line)
+    if updated_lines == existing_lines:
         print("Cron för utgångspåminnelser finns redan.")
         return
 
-    updated_lines = [*existing_lines, cron_line]
-    updated_crontab = "\n".join(updated_lines).rstrip("\n") + "\n"
+    updated_crontab = "\n".join(updated_lines) + "\n"
     subprocess.run(
         ["crontab", "-"],
         check=True,
         input=updated_crontab,
         text=True,
     )
-    print("Lade till cron för utgångspåminnelser.")
+    print("Uppdaterade cron för utgångspåminnelser.")
 
 
 def _os_upgrade_enabled() -> bool:
@@ -412,16 +453,7 @@ def _run_os_upgrade_if_enabled() -> None:
 # --- workflow ---------------------------------------------------------------
 
 
-def main() -> None:
-    root = Path(__file__).resolve().parent.parent
-    _load_project_environment(root)
-    compose_env = os.environ.copy()
-    compose_env["POSTGRES_PUBLIC_PORT"] = _get_valid_postgres_public_port()
-
-    # Visa status innan uppdateringen börjar.
-    _run(_compose_command("ps", "--all", env=compose_env), cwd=root, env=compose_env)
-
-    # Låt aldrig en automatisk uppdatering slå ihop olika grenhistoriker.
+def _pull_changes(root: Path) -> None:
     try:
         _run(["git", "pull", "--ff-only"], cwd=root)
     except subprocess.CalledProcessError as exc:
@@ -432,46 +464,132 @@ def main() -> None:
             "Inga containrar har stoppats."
         ) from exc
 
+
+def _prepare_update(root: Path, compose_env: dict[str, str]) -> None:
     time.sleep(5)
     _run_os_upgrade_if_enabled()
     _run(["docker", "system", "df"])
 
     pip_cmd = _build_venv_command(root, "pip", "pip.exe")
 
-    # 7. install requirements
-    reqs = _find_requirements(root)
-    if not reqs:
-        print("No requirements files found.")
-    else:
-        for r in reqs:
-            print(f"Installing {r.relative_to(root)}")
-            _run([*pip_cmd, "install", "-r", str(r)], cwd=root)
+    for requirement in _find_requirements(root):
+        print(f"Installerar {requirement.relative_to(root)}")
+        _run([*pip_cmd, "install", "-r", str(requirement)], cwd=root)
 
-    # 8. run pytest
     _run_tests(root, compose_env)
 
-    # 8.5 pull images
-    _run(_compose_command("pull", env=compose_env), cwd=root, env=compose_env)
 
-    # Läs Compose-konfigurationen innan några tjänster stoppas.
+def _current_app(root: Path, env: dict[str, str]) -> str | None:
+    # En integration som inte ingår i grundfilen visas som föräldralös.
+    result = _run(
+        _compose_command(
+            "ps", "--all", "--orphans=true", "--format", "{{.Service}} {{.State}} {{.ID}}",
+            env=env,
+        ),
+        cwd=root, env=env, capture_output=True, text=True,
+    )
+    app_id = None
+    for line in (result.stdout or "").splitlines():
+        service, state, container_id = line.split()
+        if service in INTEGRATION_SERVICES and not _is_debug_environment(env):
+            env["JKUPDATE_INTEGRATION"] = "true"
+        if state == "running" and service == "expiry_reminder":
+            raise RuntimeError("Vänta tills pågående påminnelsejobb har avslutats.")
+        if state == "running" and service == "app":
+            app_id = container_id
+    return app_id
+
+
+def _rollback_tag(project: str, image_id: str) -> str:
+    if not re.fullmatch(r"[a-f0-9]{64}", image_id):
+        raise ValueError("Ange appbildens fullständiga ID med 64 hextecken.")
+    return f"{project}-app:rollback-{image_id}"
+
+
+def _retain_app_image(project: str, container: str) -> None:
+    result = _run(
+        ["docker", "container", "inspect", "--format", "{{.Image}}", container],
+        capture_output=True, text=True,
+    )
+    image = result.stdout.strip()
+    image_id = image.removeprefix("sha256:")
+    _run(["docker", "image", "tag", image, _rollback_tag(project, image_id)])
+    print(f"Sparad appbild för manuell återgång med --rollback {image_id}", flush=True)
+
+
+def _stop_integration(root: Path, env: dict[str, str]) -> None:
+    if env.get("JKUPDATE_INTEGRATION") == "true":
+        _run(_compose_command("stop", *INTEGRATION_SERVICES, env=env), cwd=root, env=env)
+
+
+def _rollback_app(root: Path, env: dict[str, str], project: str, image_id: str) -> None:
+    tag = _rollback_tag(project, image_id)
+    image = _run(
+        ["docker", "image", "inspect", "--format", "{{.Id}}", tag],
+        capture_output=True, text=True,
+    )
+    if image.stdout.strip() != f"sha256:{image_id}":
+        raise RuntimeError("Den sparade appbilden stämmer inte med angivet ID.")
+    _stop_integration(root, env)
+    _run(
+        _compose_command("-f", "-", *UP_OPTIONS, "--no-deps", "app", env=env),
+        input=json.dumps({"services": {"app": {"image": tag}}}), text=True,
+        cwd=root, env=env,
+    )
+    print("Tidigare appbild startad. Kontrollera databasen och jobben före återstart.")
+
+
+def _deploy(root: Path, env: dict[str, str], config: dict[str, Any]) -> None:
+    up = _build_compose_up_command(config, env)
+    debug = _is_debug_environment(env)
+    images = ["app"] if debug else ["app", "expiry_reminder"]
+    external = [s for s in config["services"] if s not in images and s not in INTEGRATION_SERVICES]
+    if external:
+        _run(_compose_command("pull", *external, env=env), cwd=root, env=env)
+    _run(_compose_command("build", "--no-cache", *images, env=env), cwd=root, env=env)
+    _stop_integration(root, env)
+    _run(up, cwd=root, env=env)
+    if env.get("JKUPDATE_INTEGRATION") == "true":
+        try:
+            for service in INTEGRATION_SERVICES:
+                _run(
+                    _compose_command(*UP_OPTIONS, "--no-deps", service, env=env),
+                    cwd=root, env=env,
+                )
+        except (OSError, subprocess.CalledProcessError, KeyboardInterrupt):
+            _stop_integration(root, env)
+            raise
+    if not debug:
+        _ensure_expiry_reminder_cron(root)
+
+
+def main(*, integration: bool = False, no_pull: bool = False, rollback: str | None = None) -> None:
+    root = Path(__file__).resolve().parent.parent
+    _load_project_environment(root)
+    compose_env = os.environ.copy()
+    compose_env["POSTGRES_PUBLIC_PORT"] = _get_valid_postgres_public_port()
+    compose_env.pop("JKUPDATE_INTEGRATION", None)
+    if integration:
+        if _is_debug_environment(compose_env):
+            raise ValueError("Integrationen får inte kombineras med debugläge.")
+        compose_env["JKUPDATE_INTEGRATION"] = "true"
+    _run(_compose_command("ps", "--all", env=compose_env), cwd=root, env=compose_env)
+    if rollback is None:
+        if not no_pull:
+            _pull_changes(root)
+        _prepare_update(root, compose_env)
+
+    current_app = _current_app(root, compose_env)
     config = _read_compose_config(root, compose_env)
     project_name = config.get("name")
     if not isinstance(project_name, str) or not project_name.strip():
         raise RuntimeError("Kunde inte fastställa namnet på Docker Compose-projektet.")
-    compose_up = _build_compose_up_command(config, compose_env)
-
-    # 8. stop containers
-    _run(_compose_command("stop", env=compose_env), cwd=root, env=compose_env)
-
-    # 9. rebuild & up without cache
-    _run(
-        _compose_command("build", "--no-cache", env=compose_env),
-        cwd=root,
-        env=compose_env,
-    )
-    _run(compose_up, cwd=root, env=compose_env)
-    if not _is_debug_environment(compose_env):
-        _ensure_expiry_reminder_cron(root)
+    if rollback is not None:
+        _rollback_app(root, compose_env, project_name, rollback)
+        return
+    if current_app:
+        _retain_app_image(project_name, current_app)
+    _deploy(root, compose_env, config)
 
     # 13. show stats for 60 seconds
     proc = subprocess.Popen(["docker", "stats", "--all"], cwd=root)
@@ -494,7 +612,9 @@ def main() -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Uppdatera applikationen.")
-    parser.parse_args()
-    main()
+    parser.add_argument("--integration", action="store_true", help="Ta med den interna integrationen.")
+    parser.add_argument("--no-pull", action="store_true", help="Använd redan hämtad Git-revision.")
+    parser.add_argument("--rollback", help="Starta endast tidigare appbild efter schemakontroll.")
+    main(**vars(parser.parse_args()))
 
 # Copyright (c) Liam Suorsa and Mika Suorsa
