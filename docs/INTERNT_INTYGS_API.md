@@ -219,6 +219,11 @@ Använd `GET` för att följa aktiveringsmejlet efter en lyckad import. Ett fel 
 - `smtp_osakert` visas med status `misslyckat` när SMTP-servern kan ha tagit emot mejlet utan att appen fått en bekräftelse. Detta gäller även utskick som var reserverade vid migrering 0029. Kontrollera leveransen hos SMTP-leverantören. Automatisk omsändning och nya försök från personvyn är spärrade vid osäkert utfall.
 - `aktiveringslank_utgangen` innebär att länkens giltighetstid har passerat före utskick.
 
+Om en pausad process återupptas efter den tio minuter långa reservationen kan
+den återföra sitt eget jobb till kön när länken fortfarande är giltig och
+processen vet att den aldrig påbörjade SMTP-anropet. Försöket räknas då inte.
+En försenad bekräftelse från SMTP ger ingen automatisk omsändning.
+
 Exempel på ett `200`-svar från `GET` för ett sparat intyg där utskicket har misslyckats.
 
 ```json

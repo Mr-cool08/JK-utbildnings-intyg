@@ -98,6 +98,15 @@ def allow_pdf_scanning(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture(autouse=True)
+def isolate_public_form_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Varje test får en egen historik. Alla anrop inom testet delar samma spärr.
+    from functions import requests as request_limits
+
+    monkeypatch.setattr(request_limits, "_public_form_attempts", {})
+    monkeypatch.setattr(request_limits, "_last_cleanup", 0.0)
+
+
+@pytest.fixture(autouse=True)
 def allow_public_rate_limited_routes(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,

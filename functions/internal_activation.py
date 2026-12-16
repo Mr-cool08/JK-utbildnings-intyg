@@ -688,19 +688,22 @@ def _activation_delivery_claim(row: Row, claim_id: str) -> Iterator[datetime | N
     yield claimed_until
 
 
+class _ClaimExpiredBeforeSend(Exception):
+    pass
+
+
 def _deliver_activation(row: Row, claim_id: str, key: bytes) -> bool:
     with _activation_delivery_claim(row, claim_id) as claimed_until:
         if claimed_until is None:
             return False
         now = datetime.now(timezone.utc)
-        if _as_utc(claimed_until) <= now:
-            return False
-
         expires_at = _as_utc(row.expires_at)
         if expires_at <= now:
             raise email_service.EmailDeliveryError(
                 "aktiveringslank_utgangen", "Aktiveringslänken har gått ut."
             )
+        if _as_utc(claimed_until) <= now:
+            raise _ClaimExpiredBeforeSend
 
         if email_service.email_delivery_mode(row.email) == "disabled":
             raise email_service.EmailDeliveryError("smtp_avstangt", "E-postutskick är avstängda.")
@@ -740,6 +743,29 @@ def dispatch_next_activation(key: bytes) -> bool:
     try:
         if not _deliver_activation(row, claim_id, key):
             state = "ej_aktuellt"
+    except _ClaimExpiredBeforeSend:
+        # Bara den egna processen vet att SMTP ännu inte har anropats.
+        # Återställ dess reservation utan att förbruka försöket eller byta länk.
+        with get_engine().begin() as conn:
+            conn.execute(
+                update(internal_activations_table)
+                .where(
+                    activation.id == row.id,
+                    activation.claim_id == claim_id,
+                    activation.state == "skickar",
+                    activation.invitation_id == row.invitation_id,
+                )
+                .values(
+                    state="koat",
+                    claim_id=None,
+                    claimed_until=None,
+                    attempts=row.attempts,
+                    last_attempt_at=row.last_attempt_at,
+                    error_code=row.error_code,
+                    history_version=activation.history_version + 1,
+                )
+            )
+        return True
     except email_service.EmailDeliveryError as exc:
         state, error_code = "misslyckat", exc.code
         if exc.code == "smtp_osakert":

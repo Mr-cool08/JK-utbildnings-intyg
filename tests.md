@@ -13,7 +13,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 
 ## Nuvarande omfattning
 
-- Totalt antal tester: **1892**
+- Totalt antal tester: **1896**
 - Antal testfiler: **101**
 - Testerna täcker publika flöden, adminpanel, användardashboard, företagskonton, PDF-hantering, PDF-skanning, loggning, säkerhet, Docker, statussida, prestanda och drift.
 
@@ -59,7 +59,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - `tests/test_admin_work_records.py` - 11 tester
 - `tests/test_admin_work_reminder_run.py` - 59 tester
 - `tests/test_admin_workspace_company_session.py` - 2 tester
-- `tests/test_admin_workspace_identity.py` - 13 tester
+- `tests/test_admin_workspace_identity.py` - 14 tester
 - `tests/test_admin_workspace_operations.py` - 15 tester
 - `tests/test_app_additional.py` - 24 tester
 - `tests/test_app_coverage_boost.py` - 7 tester
@@ -89,7 +89,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - `tests/test_functions_text_utils.py` - 2 tester
 - `tests/test_hash_value_deterministic.py` - 200 tester
 - `tests/test_health.py` - 5 tester
-- `tests/test_internal_activation.py` - 33 tester
+- `tests/test_internal_activation.py` - 36 tester
 - `tests/test_internal_api.py` - 35 tester
 - `tests/test_legacy_company_email_compatibility.py` - 3 tester
 - `tests/test_legacy_login_deletion_history.py` - 2 tester

@@ -33,6 +33,23 @@ def test_bootstrap_password_length(empty_db, monkeypatch, length, expected):
             assert conn.scalar(select(admin_audit_log_table.c.id)) is None
 
 
+def test_admin_login_blocks_sixth_attempt_even_with_valid_password(empty_db, monkeypatch):
+    password = token_urlsafe(24)
+    monkeypatch.setenv("admin_username", "uradmin")
+    monkeypatch.setenv("admin_password", password)
+    client = app.test_client()
+    assert client.get("/login_admin").status_code == 200
+    with client.session_transaction() as sess:
+        token = sess["csrf_token"]
+    data = {"username": "uradmin", "password": token_urlsafe(24), "csrf_token": token}
+    for _ in range(5):
+        assert client.post("/login_admin", data=data).status_code == 401
+    data["password"] = password
+    assert client.post("/login_admin", data=data).status_code == 429
+    with empty_db.connect() as conn:
+        assert conn.scalar(select(admin_accounts_table.c.id)) is None
+
+
 def test_original_account_is_used_only_for_bootstrap(empty_db, monkeypatch):
     monkeypatch.setenv("admin_username", "uradmin")
     bootstrap_password = token_urlsafe(24)

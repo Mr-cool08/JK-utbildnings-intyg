@@ -906,6 +906,57 @@ def test_postgresql_worker_holds_activation_row_lock_during_smtp(queued_account,
     assert not transaction_open
 
 
+def test_worker_releases_own_expired_claim_before_smtp(queued_account, monkeypatch):
+    engine, job_id = queued_account
+    before = _activation_job(engine, job_id)
+    messages = _record_mail(monkeypatch)
+    start = internal_activation._mark_delivery_started
+    clock = datetime.now(timezone.utc)
+
+    def pause_after_start(row, claim_id):
+        nonlocal clock
+        assert start(row, claim_id)
+        clock += internal_activation.CLAIM_DURATION + timedelta(seconds=1)
+        return True
+
+    monkeypatch.setattr(internal_activation, "datetime", SimpleNamespace(now=lambda tz: clock))
+    with monkeypatch.context() as patch:
+        patch.setattr(internal_activation, "_mark_delivery_started", pause_after_start)
+        assert internal_activation.dispatch_next_activation(KEY)
+
+    assert not messages
+    queued = _activation_job(engine, job_id)
+    assert queued["state"] == "koat"
+    assert queued["claim_id"] is None and queued["claimed_until"] is None
+    for field in ("attempts", "last_attempt_at", "manual_retries", "invitation_id", "expires_at"):
+        assert queued[field] == before[field]
+    assert internal_activation.dispatch_next_activation(KEY)
+    assert not internal_activation.dispatch_next_activation(KEY)
+    assert [recipient for recipient, _ in messages] == [EMAIL]
+    assert _activation_job(engine, job_id)["state"] == "accepterat_av_smtp"
+
+
+@pytest.mark.parametrize("outcome", ["accepterat_av_smtp", "osakert"])
+def test_worker_never_requeues_for_claim_expiry_during_smtp(queued_account, monkeypatch, outcome):
+    engine, job_id = queued_account
+    clock = datetime.now(timezone.utc)
+    calls = []
+
+    def slow_send(recipient, *_args, **_kwargs):
+        nonlocal clock
+        calls.append(recipient)
+        clock += internal_activation.CLAIM_DURATION + timedelta(seconds=1)
+        if outcome == "osakert":
+            raise email_service.EmailDeliveryError("smtp_osakert", "Okänt utfall")
+
+    monkeypatch.setattr(internal_activation, "datetime", SimpleNamespace(now=lambda tz: clock))
+    monkeypatch.setattr(email_service, "send_creation_email", slow_send)
+    assert internal_activation.dispatch_next_activation(KEY)
+    assert not internal_activation.dispatch_next_activation(KEY)
+    assert _activation_job(engine, job_id)["state"] == outcome
+    assert calls == [EMAIL]
+
+
 def test_worker_recovers_after_claim_expires(queued_account, monkeypatch):
     engine, job_id = queued_account
     messages = _record_mail(monkeypatch)
