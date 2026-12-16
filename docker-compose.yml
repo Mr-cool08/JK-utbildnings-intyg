@@ -86,6 +86,9 @@ services:
 
   postgres_backup:
     image: postgres:16
+    # Höj versionen när skriptet ändras så att Compose startar om den inlästa Bash-loopen.
+    labels:
+      se.utbildningsintyg.backup-script-version: "2"
     depends_on:
       postgres:
         condition: service_healthy

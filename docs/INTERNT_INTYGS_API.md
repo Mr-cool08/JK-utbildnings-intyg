@@ -216,6 +216,7 @@ Använd `GET` för att följa aktiveringsmejlet efter en lyckad import. Ett fel 
 - `smtp_anslutningsfel` eller `smtp_utskicksfel` innebär att driftansvarig behöver kontrollera e-postjobbets nätanslutning och SMTP-serverns drift.
 - `smtp_konfigurationsfel` innebär att driftansvarig behöver kontrollera SMTP-inställningar och autentisering.
 - `smtp_mottagare_avvisad` innebär att admin behöver kontrollera den sparade e-postadressen och SMTP-serverns svar.
+- `smtp_osakert` visas med status `misslyckat` när SMTP-servern kan ha tagit emot mejlet utan att appen fått en bekräftelse. Detta gäller även utskick som var reserverade vid migrering 0029. Kontrollera leveransen hos SMTP-leverantören. Automatisk omsändning och nya försök från personvyn är spärrade vid osäkert utfall.
 - `aktiveringslank_utgangen` innebär att länkens giltighetstid har passerat före utskick.
 
 Exempel på ett `200`-svar från `GET` för ett sparat intyg där utskicket har misslyckats.
@@ -231,7 +232,7 @@ Exempel på ett `200`-svar från `GET` för ett sparat intyg där utskicket har 
 }
 ```
 
-När problemet har åtgärdats kan admin välja **Skicka skapa-konto-länk** för det väntande kontot. Åtgärden köar ett mejl till kontots sparade e-postadress och gör tidigare länk ogiltig. Den nya länken gäller i 48 timmar från köningen och kan användas en gång. Mejlet visar när länken går ut. [Adminpanelen](ADMIN_PANEL.md#konton)
+Vid ett bekräftat fel kan admin efter åtgärd välja **Skicka skapa-konto-länk** för det väntande kontot. Åtgärden köar ett mejl till kontots sparade e-postadress och gör tidigare länk ogiltig. Den nya länken gäller i 48 timmar från köningen och kan användas en gång. Mejlet visar när länken går ut. [Adminpanelen](ADMIN_PANEL.md#konton)
 
 När admin ändrar e-postadressen för ett väntande konto från integrationen köas en ny aktiveringslänk automatiskt. Den tidigare länken blir ogiltig när ändringen sparas.
 

@@ -23,6 +23,11 @@ def _force_test_environment() -> None:
     os.environ["LOG_LEVEL"] = "INFO"
     os.environ["DISABLE_EMAILS"] = "true"
     os.environ["EMAILS_ADMIN_ONLY"] = "false"
+    # Tomma värden hindrar dotenv från att läsa in driftens mejluppgifter.
+    for key in ("smtp_server", "smtp_user", "smtp_password", "smtp_from", "ADMIN_EMAIL"):
+        os.environ[key] = ""
+    os.environ["smtp_port"] = "587"
+    os.environ["smtp_timeout"] = "10"
 
 
 _force_test_environment()

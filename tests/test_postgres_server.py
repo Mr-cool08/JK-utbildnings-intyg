@@ -3,6 +3,7 @@ import subprocess
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -17,7 +18,8 @@ def test_one_postgres_server_per_session(monkeypatch, dev_mode, original):
         monkeypatch.delenv("TEST_ADMIN_POSTGRES_URL", raising=False)
     else:
         monkeypatch.setenv("TEST_ADMIN_POSTGRES_URL", original)
-    monkeypatch.setenv("POSTGRES_PASSWORD", "befintligt")
+    original_password = uuid4().hex
+    monkeypatch.setenv("POSTGRES_PASSWORD", original_password)
     monkeypatch.setattr(pg.secrets, "token_hex", lambda length: "slumpat")
     container = "a" * 64
     commands = []
@@ -47,7 +49,7 @@ def test_one_postgres_server_per_session(monkeypatch, dev_mode, original):
         worker = SimpleNamespace(option=config.option, workerinput={})
         pg.configure_postgres(worker)
         assert [cmd[1] for cmd in commands] == ["run", "port", "exec"]
-        assert os.environ["POSTGRES_PASSWORD"] == "befintligt"
+        assert os.environ["POSTGRES_PASSWORD"] == original_password
         assert all("slumpat" not in " ".join(cmd) for cmd in commands)
 
     assert commands[-1] == ["docker", "rm", "--force", container]

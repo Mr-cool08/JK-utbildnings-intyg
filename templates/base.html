@@ -2,7 +2,7 @@
 <!DOCTYPE html>
 <html lang="sv">
 <head>
-    {% if not config.DEV_MODE and request.endpoint != 'activate_private_account' %}
+    {% if ALLOW_ANALYTICS %}
     <script
         type="text/javascript"
         data-cmp-ab="1"

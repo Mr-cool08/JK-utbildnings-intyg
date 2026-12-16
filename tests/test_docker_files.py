@@ -188,7 +188,9 @@ def test_compose_does_not_include_rclone_cloud_backup_service():
 
 def test_compose_runs_postgres_backup_script_with_bash():
     compose = _read(ROOT / "docker-compose.yml")
+    backup = _extract_service_block(compose, "postgres_backup")
 
+    assert "se.utbildningsintyg.backup-script-version:" in backup
     assert 'command: ["bash", "/scripts/postgres_backup.sh", "--loop"]' in compose
     assert 'command: ["/bin/sh", "/scripts/postgres_backup.sh", "--loop"]' not in compose
 
@@ -438,7 +440,10 @@ def test_debug_smtp_requires_admin_only(monkeypatch, tmp_path, admin_only):
 
 def test_docker_does_not_package_local_credentials_or_debug_records():
     excluded = _read(ROOT / ".dockerignore").splitlines()
-    assert {"instance/", "*.env", ".env", "*.sqlite3"}.issubset(excluded)
+    assert {
+        "instance/", "*.env", ".env", ".env.*", "*.sqlite3", "logs/",
+        "*.log.*", "*.secret", "*.key", "*.pem", "artifacts/",
+    }.issubset(excluded)
     dockerfile = _read(ROOT / "Dockerfile")
     assert "cp .env" not in dockerfile
     assert "DEV_MODE=false" in dockerfile

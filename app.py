@@ -485,6 +485,10 @@ def create_app() -> Flask:
 
     if not dev_mode:
         app.secret_key = _resolve_secret_key()
+        app.config["SESSION_COOKIE_SECURE"] = as_bool(os.getenv("SESSION_COOKIE_SECURE"))
+        scheme = os.getenv("PREFERRED_URL_SCHEME", "").strip().lower()
+        if scheme in {"http", "https"}:
+            app.config["PREFERRED_URL_SCHEME"] = scheme
     functions.create_database()
     if dev_mode:
         from functions import debug_data
@@ -821,7 +825,11 @@ app.extensions["company_session_identity"] = _company_session_identity
 
 @app.context_processor
 def inject_flags():
-    return {"IS_DEV": current_app.config["DEV_MODE"]}
+    dev_mode = current_app.config["DEV_MODE"]
+    return {
+        "IS_DEV": dev_mode,
+        "ALLOW_ANALYTICS": not dev_mode and not _is_account_link_path(),
+    }
 
 
 @app.route("/favicon.ico")

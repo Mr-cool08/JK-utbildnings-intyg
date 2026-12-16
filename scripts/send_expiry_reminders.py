@@ -30,7 +30,12 @@ from functions.reminder_tracking import (
     reminder_settings_table,
     start_expiry_reminder_run,
 )
-from functions.supervisors import company_email_reference_matches
+from functions.supervisors import (
+    company_credential_rows,
+    company_email_reference_matches,
+    get_company_portal_logins,
+    supervisor_people_with_access,
+)
 
 
 load_environment()
@@ -158,6 +163,7 @@ class ReminderRecipient:
     resolved_email: str | None
     certificates: list[ReminderCertificate]
     company_id: int | None = None
+    portal_bound: bool = False
 
     @property
     def delivery_enabled(self) -> bool:
@@ -943,6 +949,53 @@ def _owner_company_references(
     return tuple(selected.values())
 
 
+def _portal_owners(
+    company_rows: list,
+    recipients: dict[str, CompanyReminderRecipient | None],
+    owners_by_supervisor: dict[str, set[str]],
+) -> dict[int, set[str]]:
+    # Kontrollera varje inloggning en gång per urval, även vid omkontrollen före utskick.
+    if not company_rows:
+        return {}
+    company_ids = {row.company_id for row in company_rows if row.company_id is not None}
+    owners: dict[int, set[str]] = defaultdict(set)
+    for reference, recipient in recipients.items():
+        if recipient is not None:
+            owners[recipient.id].update(owners_by_supervisor[reference])
+    with get_engine().connect() as conn:
+        portals = get_company_portal_logins(conn, tuple(company_ids))
+        unmatched = {
+            key
+            for reference, recipient in recipients.items()
+            if recipient is not None and recipient.company_id not in portals
+            for key in _iter_email_reference_values(recipient.email or reference)
+        }
+        credentials = company_credential_rows(
+            conn, tuple(unmatched), include_legacy_spellings=True,
+        ) if unmatched else {}
+        registered = {
+            key for accounts in credentials.values() for account in accounts
+            for key in _iter_email_reference_values(account.email)
+        }
+
+    allowed: dict[int, set[str]] = {}
+    for row in company_rows:
+        login_id = row.company_user_id
+        portal = portals.get(row.company_id)
+        if portal is None:
+            # Fristående äldre medlemsrader saknar konto. En ännu inte aktiverad
+            # eller felkopplad inloggning får däremot inte behandlas som fristående.
+            if not registered.isdisjoint(_iter_email_reference_values(row.email)):
+                allowed[login_id] = set()
+        elif portal.login_id != login_id or not row.company_orgnr:
+            allowed[login_id] = set()
+        else:
+            allowed[login_id] = supervisor_people_with_access(
+                portal.email_reference, tuple(owners[login_id]), row.company_orgnr,
+            )
+    return allowed
+
+
 def _sort_certificates(certificates: list[dict[str, str]]) -> list[dict[str, str]]:
     return sorted(
         certificates,
@@ -1037,6 +1090,7 @@ def _build_reminder_selection(
         reference: _resolve_company_recipient(reference, indexed_company_rows)
         for reference in supervisor_references
     }
+    portal_owners = _portal_owners(company_rows, company_recipients, owners_by_supervisor)
     references_by_owner = {
         owner: _owner_company_references(references, company_recipients)
         for owner, references in connections_by_owner.items()
@@ -1070,6 +1124,9 @@ def _build_reminder_selection(
         for reference in references_by_owner.get(row.personnummer, ()):
             company = company_recipients[reference]
             login_id = company.id if company else None
+            allowed = portal_owners.get(login_id) if login_id is not None else None
+            if allowed is not None and row.personnummer not in allowed:
+                continue
             email = company.email if company else None
             # En olöst koppling ska hållas skild från andra personers utskick.
             supervisor_key = login_id if email and login_id is not None else reference
@@ -1080,6 +1137,7 @@ def _build_reminder_selection(
                     "supervisor", login_id, reference,
                     company.name if company else "Företagskonto", email, [],
                     company_id=company.company_id if company else None,
+                    portal_bound=allowed is not None,
                 )
                 recipients[key] = recipient
                 if email is None:
@@ -1132,6 +1190,7 @@ def _manual_confirmation(
                 recipient.recipient_type,
                 recipient.recipient_id,
                 recipient.company_id,
+                recipient.portal_bound,
                 recipient.resolved_email,
                 recipient.recipient_name,
                 tuple(sorted(
@@ -1367,6 +1426,7 @@ def _recipient_is_current(
             current_recipient.recipient_type == recipient.recipient_type
             and current_recipient.recipient_id == recipient.recipient_id
             and current_recipient.company_id == recipient.company_id
+            and current_recipient.portal_bound == recipient.portal_bound
             and current_recipient.resolved_email == recipient.resolved_email
             and current_recipient.recipient_name == recipient.recipient_name
             and {item.preview.id: item for item in current_recipient.certificates}

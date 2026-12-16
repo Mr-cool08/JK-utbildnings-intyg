@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
-from flask import Flask
+from flask import Flask, session
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 import app
@@ -149,6 +149,8 @@ def test_debug_bootstraps_without_configuration_and_keeps_data(debug_db, monkeyp
 
     monkeypatch.delenv("secret_key", raising=False)
     monkeypatch.delenv("RENDER", raising=False)
+    monkeypatch.setenv("PREFERRED_URL_SCHEME", "https")
+    monkeypatch.setenv("SESSION_COOKIE_SECURE", "true")
     monkeypatch.setenv("LOG_LEVEL", "WARNING")
     root = logging.getLogger()
     original_level = root.level
@@ -157,6 +159,8 @@ def test_debug_bootstraps_without_configuration_and_keeps_data(debug_db, monkeyp
         assert first.debug and first.config["DEV_MODE"]
         assert first.secret_key and len(first.secret_key) >= 32
         assert first.config["SESSION_COOKIE_NAME"] != "session"
+        assert first.config["PREFERRED_URL_SCHEME"] == "http"
+        assert first.config["SESSION_COOKIE_SECURE"] is False
         assert first.jinja_env.globals["debug_logins"] == debug_data.DEBUG_LOGINS
         password = debug_data.debug_start_password()
         assert password and first.jinja_env.globals["debug_password"] == password
@@ -191,6 +195,8 @@ def test_create_app_defaults_without_debug(monkeypatch):
     monkeypatch.setenv("TRUSTED_PROXY_COUNT", "0")
     monkeypatch.setenv("secret_key", "start-secret")
     monkeypatch.delenv("DEV_MODE", raising=False)
+    monkeypatch.delenv("PREFERRED_URL_SCHEME", raising=False)
+    monkeypatch.delenv("SESSION_COOKIE_SECURE", raising=False)
 
     monkeypatch.setattr(app.functions, "create_database", lambda: None)
 
@@ -199,6 +205,46 @@ def test_create_app_defaults_without_debug(monkeypatch):
     assert flask_app.debug is False
     assert flask_app.config["DEV_MODE"] is False
     assert flask_app.secret_key == "start-secret"
+    assert flask_app.config["PREFERRED_URL_SCHEME"] == "http"
+    assert flask_app.config["SESSION_COOKIE_SECURE"] is False
+
+
+def test_https_deployment_uses_secure_session_and_external_urls(monkeypatch):
+    monkeypatch.setenv("DEV_MODE", "false")
+    monkeypatch.setenv("PREFERRED_URL_SCHEME", "https")
+    monkeypatch.setenv("SESSION_COOKIE_SECURE", "true")
+    monkeypatch.setattr(app.functions, "create_database", lambda: None)
+    flask_app = app.create_app()
+    flask_app.config["SERVER_NAME"] = "intyg.example.test"
+
+    @flask_app.get("/session")
+    def start_session():
+        session["active"] = True
+        return ""
+
+    with flask_app.app_context():
+        assert flask_app.url_for("start_session") == "https://intyg.example.test/session"
+    response = flask_app.test_client().get("/session")
+    assert response.status_code == 200
+    assert "Secure" in response.headers["Set-Cookie"].split("; ")
+
+
+def test_account_links_omit_third_party_scripts_even_on_error(user_db):
+    token = app.functions.create_password_reset_token("9001011234", "test@example.com")
+    client = app.app.test_client()
+    for path, status in (
+        (f"/aterstall-losenord/{token}", 200),
+        ("/foretagskonto/aterstall-losenord/ogiltig", 200),
+        ("/foretagskonto/skapa/ogiltig", 200),
+        ("/create_user/ogiltig?activation_token=ogiltig", 404),
+    ):
+        response = client.get(path)
+        assert response.status_code == status
+        assert response.cache_control.no_store
+        assert response.headers["Referrer-Policy"] == "no-referrer"
+        html = response.get_data(as_text=True)
+        for host in ("consentmanager.net", "googletagmanager.com", "clarity.ms"):
+            assert host not in html
 
 
 @pytest.mark.parametrize("level", [logging.DEBUG, logging.WARNING, logging.ERROR])

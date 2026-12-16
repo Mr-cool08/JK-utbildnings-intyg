@@ -60,6 +60,10 @@ python scripts/update_app.py --no-pull
 ```
 
 Spara det utskrivna bild-ID:t för [återgång](#återgång-till-tidigare-appbild).
+Compose återskapar `postgres_backup` vid bytet av skriptversion så att
+den körande Bash-loopen läser in det nya skriptet. Kontrollera med
+`docker compose logs --tail 20 postgres_backup` att en ny kopia har påbörjats.
+Verifiera att den färdiga filen finns i backupvolymen enligt [backup](#backup).
 Kontrollera att appen och databasen är friska, att migreringarna har körts
 och att tidigare intyg finns kvar. Följ
 [adminpanelens kontroller](ADMIN_PANEL.md#införande-och-återställning).
@@ -189,7 +193,11 @@ Kör från projektroten med samma Compose-projekt som den aktiva databasen.
 docker compose run --rm --no-deps postgres_backup bash /scripts/postgres_backup.sh --once
 ```
 
-Kräv returkod 0. Den nya versionen publicerar `backup-<UTC>-<unikt suffix>.sql.gz` först efter
+Kräv returkod 0. Före första uppdateringen från tidigare `main` heter filen
+`backup-<UTC>.sql.gz`. Det äldre skriptet skriver direkt till filen och kan
+lämna en ofullständig kopia vid fel. Undvik samtidiga körningar och
+provåterställ kopian före uppdateringen även om gzip-kontrollen lyckas.
+Den nya versionen publicerar `backup-<UTC>-<unikt suffix>.sql.gz` först efter
 lyckad dump och gzip-kontroll. Kopiera filen med det exakta namnet från loggen
 via den ordinarie backupcontainern till en skyddad katalog utanför projektet.
 Ange namnet i `filnamn` och katalogen i `katalog`.

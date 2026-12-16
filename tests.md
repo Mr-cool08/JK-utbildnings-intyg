@@ -3,7 +3,7 @@
 
 Det här dokumentet sammanfattar den testsvit som projektet samlar med `pytest`.
 
-Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **15 december 2026**.
+Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **16 december 2026**.
 
 ## Snabbkörning
 
@@ -13,7 +13,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 
 ## Nuvarande omfattning
 
-- Totalt antal tester: **1837**
+- Totalt antal tester: **1857**
 - Antal testfiler: **101**
 - Testerna täcker publika flöden, adminpanel, användardashboard, företagskonton, PDF-hantering, PDF-skanning, loggning, säkerhet, Docker, statussida, prestanda och drift.
 
@@ -57,11 +57,11 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - `tests/test_admin_work_outbound_mail.py` - 45 tester
 - `tests/test_admin_work_people.py` - 45 tester
 - `tests/test_admin_work_records.py` - 11 tester
-- `tests/test_admin_work_reminder_run.py` - 37 tester
+- `tests/test_admin_work_reminder_run.py` - 55 tester
 - `tests/test_admin_workspace_company_session.py` - 2 tester
 - `tests/test_admin_workspace_identity.py` - 9 tester
 - `tests/test_admin_workspace_operations.py` - 15 tester
-- `tests/test_app_additional.py` - 20 tester
+- `tests/test_app_additional.py` - 22 tester
 - `tests/test_app_coverage_boost.py` - 7 tester
 - `tests/test_application_flow.py` - 20 tester
 - `tests/test_backend_logic_additional.py` - 12 tester

@@ -35,24 +35,26 @@ använder sina befintliga gränssnitt.
 - **Avancerat** visar driftobservationer och interna intygsimporter. Äldre
   generella skriv-API:er har spärrats. Rätta poster i respektive arbetsvy.
 
-Använd de aktuella arbetsvyerna för ansökningsbeslut, intygsändringar,
-kontoåtgärder och företagskopplingar. De ersatta skrivvägarna svarar med
-HTTP 410 och hänvisar till arbetsvyn. Generella skrivningar i de avancerade
-tabellvyerna svarar med HTTP 405. Stoppa automatiska återförsök och flytta
-arbetet till rätt vy innan uppgraderingen.
+Använd de aktuella arbetsvyerna för ansökningsbeslut, intygsuppladdning,
+kontoåtgärder och företagskopplingar. De äldre skrivvägarna för dessa
+åtgärder svarar med HTTP 410 vid behöriga anrop. Generella skrivningar i de
+avancerade tabellvyerna svarar med HTTP 405. Stoppa automatiska återförsök
+och flytta arbetet till rätt vy innan uppgraderingen.
 
 | Tidigare åtgärd | Arbetsvy |
 |---|---|
 | Besluta om en ansökan | Ansökningar |
-| Ladda upp, ändra eller ta bort intyg | Intyg |
+| Ladda upp intyg | Ladda upp intyg |
+| Visa, ändra eller ta bort ett befintligt intyg | Kontoinnehavaren gör detta på sitt privatkonto. Åtgärderna har tagits bort från adminpanelen. |
 | Ändra konto eller skapa lösenordslänk | Konton |
 | Följ upp återställningsmejl | Utskick |
 | Hantera företagsinloggningar och kopplingar | Företag |
 
-Kontrollera även externa klienter som använder den gamla publika
-intygskontrollen eller administratörens verifierings-API. Båda ger HTTP 410
-och saknar direkt ersättning. Fastställ ett nytt arbetssätt med berörda
-klientägare före bytet. Planera för att både privatpersoner och
+Kontrollera även externa klienter som använder `GET /verify_certificate/<personnummer>`
+eller `POST /admin/api/intyg/verifiera`. Båda ger HTTP 410 vid behöriga anrop
+och saknar direkt ersättning. Utan giltig adminsession leder GET till
+inloggningen och POST ger HTTP 403. Fastställ ett nytt arbetssätt med
+berörda klientägare före bytet. Planera för att både privatpersoner och
 företagsanvändare kan behöva logga in på nytt. Prova åtkomst till ett
 befintligt intyg med båda kontotyperna efter uppgraderingen.
 
@@ -133,8 +135,9 @@ Varje Gunicorn-process i produktionsbilden använder en egen PostgreSQL-pool.
    `schema_migrations` innehåller alla versioner till och med 0038.
 4. Prova kontostatus, ansökningsbeslut, en intygsuppladdning, en
    påminnelseförhandsgranskning och ett kontrollerat utskick. Kontrollera
-   det ordinarie backupjobbet separat. Starta sedan de schemalagda jobben
-   med den nya revisionen.
+   det ordinarie backupjobbet separat. Granska mottagarna i `ADMIN_EMAIL`
+   eftersom påminnelsejobbets avvikelserapport kan innehålla personuppgifter
+   och intygsuppgifter. Starta sedan de schemalagda jobben med den nya revisionen.
 
 Migrationerna 0026–0029 lägger till administrativ historik och separata
 tabeller för identiteter, stödanteckningar, uppladdningskvitton, utskick och
@@ -142,9 +145,10 @@ påminnelsekörningar. Ett äldre aktiveringsärende som var reserverat vid
 migreringen får status Osäkert. Kontrollera utskicket före ett nytt försök.
 
 Migration 0030 gör att ett väntande privatkonto kan få en ny giltig
-aktiveringslänk när administratören rättar adressen. Administratören kan
-därefter skicka aktiveringen från personvyn. Länken till den gamla adressen
-spärras i samma transaktion som adressen rättas.
+aktiveringslänk efter ett e-postbyte. Administratören startar bytet i
+personvyn. Kontoinnehavaren behöver godkänna bytet och bekräfta den nya
+adressen. När bytet sparas spärras den tidigare aktiveringslänken i samma
+transaktion. Administratören kan därefter skicka aktiveringen från personvyn.
 
 Nya väntande privatkonton får en unik aktiveringsgeneration. En nyregistrering
 efter radering får en ny generation, så tidigare utskickade länkar förblir

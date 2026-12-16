@@ -11,10 +11,16 @@ from app import app
 from functions import companies_table, company_users_table, supervisor_connections_table
 from functions import user_pdfs_table, users_table
 from functions.admin_workspace import communications
-from functions.database import admin_audit_log_table
+from functions.database import (
+    admin_audit_log_table,
+    pending_supervisors_table,
+    pending_users_table,
+    supervisors_table,
+)
 from functions.hashing import hash_value
 from functions.reminder_tracking import claim_deliveries, reminder_deliveries_table
 from functions.reminder_tracking import latest_expiry_reminder_run, reminder_runs_table, start_expiry_reminder_run
+from functions.supervisors import get_supervisor_login_details_for_orgnr, supervisor_has_access
 from scripts import send_expiry_reminders as reminders
 
 
@@ -260,6 +266,93 @@ def test_company_access_is_rechecked_before_its_email(empty_db, configured_remin
     assert result.skipped_changed == 1
     assert result.sent_supervisor_emails == 0
     assert configured_reminders == [("private", "person1@example.com")]
+
+
+def _insert_portal_login(conn, company_id, reference, *, pending=False):
+    conn.execute(company_users_table.insert().values(
+        company_id=company_id, role="foretagskonto", email=reference, name="Testbolaget",
+    ))
+    table = pending_supervisors_table if pending else supervisors_table
+    fields = {} if pending else {"password": "test"}
+    conn.execute(table.insert().values(email=reference, name="Testkontakt", **fields))
+
+
+@pytest.mark.parametrize("hashed_membership", [False, True])
+def test_detached_pending_login_cannot_receive_reminders(
+    empty_db, configured_reminders, hashed_membership,
+):
+    _insert_certificate(empty_db, with_company=True)
+    email = "foretag@example.com"
+    with empty_db.begin() as conn:
+        if hashed_membership:
+            conn.execute(update(company_users_table).values(email=hash_value(email)))
+        conn.execute(pending_supervisors_table.insert().values(
+            name="Testkontakt", email=email,
+        ))
+
+    assert _preview().total_recipients == 1
+    assert _schedule().sent_supervisor_emails == 0
+    assert configured_reminders == [("private", "person1@example.com")]
+
+
+@pytest.mark.parametrize("db_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgresql"])
+@pytest.mark.parametrize("case", [
+    "active", "hash_link", "historical", "dormant", "conflict", "pending", "changed", "removed",
+])
+def test_reminders_respect_portal_access(
+    request, db_fixture, configured_reminders, monkeypatch, case,
+):
+    db = request.getfixturevalue(db_fixture)
+    _insert_certificate(db)
+    person = hash_value("9001011234")
+    email = "foretag@example.com"
+    orgnr = "5569668337"
+    with db.begin() as conn:
+        conn.execute(update(users_table).values(personnummer=person))
+        conn.execute(update(user_pdfs_table).values(personnummer=person))
+        company_id = conn.scalar(companies_table.insert().values(
+            name="Testbolaget", orgnr=orgnr,
+        ).returning(companies_table.c.id))
+        reference = hash_value(email) if case == "dormant" else email
+        _insert_portal_login(conn, company_id, reference, pending=case == "pending")
+        if case == "historical":
+            _insert_portal_login(conn, company_id, "ny@example.com")
+        if case == "conflict":
+            conn.execute(pending_users_table.insert().values(
+                username="Annan person", email="annan@example.com", personnummer=person,
+            ))
+        conn.execute(supervisor_connections_table.insert().values(
+            supervisor_email=hash_value(email) if case == "hash_link" else email,
+            user_personnummer=person,
+        ))
+
+    portal = get_supervisor_login_details_for_orgnr(orgnr)
+    authorized = case in {"active", "hash_link", "changed", "removed"}
+    assert (portal is not None) == (case != "pending")
+    if portal:
+        assert supervisor_has_access(portal["email_hash"], person, orgnr) == authorized
+    preview = _preview()
+    offered = any(row.recipient_type == "supervisor" for row in preview.confirmation_recipients)
+    assert offered == authorized
+    if case in {"changed", "removed"}:
+        private = reminders.email_service.send_certificate_expiry_summary_email
+
+        def change_portal(*args, **kwargs):
+            private(*args, **kwargs)
+            with db.begin() as conn:
+                if case == "removed":
+                    conn.execute(delete(supervisors_table))
+                else:
+                    _insert_portal_login(conn, company_id, "ny@example.com")
+
+        monkeypatch.setattr(
+            reminders.email_service, "send_certificate_expiry_summary_email", change_portal,
+        )
+
+    result = _schedule()
+    should_send = case in {"active", "hash_link"}
+    assert result.sent_supervisor_emails == int(should_send)
+    assert (("supervisor", email) in configured_reminders) == should_send
 
 
 def _insert_hash_linked_certificate(db):
