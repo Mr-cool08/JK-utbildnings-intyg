@@ -254,6 +254,10 @@ Kontrollera om kontot redan har aktiverats innan du skickar igen.
 
 ### Hur skickar jag påminnelser om intyg som snart går ut?
 
+Privatpersoner får sin egen sammanfattning. Företag får en länk till företagsportalen.
+Intyg och datum visas där efter inloggning och behörighetskontroll. Kontrollera
+företagets inloggning om en äldre kontakt saknar åtkomst.
+
 1. Öppna **Påminnelser**. I **Förhandsgranskning** ser du datumgränsen och antalet intyg och mottagare. Inget skickas när du öppnar sidan.
 2. Om du vill ändra framförhållningen anger du **Antal månader före intygets utgångsdatum** och väljer **Spara**. Då uppdateras urvalet direkt. Inga mejl skickas och månadsschemat är oförändrat.
 3. Kontrollera antalet mottagare under **Utskick vid manuell körning**. Välj **Bekräfta manuell körning** för att skicka.

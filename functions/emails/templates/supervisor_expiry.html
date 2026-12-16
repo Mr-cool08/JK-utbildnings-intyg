@@ -1,16 +1,7 @@
 {% extends "layout.html" %}
 {% block content %}
 <p>Hej,</p>
-<p>Följande intyg för {{ company }} förfaller inom kort:</p>
-{% for user in users %}
-<p><strong>{{ user.get("user_name", "Anslutet konto") }}</strong></p>
-<ul>
-    {% for certificate in user.get("certificates", []) %}
-    <li><strong>{{ certificate.get("display_name", "Intyg") }}</strong> – går ut <div style='color:red'>{{ certificate.get("expires_on", "okänt datum") }}</div></li>
-    {% endfor %}
-</ul>
-{% endfor %}
-<p>Logga in på företagskontot:</p>
+<p>Logga in på företagskontot för att kontrollera intygens giltighetstider.</p>
 {% include "action_button.html" %}
 {% endblock %}
 {# Copyright (c) Liam Suorsa and Mika Suorsa #}

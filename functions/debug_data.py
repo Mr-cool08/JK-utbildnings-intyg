@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from PIL import Image, ImageDraw, ImageFont
 from sqlalchemy import func, insert, select, text, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
 from config_loader import is_dev_mode
@@ -320,8 +321,11 @@ def _populate(conn: Connection, password: str) -> None:
             result={"error_codes": ["smtp_anslutningsfel"]},
         )
     )
+    # En tidigare start kan ha registrerat besök innan testkontona skapades.
     conn.execute(
-        insert(db.daily_visitors_table),
+        sqlite_insert(db.daily_visitors_table).on_conflict_do_nothing(
+            index_elements=[db.daily_visitors_table.c.day],
+        ),
         [
             {"day": today - timedelta(days=days), "visitors": count}
             for days, count in enumerate((18, 43, 26, 22, 38, 12, 9))

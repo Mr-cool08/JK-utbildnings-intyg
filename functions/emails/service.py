@@ -512,14 +512,14 @@ def send_supervisor_expiry_summary_email(
     *,
     months: int = 6,
 ) -> bool:
-    """Skicka samlingsmejl om intyg som snart går ut till ett företagskonto."""
+    """Skicka en neutral påminnelse med länk till företagskontot."""
 
-    title = "Intyg för anslutna konton som snart går ut"
+    # Behåll anropssignaturen men lämna inga kunduppgifter till mejlmallen.
+    del company_name, expiring_by_user, months
+    title = "Påminnelse om att kontrollera intyg"
     body = render_email(
         "supervisor_expiry.html",
         title,
-        company=(company_name or "").strip() or "företagskontot",
-        users=expiring_by_user,
         url=build_app_url("/foretagskonto"),
         label="Öppna företagskonto",
     )

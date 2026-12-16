@@ -1396,6 +1396,8 @@ def _send_reminder_recipient(
                 item.owner_hash, {"user_name": item.owner_name, "certificates": []},
             )
             entry["certificates"].append(item.preview.summary())
+        # Behörigheten kan dras in efter omkontrollen, även under SMTP-leveransen.
+        # Visa därför intygsdetaljerna först efter inloggning i företagsportalen.
         sent = email_service.send_supervisor_expiry_summary_email(
             recipient.resolved_email, recipient.recipient_name,
             _sort_supervisor_user_groups(users), months=reminder_months,

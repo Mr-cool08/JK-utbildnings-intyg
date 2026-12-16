@@ -53,6 +53,8 @@ def test_reminder_info_page_explains_actual_private_and_company_flow(empty_db):
         "Efter ett lyckat utskick kan intyget påminnas igen vid en",
         "Bevakningen startar först när intyget har ett registrerat",
         "Privatkontots ägare får en egen sammanfattning.",
+        "Mejlet innehåller inga namn, intyg eller datum.",
+        "Efter inloggning får företaget",
         "företaget också en separat översikt, grupperad per kopplad",
         "Få åtkomst först efter att privatpersonen har godkänt kopplingen.",
         "Bildfiler sparas som PDF",

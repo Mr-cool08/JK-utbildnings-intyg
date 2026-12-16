@@ -15,7 +15,10 @@ använder sina befintliga gränssnitt.
   på namn, fullständig e-postadress eller internt ID. Ange hela adressen för
   att även hitta äldre konton med hashad e-post. Under **Företag** och
   **Ansökningar** kan du söka på organisationsnummer. Administrativa åtkomständringar
-  bekräftas och revisionsloggas.
+  bekräftas och revisionsloggas. Om en äldre företagsinloggning innehåller
+  tabbar eller radbrytningar runt adressen kan den blockera en annan
+  inloggning men ger ingen åtkomst. Granska ägarskapet och vilande kopplingar
+  innan du rättar uppgifterna.
 - **Ladda upp intyg** tar emot flera filer till ett befintligt konto.
   Resultatet visas per fil. Godkända filer sparas direkt och ett nytt
   försök med samma uppladdningskvitto hoppar över redan sparade rader.

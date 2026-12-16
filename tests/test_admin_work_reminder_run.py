@@ -30,12 +30,16 @@ KEY = b"test-only-reminder-confirmation-key"
 
 
 @pytest.fixture
-def configured_reminders(monkeypatch):
+def reminder_environment(monkeypatch):
     monkeypatch.setenv("CERTIFICATE_EXPIRY_REMINDERS_ENABLED", "true")
     monkeypatch.setenv("CERTIFICATE_EXPIRY_REMINDER_MONTHS", "6")
     monkeypatch.setenv("CERTIFICATE_EXPIRY_REMINDER_DUPLICATE_GUARD_MINUTES", "60")
     monkeypatch.setenv("DISABLE_EMAILS", "false")
     monkeypatch.delenv("ADMIN_EMAIL", raising=False)
+
+
+@pytest.fixture
+def configured_reminders(monkeypatch, reminder_environment):
     calls = []
 
     def private(email, *_args, **_kwargs):
@@ -275,6 +279,59 @@ def _insert_portal_login(conn, company_id, reference, *, pending=False):
     table = pending_supervisors_table if pending else supervisors_table
     fields = {} if pending else {"password": "test"}
     conn.execute(table.insert().values(email=reference, name="Testkontakt", **fields))
+
+
+@pytest.mark.parametrize("manual", [False, True], ids=["scheduled", "manual"])
+def test_company_reminders_disclose_no_details_if_access_changes_at_delivery(
+    empty_db, reminder_environment, monkeypatch, manual,
+):
+    pdf_id = _insert_certificate(empty_db)
+    person = hash_value("9001011234")
+    revoked = "a@example.com"
+    retained = "b@example.com"
+    with empty_db.begin() as conn:
+        conn.execute(update(users_table).values(personnummer=person))
+        conn.execute(update(user_pdfs_table).values(personnummer=person))
+        for email, orgnr in [(revoked, "5569668337"), (retained, "5560160680")]:
+            company_id = conn.scalar(companies_table.insert().values(
+                name="Testbolaget", orgnr=orgnr,
+            ).returning(companies_table.c.id))
+            _insert_portal_login(conn, company_id, email)
+            conn.execute(supervisor_connections_table.insert().values(
+                supervisor_email=email, user_personnummer=person,
+            ))
+
+    messages = {}
+
+    def capture(email, subject, body):
+        # Återkalla en koppling efter sista kontrollen när mejlet lämnas till transporten.
+        if email == revoked:
+            with empty_db.begin() as conn:
+                conn.execute(delete(supervisor_connections_table).where(
+                    supervisor_connections_table.c.supervisor_email == revoked,
+                ))
+        messages[email] = subject, body
+        return True
+
+    monkeypatch.setattr(reminders.email_service, "send_email", capture)
+    result = _confirm(_preview().confirmation) if manual else _schedule()
+    assert result.sent_private_emails == 1
+    assert result.sent_supervisor_emails == 2
+    assert _certificate_month(empty_db, pdf_id) == "2026-12"
+    assert not supervisor_has_access(revoked, person, "5569668337")
+    assert supervisor_has_access(retained, person, "5560160680")
+    assert "Provintyg.pdf" in messages["person1@example.com"][1]
+    assert messages[revoked] == messages[retained]
+    subject, body = messages[revoked]
+    assert subject == "Påminnelse om att kontrollera intyg"
+    assert re.findall(r"href='([^']+)'", body) == [
+        reminders.email_service.build_app_url("/foretagskonto"),
+    ]
+    for detail in (
+        "Testbolaget", "Testkontakt", "Testperson", person, "@example.com",
+        "Provintyg.pdf", "2027-02-01", "5569668337", "5560160680",
+    ):
+        assert detail not in body
 
 
 @pytest.mark.parametrize("hashed_membership", [False, True])

@@ -271,7 +271,8 @@ def _activation_history_item(
         pending_user_id=row.pending_user_id,
         activated_user_id=row.activated_user_id,
         queued_at=row.queued_at,
-        last_attempt_at=row.last_attempt_at,
+        # Jobbet behåller historiken vid adressbyte. Visa bara försök för aktuell mottagare.
+        last_attempt_at=row.last_attempt_at if row.attempts else None,
         status=status,
         error_code=error_code,
         attempts=row.attempts,

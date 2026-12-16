@@ -210,6 +210,19 @@ def test_incomplete_initialization_is_rolled_back(debug_db, monkeypatch):
     assert debug_data.ensure_debug_data()
 
 
+def test_debug_initialization_preserves_existing_visitor_counts(debug_db):
+    day = date.today() - timedelta(days=1)
+    stats = db.daily_visitors_table
+    with debug_db.begin() as conn:
+        conn.execute(insert(stats).values(day=day, visitors=123))
+    assert debug_data.ensure_debug_data()
+    assert not debug_data.ensure_debug_data()
+    with debug_db.connect() as conn:
+        assert conn.scalar(select(stats.c.visitors).where(stats.c.day == day)) == 123
+        assert conn.scalar(select(func.count()).select_from(stats)) == 7
+        assert conn.scalar(select(db.admin_accounts_table.c.id)) is not None
+
+
 def test_preexisting_account_is_never_replaced(debug_db):
     person = hash_value("9001010017")
     with debug_db.begin() as conn:

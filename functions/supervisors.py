@@ -719,17 +719,21 @@ def _portal_access_scope(
     active, pending = credentials
 
     member = company_users_table.c
-    # Portalens äldre medlemsrader kan ha yttre blanktecken som SQL-trim missar.
-    # Kontrollera även dessa i Python så att en andra ägare aldrig förbises.
-    field, exceptional = _company_email_sql_scope(conn, member.email)
-    candidates = select(member.company_id, member.email).where(
+    # Äldre stavningar ska avslöja motstridiga ägare men får inte ge ny åtkomst.
+    # Använd samma krav på medlemsraden som vid komplettering av äldre konton.
+    _, exceptional = _company_email_sql_scope(conn, member.email)
+    readable_member = company_email_reference_matches(conn, member.email, tuple(normalized_family))
+    candidates = select(member.company_id, member.id, member.email, readable_member).where(
         member.role == "foretagskonto",
-        or_(exceptional, func.lower(func.trim(field)).in_(normalized_family)),
+        or_(exceptional, readable_member),
     )
-    company_ids = [
-        key for key, email in conn.execute(candidates)
-        if email and email.strip().lower() in normalized_family
-    ]
+    company_ids = []
+    readable_ids = set()
+    for key, member_id, email, matches in conn.execute(candidates):
+        if email and email.strip().lower() in normalized_family:
+            company_ids.append(key)
+            if matches:
+                readable_ids.add(member_id)
     portals = get_company_portal_logins(conn, tuple({key for key in company_ids if key is not None}))
     owners = {
         key: portal.login_id
@@ -739,6 +743,8 @@ def _portal_access_scope(
     if len(owners) > 1 or (company_id is not None and company_id not in owners):
         return _PortalAccessScope(())
     owner = next(iter(owners.items()), None)
+    if owner is not None and owner[1] not in readable_ids:
+        return _PortalAccessScope(())
     if not owners or len(company_ids) != 1 or active != {reference} or pending:
         return _PortalAccessScope((reference,), owner, password_version)
     return _PortalAccessScope(

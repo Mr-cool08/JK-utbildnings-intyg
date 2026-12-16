@@ -97,11 +97,15 @@ def test_legacy_portal_membership_checks_ownership(request, db_fixture, hashed):
     reference = hash_value(address) if hashed else address
     first, second = "5569668337", "5566778899"
     with engine.begin() as conn:
-        _company(conn, first, "Första", "\r\n" + address.upper() + "\t")
+        first_id = _company(conn, first, "Första", "\r\n" + address.upper() + "\t")
         conn.execute(insert(database.supervisors_table).values(
             name="Äldre testinloggning", email=reference, password=token_urlsafe(24),
         ))
 
+    members = database.company_users_table
+    assert get_supervisor_login_details_for_orgnr(first) is None
+    with engine.begin() as conn:
+        conn.execute(update(members).where(members.c.company_id == first_id).values(email=address))
     login = get_supervisor_login_details_for_orgnr(first)
     assert login and login["email_hash"] == reference
     assert login["email"] == address
@@ -109,11 +113,45 @@ def test_legacy_portal_membership_checks_ownership(request, db_fixture, hashed):
         other = _company(conn, second, "Andra", "inloggning\r\n@example.net")
     assert get_supervisor_login_details_for_orgnr(second) is None
     assert get_supervisor_login_details_for_orgnr(first) == login
+    for competing in ("\r\n" + address.upper() + "\t", reference if hashed else address.upper()):
+        with engine.begin() as conn:
+            conn.execute(
+                update(members).where(members.c.company_id == other).values(email=competing)
+            )
+        assert get_supervisor_login_details_for_orgnr(first) is None
+        assert get_supervisor_login_details_for_orgnr(second) is None
+
+
+@pytest.mark.parametrize("db_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgresql"])
+@pytest.mark.parametrize(
+    "membership,credential", [("clear", "clear"), ("clear", "hash"), ("hash", "hash")],
+)
+def test_legacy_portal_membership_cannot_reactivate_dormant_access(
+    request, db_fixture, membership, credential,
+):
+    engine = request.getfixturevalue(db_fixture)
+    orgnr = "5569668337"
+    address = "vilande@example.net"
+    hashed = hash_value(address)
+    stored = hashed if membership == "hash" else address
+    reference = hashed if credential == "hash" else address
+    identity = hash_value(PERSONNUMMER)
+    _account(engine)
     with engine.begin() as conn:
-        members = database.company_users_table
-        conn.execute(update(members).where(members.c.company_id == other).values(email=reference))
-    assert get_supervisor_login_details_for_orgnr(first) is None
-    assert get_supervisor_login_details_for_orgnr(second) is None
+        company_id = _company(conn, orgnr, "Exempelföretaget", stored)
+        conn.execute(insert(database.supervisors_table).values(
+            name="Äldre testinloggning", email=reference, password=token_urlsafe(24),
+        ))
+        conn.execute(insert(database.supervisor_connections_table).values(
+            supervisor_email=reference, user_personnummer=identity,
+        ))
+    assert supervisor_has_access(reference, identity, orgnr)
+    with engine.begin() as conn:
+        _company_login(conn, company_id, "\r\n" + stored + "\t")
+    # Den valda raden är avvikande. En äldre rad i samma företag får inte ge åtkomst.
+    assert get_supervisor_login_details_for_orgnr(orgnr) is None
+    assert not supervisor_has_access(reference, identity, orgnr)
+    assert not supervisor_has_access(reference, identity)
 
 
 @pytest.mark.parametrize(

@@ -296,6 +296,8 @@ def test_person_activation_shares_retry_cap_until_address_changes(
         queued = _activation_job(engine, job_id)
         assert (queued["state"], queued["attempts"], queued["manual_retries"]) == ("koat", 1, 1)
         assert queued["last_attempt_at"] == failed["last_attempt_at"]
+        (retry,) = internal_activation.activation_retry_candidates([job_id])
+        assert retry.last_attempt_at == failed["last_attempt_at"]
         assert queued["invitation_id"] != failed["invitation_id"]
         assert internal_activation.dispatch_next_activation(KEY)
 
@@ -313,10 +315,16 @@ def test_person_activation_shares_retry_cap_until_address_changes(
         fresh = _activation_job(engine, job_id)
         assert (fresh["state"], fresh["attempts"], fresh["manual_retries"]) == ("koat", 0, 0)
         assert fresh["last_attempt_at"] == exhausted["last_attempt_at"]
+        (new_recipient,) = internal_activation.activation_retry_candidates([job_id])
+        assert new_recipient.recipient == "n***@e***"
+        assert new_recipient.last_attempt_at is None
         assert internal_activation.dispatch_next_activation(KEY)
 
     delivered = _activation_job(engine, job_id)
     assert delivered["state"] == "accepterat_av_smtp"
+    (sent,) = internal_activation.activation_retry_candidates([job_id])
+    assert sent.last_attempt_at is not None
+    assert sent.last_attempt_at == delivered["last_attempt_at"]
     assert attempts == [EMAIL, EMAIL, new_email]
 
 

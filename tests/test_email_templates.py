@@ -26,17 +26,17 @@ def _capture_send_email(monkeypatch):
 def test_email_layout_preserves_html_and_escapes_text_and_button_url_once():
     url = "https://example.test/intyg?namn=O'Neil&kurs=\"HLR\""
     body = email_service.render_email(
-        "supervisor_expiry.html",
+        "certificate_expiry.html",
         "Intyg & kurser <Väst>",
-        company="Redo <AB>",
-        users=[{"user_name": "Åsa & Örjan", "certificates": [{"display_name": "Test <A>"}]}],
+        recipient="Åsa & Örjan",
+        certificates=[{"display_name": "Redo <AB>"}, {"display_name": "Test <A>"}],
         url=url,
         label="Öppna & läs <intyget>",
         footer_text="Frågor & svar <Göteborg>",
     )
 
-    assert "<p><strong>Åsa &amp; Örjan</strong></p>" in body
-    assert "Redo &lt;AB&gt;" in body
+    assert "<p>Hej Åsa &amp; Örjan,</p>" in body
+    assert "<strong>Redo &lt;AB&gt;</strong>" in body
     assert "<strong>Test &lt;A&gt;</strong>" in body
     assert "Intyg &amp; kurser &lt;Väst&gt;" in body
     assert "Öppna &amp; läs &lt;intyget&gt;" in body
@@ -168,11 +168,16 @@ def test_send_supervisor_expiry_summary_email(monkeypatch):
     normalized_body = " ".join(captured["body"].split())
 
     assert captured["recipient"] == "foretag@example.com"
-    assert captured["subject"] == "Intyg för anslutna konton som snart går ut"
-    assert "AT&amp;T AB" in normalized_body
-    assert "Anna Andersson" in normalized_body
-    assert "Truckkort" in normalized_body
-    assert "https://staging.utbildningsintyg.se/foretagskonto" in normalized_body
+    assert captured["subject"] == "Påminnelse om att kontrollera intyg"
+    assert captured["attachments"] is None
+    expected_text = "Logga in på företagskontot för att kontrollera intygens giltighetstider."
+    assert expected_text in normalized_body
+    assert re.findall(r"href='([^']+)'", normalized_body) == [
+        "https://staging.utbildningsintyg.se/foretagskonto",
+    ]
+    for detail in ("AT&T AB", "Anna Andersson", "foretag@example.com", "Truckkort", "2026-08-10"):
+        assert detail not in captured["subject"]
+        assert detail not in unescape(normalized_body)
 
 
 def test_send_email_skips_when_disable_emails_enabled(monkeypatch):

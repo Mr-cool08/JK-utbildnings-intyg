@@ -98,6 +98,12 @@ Compose-fil. Se [start, uppdatering och verifiering av det interna API:t](INTERN
 
 ## Utgångspåminnelser
 
+Företag får en neutral påminnelse med en länk till företagsportalen vid både
+manuella och schemalagda utskick. Namn, intyg och utgångsdatum visas först
+efter inloggning och behörighetskontroll. Äldre mottagare utan ett aktivt
+företagskonto behöver hjälp med åtkomsten. Privatkonton får fortsatt sin
+egen sammanfattning via e-post.
+
 Tjänsten `expiry_reminder` ligger i profilen `jobs`. Den kör
 `python -m scripts.send_expiry_reminders` en gång och avslutas sedan.
 Ange tjänsten direkt vid bygge och körning. Aktivera aldrig `jobs` globalt
