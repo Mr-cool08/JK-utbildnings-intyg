@@ -117,6 +117,9 @@ nätverksadress med `DEV_MODE=true` och `APP_DEV_HOST`.
 På Render startar samma kommando Gunicorn på den port tjänsten anger. En
 worker initierar databasen i sin egen process. Antalet trådar och serverns
 tidsgräns följer produktionsbildens standardvärden.
+På Render används HTTPS och sessionskakan har alltid flaggan `Secure`.
+Förhandsvisningen med `DEV_MODE=true` visar testkonton för besökare.
+Använd bara syntetiska data där och håll riktiga mejlutskick avstängda.
 Flask-felsökaren och automatisk omladdning aktiveras bara vid lokal
 loopbackbindning med `DEV_MODE=true`. Produktionsbilden använder också Gunicorn.
 Varje Gunicorn-process i produktionsbilden använder en egen PostgreSQL-pool.

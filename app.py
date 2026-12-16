@@ -471,10 +471,11 @@ def _deliver_debug_activations(response: Response) -> Response:
 def create_app() -> Flask:
     configure_root_logging()
     dev_mode = is_dev_mode()
+    on_render = as_bool(os.getenv("RENDER"))
     app = Flask(__name__)
     app.config.update(
         DEV_MODE=dev_mode,
-        DEBUG=dev_mode and not as_bool(os.getenv("RENDER")),
+        DEBUG=dev_mode and not on_render,
         APP_TIMEZONE=_configure_timezone(),
         MAX_CONTENT_LENGTH=UPLOAD_MAX_BYTES,
     )
@@ -485,6 +486,9 @@ def create_app() -> Flask:
 
     if not dev_mode:
         app.secret_key = _resolve_secret_key()
+    if on_render:
+        app.config.update(SESSION_COOKIE_SECURE=True, PREFERRED_URL_SCHEME="https")
+    elif not dev_mode:
         app.config["SESSION_COOKIE_SECURE"] = as_bool(os.getenv("SESSION_COOKIE_SECURE"))
         scheme = os.getenv("PREFERRED_URL_SCHEME", "").strip().lower()
         if scheme in {"http", "https"}:

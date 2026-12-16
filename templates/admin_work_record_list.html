@@ -68,7 +68,7 @@
         </label>
         <div class="admin-actions">
             <button type="submit" class="button">Sök</button>
-            <a href="{{ url_for(endpoint) }}">Återställ filter</a>
+            <a href="{{ url_for(endpoint, person=link_person.id) if listing == 'companies' and link_person else url_for(endpoint) }}">Återställ filter</a>
         </div>
     </form>
 </section>

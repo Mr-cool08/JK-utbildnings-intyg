@@ -72,6 +72,8 @@ def test_render_retains_dev_mode_without_flask_debug(monkeypatch, debug_db):
     root = logging.getLogger()
     try:
         flask_app = app.create_app()
+        assert flask_app.config["SESSION_COOKIE_SECURE"] is True
+        assert flask_app.config["PREFERRED_URL_SCHEME"] == "https"
         assert flask_app.config["DEV_MODE"] is True
         assert flask_app.debug is False
         assert root.getEffectiveLevel() == logging.DEBUG

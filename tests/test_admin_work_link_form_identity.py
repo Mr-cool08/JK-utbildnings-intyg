@@ -242,6 +242,10 @@ def test_current_private_account_preview_proposes_access(empty_db, company_page,
         assert person.status_code == 200
         listing = f"/admin/foretag?person={person_id}"
         assert f'href="{listing}"' in person.get_data(as_text=True)
+        filtered = client.get(f"{listing}&q=EjTraff&sort=newest")
+        assert f'href="{listing}">Återställ filter</a>' in filtered.get_data(as_text=True)
+        regular = client.get("/admin/foretag?q=EjTraff")
+        assert 'href="/admin/foretag">Återställ filter</a>' in regular.get_data(as_text=True)
         assert f'href="{company_url}?person={person_id}' in client.get(listing).get_data(
             as_text=True
         )
