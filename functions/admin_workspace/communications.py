@@ -39,6 +39,7 @@ ACTIVATION_LABELS = {
 ACTIVATION_ERRORS = {
     **outbound_mail.ERROR_REASONS,
     "smtp_avstangt": "E-postutskick är avstängda i driftmiljön.",
+    "aktiveringslank_utgangen": "Aktiveringslänken har gått ut.",
     "utganget": "Aktiveringslänken har gått ut.",
     "internt_fel": "Aktiveringsutskicket kunde inte förberedas.",
 }

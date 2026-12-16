@@ -359,6 +359,26 @@ def test_worker_retries_transient_failures_and_records_terminal_status(queued_ac
         assert conn.scalar(select(functions.pending_users_table.c.id)) is not None
 
 
+def test_admin_history_explains_expiry_before_delivery(queued_account, monkeypatch):
+    engine, job_id = queued_account
+    messages = _record_mail(monkeypatch)
+    storage = internal_activation.internal_activations_table
+    with engine.begin() as conn:
+        conn.execute(
+            update(storage)
+            .where(storage.c.id == job_id)
+            .values(expires_at=datetime.now(timezone.utc) - timedelta(seconds=1))
+        )
+
+    assert internal_activation.dispatch_next_activation(KEY)
+    assert messages == []
+    with app.app.test_client() as client:
+        sign_in_admin(client)
+        page = client.get("/admin/utskick/aktiveringsko")
+        assert page.status_code == 200
+        assert "Aktiveringslänken har gått ut." in page.get_data(as_text=True)
+
+
 def test_expired_invitation_cannot_activate_new_account(queued_account, monkeypatch):
     engine, job_id = queued_account
     messages = _record_mail(monkeypatch)
