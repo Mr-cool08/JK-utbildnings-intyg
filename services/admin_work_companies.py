@@ -1356,7 +1356,7 @@ def _connection_target_access_references(
 
 def get_company(
     company_id: int, *, people_page: int = 1, requests_page: int = 1, per_page: int = 25,
-    person_id: int | None = None, pending_person: bool = False,
+    person_id: int | None = None, pending_person: bool = False, proposals_page: int = 1,
 ) -> dict[str, Any] | None:
     with get_engine().connect() as conn:
         row = _find_company_rows(conn, (company_id,)).get(company_id)
@@ -1387,6 +1387,7 @@ def get_company(
         )
         if person_filter is not None:
             pending_filter = and_(pending_filter, false() if pending_person else person_filter)
+        link_proposals, more_proposals = _link_proposal_list(conn, pending_filter, proposals_page)
         history = (
             conn.execute(
                 select(
@@ -1415,7 +1416,8 @@ def get_company(
             "connection_total": connection_total,
             "requests": requests,
             "request_total": request_total,
-            "link_proposals": _link_proposal_list(conn, pending_filter),
+            "link_proposals": link_proposals,
+            "more_proposals": more_proposals,
             "link_history": history,
         }
 
@@ -1702,8 +1704,8 @@ def _store_link_proposal(
 
 
 def _link_proposal_list(
-    conn: Connection, condition: ColumnElement[bool],
-) -> list[dict[str, Any]]:
+    conn: Connection, condition: ColumnElement[bool], page: int,
+) -> tuple[list[dict[str, Any]], bool]:
     proposals = admin_company_link_proposals_table
     target = companies_table.alias("proposal_target")
     origin = companies_table.alias("proposal_origin")
@@ -1719,21 +1721,30 @@ def _link_proposal_list(
         .join(company_users_table, login.id == proposals.c.login_id)
         .join(users_table, person.id == proposals.c.person_id)
         .outerjoin(origin, origin.c.id == proposals.c.source_company_id)
-    ).where(condition).order_by(proposals.c.id.desc()).limit(_BATCH)
-    return [dict(row) for row in conn.execute(query).mappings()]
+    ).where(condition).order_by(proposals.c.id.desc())
+    # Ett extra förslag visar om nästa sida finns utan att räkna alla förslag.
+    offset, limit = _window(page, _BATCH)
+    page_query = query.offset(offset).limit(limit + 1)
+    rows = conn.execute(page_query).mappings().all()
+    return [dict(row) for row in rows[:limit]], len(rows) > limit
 
 
 def person_link_proposals(
-    conn: Connection, person_id: int,
-) -> list[dict[str, Any]]:
-    return _link_proposal_list(conn, admin_company_link_proposals_table.c.person_id == person_id)
+    conn: Connection, person_id: int, page: int,
+) -> tuple[list[dict[str, Any]], bool]:
+    matches = admin_company_link_proposals_table.c.person_id == person_id
+    return _link_proposal_list(conn, matches, page)
+
+
+def link_proposal_page(personnummer_hash: str, page: int) -> tuple[list[dict[str, Any]], bool]:
+    if not _is_valid_hash(personnummer_hash):
+        return [], False
+    with get_engine().connect() as conn:
+        return _link_proposal_list(conn, users_table.c.personnummer == personnummer_hash, page)
 
 
 def list_link_proposals(personnummer_hash: str) -> list[dict[str, Any]]:
-    if not _is_valid_hash(personnummer_hash):
-        return []
-    with get_engine().connect() as conn:
-        return _link_proposal_list(conn, users_table.c.personnummer == personnummer_hash)
+    return link_proposal_page(personnummer_hash, 1)[0]
 
 
 def decide_link_proposal(

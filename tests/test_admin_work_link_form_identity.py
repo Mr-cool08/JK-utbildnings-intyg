@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from html.parser import HTMLParser
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from sqlalchemy import select
@@ -129,6 +130,65 @@ def _person(conn, identity, email=_PERSON_EMAIL):
     ).inserted_primary_key[0]
 
 
+def _seed_proposal_pages(engine):
+    # Det äldsta förslaget tillhör både den valda personen och det valda företaget.
+    # De övriga förslagen hör bara till en av dem och ska filtreras före sidindelning.
+    proposals = admin_company_link_proposals_table
+    with engine.begin() as conn:
+        person_id = _person(conn, _ORIGINAL)
+        company_id, login_id = conn.execute(
+            select(company_users_table.c.company_id, company_users_table.c.id)
+            .where(company_users_table.c.email == _ADDRESS)
+        ).one()
+        common = {"actor_id": 1, "person_version": _ANCHOR, "target_version": _REPLACEMENT}
+        oldest_id = conn.execute(
+            proposals.insert().values(
+                **common, person_id=person_id, company_id=company_id, login_id=login_id,
+            )
+        ).inserted_primary_key[0]
+        people = conn.scalars(
+            users_table.insert().returning(users_table.c.id),
+            [
+                {
+                    "username": f"Annan testperson {i}",
+                    "email": f"person{i}@example.test",
+                    "personnummer": f"{i:064x}",
+                    "password": "syntetiskt",
+                }
+                for i in range(1, 51)
+            ],
+        ).all()
+        companies = conn.scalars(
+            companies_table.insert().returning(companies_table.c.id),
+            [{"name": f"Testföretag {i}", "orgnr": f"556700{i:04d}"} for i in range(1, 51)],
+        ).all()
+        logins = conn.execute(
+            company_users_table.insert().returning(
+                company_users_table.c.company_id, company_users_table.c.id,
+            ),
+            [
+                {
+                    "company_id": key,
+                    "role": "foretagskonto",
+                    "name": f"Testkontakt {key}",
+                    "email": f"kontakt{key}@example.test",
+                }
+                for key in companies
+            ],
+        ).all()
+        conn.execute(
+            proposals.insert(),
+            [
+                {**common, "person_id": key, "company_id": company_id, "login_id": login_id}
+                for key in people
+            ] + [
+                {**common, "person_id": person_id, "company_id": target, "login_id": login}
+                for target, login in logins
+            ],
+        )
+    return person_id, oldest_id
+
+
 def _request(conn, source, identity):
     data = {"user_personnummer": identity, "created_at": _CREATED}
     if source == "person":
@@ -164,6 +224,82 @@ def _snapshot(engine):
 def _assert_unchanged(engine, before):
     after = _snapshot(engine)
     assert [name for name in before if before[name] != after[name]] == []
+
+
+class _PageLinks(HTMLParser):
+    def __init__(self, html):
+        super().__init__()
+        self.links = {}
+        self.href = None
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self.href = dict(attrs).get("href")
+
+    def handle_data(self, data):
+        if self.href and data.strip():
+            self.links[data.strip()] = self.href
+
+    def handle_endtag(self, tag):
+        if tag == "a":
+            self.href = None
+
+
+def _check_proposal_pages(client, url, filters, newer, oldest):
+    first = client.get(url, query_string=filters)
+    assert first.status_code == 200
+    html = first.get_data(as_text=True)
+    assert html.count(newer) == 50
+    assert oldest not in html
+    links = _PageLinks(html).links
+    assert "Nyare kopplingsförslag" not in links
+    older = links["Äldre kopplingsförslag"]
+    query = parse_qs(urlsplit(older).query)
+    assert query["proposals_page"] == ["2"]
+    assert all(query[key] == [value] for key, value in filters.items())
+
+    second = client.get(older)
+    assert second.status_code == 200
+    html = second.get_data(as_text=True)
+    assert newer not in html
+    assert html.count(oldest) == 1
+    links = _PageLinks(html).links
+    assert "Äldre kopplingsförslag" not in links
+    back = links["Nyare kopplingsförslag"]
+    query = parse_qs(urlsplit(back).query)
+    assert all(query[key] == [value] for key, value in filters.items())
+    assert client.get(back).get_data(as_text=True).count(newer) == 50
+    empty = client.get(url, query_string={**filters, "proposals_page": 3})
+    restart = _PageLinks(empty.get_data(as_text=True)).links["Visa kopplingsförslag från början"]
+    assert client.get(restart).get_data(as_text=True).count(newer) == 50
+    return second
+
+
+@pytest.mark.parametrize("db_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgresql"])
+def test_proposal_paging_keeps_private_and_admin_views_scoped(request, db_fixture):
+    engine = request.getfixturevalue(db_fixture)
+    admin, company_url = _create_company_page(engine)
+    person_id, oldest_id = _seed_proposal_pages(engine)
+    private = app.test_client()
+    sign_in_private_session(private, _ORIGINAL)
+    dashboard = _check_proposal_pages(
+        private, "/dashboard", {}, "Testföretag ", "Exempelföretaget",
+    )
+    assert f'/dashboard/kopplingsforslag/{oldest_id}"' in dashboard.get_data(as_text=True)
+    _check_proposal_pages(
+        admin, f"/admin/konton/active/{person_id}", {"q": "Vald", "page": "3"},
+        "Testföretag ", "Exempelföretaget",
+    )
+    company = _check_proposal_pages(
+        admin, company_url, {"q": "Exempel", "people_page": "2", "requests_page": "3"},
+        "Annan testperson ", _PERSON_NAME,
+    )
+    _post_fields(company, action="withdraw_proposal", proposal_id=str(oldest_id))
+    filtered = admin.get(company_url, query_string={"person": person_id})
+    _post_fields(filtered, action="withdraw_proposal", proposal_id=str(oldest_id))
+    assert "Annan testperson " not in filtered.get_data(as_text=True)
+    assert "Äldre kopplingsförslag" not in filtered.get_data(as_text=True)
 
 
 def test_stale_grant_does_not_follow_reused_highest_private_account_id(

@@ -5,7 +5,7 @@ from secrets import token_urlsafe
 from threading import Barrier, Event
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 
 from functions import applications
 from functions.database import (
@@ -157,6 +157,46 @@ def test_list_normalizes_older_spellings_once_per_column(request, db_fixture, mo
     second, second_total = legacy.list_logins(page=2, per_page=1)
     assert first_total == second_total == 2
     assert first + second == rows
+
+
+@pytest.mark.parametrize("db_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgres"])
+def test_list_fetches_memberships_once_per_partition(request, db_fixture):
+    engine = request.getfixturevalue(db_fixture)
+    owner = _company(engine)
+    addresses = [
+        "mål@example.test", ADDRESS, hash_value(ADDRESS), "dubbel@example.test",
+        *[f"kontakt{i}@example.test" for i in range(96)], "ägd@example.test",
+    ]
+    with engine.begin() as conn:
+        conn.execute(
+            pending_supervisors_table.insert(),
+            [
+                {"id": index, "name": "Kontakt", "email": address}
+                for index, address in enumerate(addresses, 1)
+            ],
+        )
+    single = _unassigned_membership(engine, "\tMÅL@EXAMPLE.TEST\u2003")
+    _unassigned_membership(engine, hash_value(ADDRESS))
+    _unassigned_membership(engine, " DUBBEL@EXAMPLE.TEST ")
+    _unassigned_membership(engine, hash_value("dubbel@example.test"))
+    _unassigned_membership(engine, "\tÄGD@EXAMPLE.TEST\t", company_id=owner)
+    queries = []
+
+    def record_memberships(_conn, _cursor, statement, _params, _context, _many):
+        if "FROM company_users LEFT OUTER JOIN companies" in statement:
+            queries.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record_memberships)
+    try:
+        rows, total = legacy.list_logins(per_page=4)
+    finally:
+        event.remove(engine, "before_cursor_execute", record_memberships)
+
+    assert len(queries) == 2
+    assert total == 100
+    assert rows == [legacy.get_login("pending", login_id) for login_id in range(1, 5)]
+    assert rows[0]["legacy_membership_id"] == single
+    assert all(row["needs_review"] and not row["can_attach"] for row in rows[1:])
 
 
 def test_standalone_legacy_contact_accepts_only_matching_address(legacy_db):

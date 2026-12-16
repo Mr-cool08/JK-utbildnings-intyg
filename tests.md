@@ -13,7 +13,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 
 ## Nuvarande omfattning
 
-- Totalt antal tester: **1871**
+- Totalt antal tester: **1879**
 - Antal testfiler: **101**
 - Testerna täcker publika flöden, adminpanel, användardashboard, företagskonton, PDF-hantering, PDF-skanning, loggning, säkerhet, Docker, statussida, prestanda och drift.
 
@@ -51,9 +51,9 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - `tests/test_admin_work_company_service.py` - 144 tester
 - `tests/test_admin_work_deletion_notice.py` - 17 tester
 - `tests/test_admin_work_legacy_company_history.py` - 2 tester
-- `tests/test_admin_work_legacy_company_logins.py` - 33 tester
+- `tests/test_admin_work_legacy_company_logins.py` - 35 tester
 - `tests/test_admin_work_legacy_company_routes.py` - 11 tester
-- `tests/test_admin_work_link_form_identity.py` - 13 tester
+- `tests/test_admin_work_link_form_identity.py` - 15 tester
 - `tests/test_admin_work_outbound_mail.py` - 47 tester
 - `tests/test_admin_work_people.py` - 45 tester
 - `tests/test_admin_work_records.py` - 11 tester
@@ -75,7 +75,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - `tests/test_database_logic.py` - 63 tester
 - `tests/test_debug_copy_ui.py` - 2 tester
 - `tests/test_debug_data.py` - 8 tester
-- `tests/test_debug_environment.py` - 13 tester
+- `tests/test_debug_environment.py` - 17 tester
 - `tests/test_dev_browser.py` - 15 tester
 - `tests/test_docker_files.py` - 35 tester
 - `tests/test_e2e_flows.py` - 11 tester

@@ -2119,11 +2119,26 @@ def _is_truthy(value: Optional[str]) -> bool:
 
 
 def debug_directory() -> Path:
-    return Path(APP_ROOT) / "instance" / "debug"
+    directory = Path(APP_ROOT).resolve() / "instance" / "debug"
+    if not is_dev_mode():
+        return directory
+    for path in (directory.parent, directory, directory / "post"):
+        if path.is_symlink() or path.resolve() != path:
+            raise RuntimeError("Debuglagringen kräver separata lokala kataloger utan länkar.")
+    return directory
 
 
 def _debug_database_path() -> Path:
-    return debug_directory() / "utbildningsintyg.sqlite3"
+    path = debug_directory() / "utbildningsintyg.sqlite3"
+    if not is_dev_mode():
+        # Utanför debugläget används sökvägen bara för jämförelse med DATABASE_URL.
+        return path
+    # SQLite kan även skriva journalen och filer för delat minne bredvid databasen.
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        candidate = path.with_name(path.name + suffix)
+        if candidate.is_symlink() or (candidate.exists() and candidate.stat().st_nlink > 1):
+            raise RuntimeError("Debugdatabasen måste vara en separat lokal fil.")
+    return path
 
 
 def is_debug_database(engine: Engine) -> bool:
@@ -2147,8 +2162,6 @@ def _build_engine() -> Engine:
     if is_dev_mode():
         # Välj databas före första anslutningen, oavsett produktionsinställningar.
         path = _debug_database_path()
-        if path.is_symlink() or (path.exists() and path.stat().st_nlink > 1):
-            raise RuntimeError("Debugdatabasen måste vara en separat lokal fil.")
         db_url = f"sqlite:///{path}"
         logger.info("Använder isolerad debugdatabas i %s", path)
     elif not db_url:
@@ -2228,6 +2241,13 @@ def _build_engine() -> Engine:
         create_engine_fn = sqlalchemy_create_engine
 
     engine = create_engine_fn(url, **engine_kwargs)
+    if is_dev_mode() and isinstance(engine, Engine):
+        # SQLAlchemy öppnar filen först när en riktig anslutning behövs.
+        @event.listens_for(engine, "do_connect")
+        def _check_debug_storage(_dialect, _record, _args, _params):
+            if not is_debug_database(engine):
+                raise RuntimeError("Debugläget kräver en isolerad databas.")
+
     _attach_query_logger(engine)
     return engine
 

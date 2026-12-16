@@ -1,3 +1,4 @@
+import os
 import re
 from email import policy
 from email.parser import BytesParser
@@ -10,6 +11,57 @@ import app
 from functions import database, debug_data, hash_value, internal_activation
 from functions.admin_workspace import administrators
 from functions.emails import service as email
+
+
+@pytest.mark.parametrize("part", ["instance", "debug", "post"])
+def test_debug_storage_rejects_redirected_directories(tmp_path, monkeypatch, part):
+    root = tmp_path.resolve()
+    monkeypatch.setattr(database, "APP_ROOT", str(root))
+    monkeypatch.setenv("DEV_MODE", "true")
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    target = root / "annan"
+    target.mkdir()
+    directory = root / "instance" / "debug"
+    link = {"instance": directory.parent, "debug": directory, "post": directory / "post"}[part]
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as exc:
+        if os.name != "nt" or exc.winerror != 1314:
+            raise
+        # Utan Windows-behörighet för länkar, simulera den omdirigerade sökvägen.
+        path_type = type(link)
+        resolve = path_type.resolve
+
+        def redirected(path, *args, **kwargs):
+            if path.is_relative_to(link):
+                return target / path.relative_to(link)
+            return resolve(path, *args, **kwargs)
+
+        monkeypatch.setattr(path_type, "resolve", redirected)
+
+    with pytest.raises(RuntimeError, match="lokal"):
+        if part == "post":
+            email.send_email("test@example.test", "Prova", "Endast lokalt")
+        else:
+            database._build_engine()
+    assert not list(target.iterdir())
+
+
+def test_debug_storage_checks_links_again_before_connect(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "APP_ROOT", str(tmp_path))
+    monkeypatch.setenv("DEV_MODE", "true")
+    engine = database._build_engine()
+    target = tmp_path / "annan.sqlite3"
+    target.write_bytes(b"oforandrad")
+    try:
+        database._debug_database_path().hardlink_to(target)
+        with pytest.raises(RuntimeError, match="lokal"):
+            with engine.connect():
+                pytest.fail("Anslutningen till en länkad fil skulle ha stoppats.")
+        assert target.read_bytes() == b"oforandrad"
+    finally:
+        engine.dispose()
 
 
 def test_debug_mail_stays_local_with_links_and_attachments(debug_db, monkeypatch):

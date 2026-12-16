@@ -484,7 +484,9 @@ def _message_rows(conn: Connection, row: RowMapping) -> list[dict[str, Any]]:
     return messages
 
 
-def person_detail(status: str, person_id: int) -> dict[str, Any] | None:
+def person_detail(
+    status: str, person_id: int, *, proposals_page: int = 1
+) -> dict[str, Any] | None:
     with get_engine().connect() as conn:
         row = _account(conn, status, person_id, for_deletion=True)
         if row is None:
@@ -495,6 +497,10 @@ def person_detail(status: str, person_id: int) -> dict[str, Any] | None:
         counts = _counts(conn, identity)
         connections, supervisor_requests = _person_supervisor_details(
             conn, identity, confirm_access=status == "active" and not conflict
+        )
+        proposals, more_proposals = (
+            person_link_proposals(conn, person_id, proposals_page)
+            if status == "active" else ([], False)
         )
         return dict(
             _read_account(row),
@@ -510,7 +516,8 @@ def person_detail(status: str, person_id: int) -> dict[str, Any] | None:
             deletion_notice_email=None if conflict else _deletion_notice_email(conn, row),
             connections=connections,
             supervisor_requests=supervisor_requests,
-            link_proposals=person_link_proposals(conn, person_id) if status == "active" else [],
+            link_proposals=proposals,
+            more_proposals=more_proposals,
             requests=_organization_rows(conn, identity),
             messages=_message_rows(conn, row),
             tracked_messages=person_mail_history(

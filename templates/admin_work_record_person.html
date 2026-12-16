@@ -1,7 +1,9 @@
 {% extends 'admin_work_base.html' %}
+{% from 'link_proposal_pager.html' import proposal_nav %}
 {% from 'admin_work_record_components.html' import banner, field, badge, csrf, confirm, history_section %}
 {% block title %}{{ item.name or 'Privatkonto' }}{% endblock %}
 {% block content %}
+{% set proposals_page = proposals_page|default(1) %}
 <header class="admin-heading">
     <div>
         <a href="{{ url_for('admin_work.people_list', **state) }}">Tillbaka till privatkonton</a>
@@ -106,8 +108,8 @@
             {% endfor %}
         </ul>
         {% endif %}
-        {% if item.link_proposals %}
-        <h3>Väntar på kontoinnehavarens godkännande</h3>
+        {% if item.link_proposals or proposals_page > 1 %}
+        <h3 id="kopplingsforslag">Väntar på kontoinnehavarens godkännande</h3>
         <ul>
             {% for proposal in item.link_proposals %}
             <li>
@@ -116,6 +118,8 @@
             </li>
             {% endfor %}
         </ul>
+        {{ proposal_nav(proposals_page, item.more_proposals, item.link_proposals, 'admin_work.person_detail',
+                        'kopplingsforslag', dict(state, account_status=item.status, person_id=item.id)) }}
         {% endif %}
         {% if item.status == 'active' and not item.conflict %}
         <a href="{{ url_for('admin_work.companies_list', person=item.id) }}">Välj företag för en ny koppling</a>

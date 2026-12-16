@@ -62,6 +62,8 @@ Amin Dahl har ett importerat intyg och väntar på ett nytt aktiveringsmejl. Pro
 
 ### Lagring, omstart och återställning
 
+Använd lokala kataloger utan symboliska länkar för `instance`, `instance/debug` och `instance/debug/post`. Debugdatabasen och dess journalfiler får inte vara länkade till andra filer.
+
 Debugläget väljer alltid `instance/debug/utbildningsintyg.sqlite3`, även om `DATABASE_URL` eller PostgreSQL-inställningar finns i miljön. En separat sessionsnyckel och cookie används. Vid första starten skapas konton och testdata tillsammans i en transaktion. Efterföljande starter återanvänder databasen och bevarar ändringar, även borttagna intyg. Giltighetstiderna utgår från första startdagen.
 
 För att börja om lokalt, stäng av appen och byt namn på **endast** katalogen `instance/debug`. Nästa start skapar en ny testmiljö. Den gamla katalogen innehåller din tidigare testdata och eventuella testmejl. Miljöbyten raderar inga uppgifter i den ordinarie databasen.

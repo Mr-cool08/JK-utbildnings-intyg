@@ -1,12 +1,14 @@
 <!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->
 {% extends 'base.html' %}
+{% from 'link_proposal_pager.html' import proposal_nav %}
 {% block title %}Översikt{% endblock %}
 {% block head %}
 <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css') }}">
 {% endblock %}
 {% block content %}
+{% set proposals_page = proposals_page|default(1) %}
 <section class="dashboard-shell">
-    {% if pending_link_requests or admin_link_proposals %}
+    {% if pending_link_requests or admin_link_proposals or proposals_page > 1 %}
     <section class="dashboard-alert" id="kopplingsforfragningar" aria-label="Väntande kopplingsförfrågningar">
         <div class="section-heading">
             <h2>
@@ -64,6 +66,7 @@
             </li>
             {% endfor %}
         </ul>
+        {{ proposal_nav(proposals_page, more_proposals, admin_link_proposals, 'dashboard', 'kopplingsforfragningar', {}) }}
     </section>
     {% endif %}
 

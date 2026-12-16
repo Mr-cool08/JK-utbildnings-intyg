@@ -2237,6 +2237,8 @@ def dashboard():
         )
 
     pending_link_requests = functions.list_user_link_requests(pnr_hash, sign_approval=sign_approval)
+    proposals_page = min(max(request.args.get("proposals_page", 1, type=int), 1), 100_000)
+    proposals, more_proposals = admin_work_companies.link_proposal_page(pnr_hash, proposals_page)
     supervisor_connections = functions.list_user_supervisor_connections(pnr_hash)
     for kind, rows in (
         ("request", pending_link_requests), ("connection", supervisor_connections),
@@ -2256,7 +2258,9 @@ def dashboard():
         grouped_pdfs=visible_groups,
         user_name=_format_display_name(credential.name),
         pending_link_requests=pending_link_requests,
-        admin_link_proposals=admin_work_companies.list_link_proposals(pnr_hash),
+        admin_link_proposals=proposals,
+        proposals_page=proposals_page,
+        more_proposals=more_proposals,
         supervisor_connections=supervisor_connections,
         csrf_token=csrf_token,
         today_iso=date.today().isoformat(),

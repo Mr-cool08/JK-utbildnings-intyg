@@ -169,6 +169,9 @@ skyddar uppladdningskvitton i SQLite när ett intyg raderas. I PostgreSQL
 bryter den befintliga främmande nyckeln länken från kvittot vid radering.
 
 Migration 0033 lagrar administratörers förslag till företagskopplingar.
+Privatkontots översikt och administratörens person- och företagsvyer visar
+50 förslag per sida. Med **Äldre kopplingsförslag** går det att nå tidigare
+förslag utan att först fatta beslut om nyare förslag.
 Migration 0034 lagrar ärenden för byte av e-postadress.
 
 Migration 0035 skapar två tabeller för översikten. Räkningen börjar när

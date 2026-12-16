@@ -86,6 +86,24 @@ def _memberships(
     return list(conn.execute(query))
 
 
+def _batch_memberships(
+    conn: Connection,
+    reference_sets: Mapping[str, tuple[str, ...]],
+    legacy_lookup: CompanyEmailSpellingLookup,
+) -> dict[str, list[Row[Any]]]:
+    # Flera inloggningar kan dela referenser. Behåll alla medlemsrader för konfliktkontrollen.
+    by_reference: dict[str, list[Row[Any]]] = {
+        ref: [] for refs in reference_sets.values() for ref in refs
+    }
+    if by_reference:
+        for member in _memberships(conn, tuple(by_reference), legacy_lookup=legacy_lookup):
+            by_reference[normalize_email_reference(member.email)].append(member)
+    return {
+        email: [member for ref in refs for member in by_reference[ref]]
+        for email, refs in reference_sets.items()
+    }
+
+
 def _legacy_membership(memberships: list[Row[Any]]) -> Row[Any] | None:
     if len(memberships) == 1 and memberships[0].company_id is None:
         return memberships[0]
@@ -241,9 +259,10 @@ def list_logins(
                 reference_sets = _administrative_login_reference_sets(
                     conn, (row.email for row in batch),
                 )
+                memberships_by_email = _batch_memberships(conn, reference_sets, legacy_lookup)
                 for row in batch:
                     references = reference_sets[row.email]
-                    memberships = _memberships(conn, references, legacy_lookup=legacy_lookup)
+                    memberships = memberships_by_email[row.email]
                     if any(member.owner_id is not None for member in memberships):
                         continue
                     total += 1

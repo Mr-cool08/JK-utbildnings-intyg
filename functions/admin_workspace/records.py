@@ -462,12 +462,14 @@ def person_lookup() -> Any:
 
 
 def _person_detail(status: str, person_id: int, **context: Any) -> str:
-    item = people.person_detail(status, person_id)
+    proposals_page = _page("proposals_page") if status == "active" else 1
+    item = people.person_detail(status, person_id, proposals_page=proposals_page)
     if item is None:
         abort(404)
     return _render(
         "person", item=item, history=_history("person", item.get("audit_id")),
         tracked_messages=item["tracked_messages"],
+        proposals_page=proposals_page,
         state=_list_state("people"), **context,
     )
 
@@ -723,11 +725,12 @@ def company_create() -> Any:
 
 def _company_detail(company_id: int, **context: Any) -> str:
     people_page, requests_page = _page("people_page"), _page("requests_page")
+    proposals_page = _page("proposals_page")
     state = _list_state("companies")
     person = state.get("person")
     item = companies.get_company(
         company_id, people_page=people_page, requests_page=requests_page,
-        per_page=PAGE_SIZE,
+        per_page=PAGE_SIZE, proposals_page=proposals_page,
         person_id=int(person) if person else None, pending_person=state.get("person_kind") == "pending",
     )
     if item is None:
@@ -737,6 +740,7 @@ def _company_detail(company_id: int, **context: Any) -> str:
         history=_history("company", company_id),
         notes=people.list_notes("company", company_id), state=state,
         people_page=people_page, requests_page=requests_page,
+        proposals_page=proposals_page,
         page_size=PAGE_SIZE, link_statuses=_LINK_STATUSES, link_actions=_LINK_ACTIONS,
         link_person=_link_person(state),
         person_lookup_attempted=bool(request.args.get("person")),

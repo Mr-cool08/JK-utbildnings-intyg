@@ -31,6 +31,19 @@
         linear-gradient(180deg, rgba(255, 255, 255, 0.98), rgba(247, 248, 234, 0.72));
 }
 
+.dashboard-alert .pagination {
+    align-items: center;
+    gap: 1rem;
+    margin-top: 1rem;
+}
+
+.dashboard-alert .pagination a {
+    color: inherit;
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+}
+
 .dashboard-alert h2,
 .dashboard-secondary h2,
 .dashboard-title,
