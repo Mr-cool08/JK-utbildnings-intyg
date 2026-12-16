@@ -7,6 +7,12 @@ en egen datavolym och ett eget projektnamn.
 
 ## Förberedelser för produktion
 
+Kontrollera med `python --version` att uppdaterarens virtuella miljö använder
+Python 3.11 eller senare innan du påbörjar bytet. Installera beroendena från
+`requirements.txt`, som inkluderar `requirements-common.txt` och Pillow 13.
+Dockerbilden använder Python 3.15. Endast kompatibilitetstestet för Python
+3.10 i CI använder äldre Pillow. Den kombinationen ska inte användas i drift.
+
 1. Vid nyinstallation, kopiera `.example.env` till `.env`. Vid migrering, behåll serverns befintliga `.env`.
 2. Behåll `DEV_MODE=false`. Fyll i minst databas-, admin- och SMTP-inställningar.
 3. Kontrollera att det externa Docker-nätverket `jk_tunnel_net` finns på värden där gemensam `cloudflared` körs. Skapa det vid behov en gång med `docker network create jk_tunnel_net`. Se migreringsordningen nedan.

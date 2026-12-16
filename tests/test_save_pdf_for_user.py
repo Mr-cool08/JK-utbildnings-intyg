@@ -99,6 +99,19 @@ def test_save_png_converts_to_pdf(empty_db):
     assert decrypted != png_bytes
 
 
+def test_save_pdf_rejects_other_image_formats_labelled_as_png(empty_db):
+    buffer = io.BytesIO()
+    Image.new("RGB", (10, 10)).save(buffer, format="BMP")
+    buffer.seek(0)
+    upload = FileStorage(stream=buffer, filename="intyg.png", content_type="image/png")
+
+    with pytest.raises(ValueError, match="Bilden kunde inte konverteras till PDF"):
+        app.pdf.save_pdf_for_user("19900101-1234", upload, [COURSE_CATEGORIES[0][0]])
+
+    with empty_db.connect() as conn:
+        assert conn.execute(functions.user_pdfs_table.select()).first() is None
+
+
 def test_save_pdf_rejects_blocked_scan(monkeypatch, empty_db):
     pdf_bytes = b"%PDF-1.4 block"  # nosec - testdata
     personnummer = "19900101-1234"

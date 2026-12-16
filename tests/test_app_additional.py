@@ -223,7 +223,8 @@ def test_https_deployment_uses_secure_session_and_external_urls(monkeypatch):
         return ""
 
     with flask_app.app_context():
-        assert flask_app.url_for("start_session") == "https://intyg.example.test/session"
+        url = flask_app.url_for("start_session", _external=True)
+        assert url == "https://intyg.example.test/session"
     response = flask_app.test_client().get("/session")
     assert response.status_code == 200
     assert "Secure" in response.headers["Set-Cookie"].split("; ")
@@ -264,14 +265,17 @@ def test_create_app_respects_log_level_outside_debug(monkeypatch, level):
         root.setLevel(original_level)
 
 
-def test_debug_clear_session_requires_debug(monkeypatch):
-    app.app.secret_key = "test-secret"
-    monkeypatch.setattr(app.app, "debug", False)
+@pytest.mark.parametrize("dev_mode, debug", [(False, False), (False, True), (True, False)])
+def test_debug_routes_require_dev_mode_and_debug(monkeypatch, dev_mode, debug):
+    monkeypatch.setitem(app.app.config, "DEV_MODE", dev_mode)
+    monkeypatch.setattr(app.app, "debug", debug)
+    notifications = Mock()
+    monkeypatch.setattr(app.critical_events, "send_critical_error_notification", notifications)
 
     client = app.app.test_client()
-    response = client.get("/debug/clear-session")
-
-    assert response.status_code == 404
+    assert client.get("/debug/clear-session").status_code == 404
+    assert client.get("/error").status_code == 404
+    notifications.assert_not_called()
 
 
 def test_debug_clear_session_clears_session_in_debug(monkeypatch):

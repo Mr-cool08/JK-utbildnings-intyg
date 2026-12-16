@@ -3210,10 +3210,10 @@ def logout():
 
 ## -------------------------Error Handlers -------------------------##
 @app.route("/error")
-def error():  # pragma: no cover
-    # Intentionally raise an error to test the 500 page.
-    # This will cause a 500 Internal Server Error
-    raise Exception("Testing 500 error page")
+def error():
+    if not current_app.config.get("DEV_MODE") or not current_app.debug:
+        abort(404)
+    raise RuntimeError("Test av felsidan för serverfel")
 
 
 @app.errorhandler(500)

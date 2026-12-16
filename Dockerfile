@@ -11,7 +11,7 @@ RUN apk update \
 WORKDIR /app
 
 # Kopiera beroenden först (bättre cache)
-COPY requirements.txt .
+COPY requirements.txt requirements-common.txt ./
 # Bygg psycopgs C-variant så att libpq hittas utan byggverktyg på Alpine.
 # YARA byggs också från källkod när en wheel saknas.
 RUN apk add --no-cache --virtual .build-deps build-base libpq-dev \

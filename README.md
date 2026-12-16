@@ -20,7 +20,7 @@ Utbildningsintyg.se är en Flask-baserad tjänst för att hantera utbildningsint
 
 ## Snabbstart lokalt
 
-1. Skapa virtuell miljö:
+1. Skapa en virtuell miljö med Python 3.11 eller senare (Pillow 13 kräver minst 3.11).
 
 ```bash
 python -m venv .venv
