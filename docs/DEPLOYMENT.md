@@ -38,6 +38,8 @@ den hanterade raden med `#` i `crontab -e` och kontrollera med `crontab -l`.
 Stoppa nya importer och andra skrivningar, låt pågående utskick gå klart och
 ta en [verifierad backup](#backup). Notera den körande Git-revisionen, appbilden
 och Compose-projektet. Behåll den ursprungliga databasen och alla volymer.
+Gör en [provåterställning med skrivprov](#provåterställning-och-databasbyte)
+före uppgraderingen, även om den förra driftsättningen nådde 0038.
 
 Appbilden körs som `app:app` från start. Kontrollera före bytet att den
 användaren kan skriva i den befintliga loggvolymen och öppna befintliga
@@ -237,21 +239,30 @@ gzip -dc -- "$backup" | docker exec -i "${testcontainer:?}" \
 Jämför `schema_migrations`, antal rader i `users`, `companies` och `user_pdfs`
 samt `sum(octet_length(content))` i `user_pdfs` mot källan.
 
-Starta den avsedda appversionen två gånger mot den återlästa kopian.
-Kontrollen körs även om migrering 0038 redan är registrerad. Vid behov
-återställer appen saknad ID-generering, synkroniserar sekvensen för
+Starta den avsedda appversionen två gånger mot den återlästa kopian med
+`DEV_MODE=false`, `DISABLE_EMAILS=true` och utan SMTP-uppgifter. Kontrollera
+att `/ready` ger HTTP 200 efter varje start och att `schema_migrations`
+innehåller alla versioner till och med `0039_postgres_legacy_constraints`.
+Migration 0039 kompletterar saknade standardvärden, nödvändiga `NOT NULL`-krav
+och unika nycklar i äldre PostgreSQL-tabeller. Befintliga rader och
+standardvärden bevaras.
+
+Vid behov återställer appen saknad ID-generering, synkroniserar sekvensen för
 `schema_migrations.id` och återskapar en saknad främmande nyckel från
 `internal_activations.pending_user_id` till `pending_users.id` med
 `ON DELETE SET NULL`. Kontrollera att verksamhetsdata och ursprungliga ID:n
 är oförändrade och att den andra starten inte upprepar migreringar.
 
-Starten avbryts vid `NULL` eller dubbletter i måltabellernas `id`, även med
-`UNIQUE`. En motstridig främmande nyckel eller en aktivering som pekar på
+Starten avbryts om data strider mot en regel, exempelvis vid dubbla
+`companies.orgnr`, dubbla `users.personnummer` eller `NULL` i ett obligatoriskt
+`id`. En motstridig främmande nyckel eller en aktivering som pekar på
 ett saknat konto stoppar också starten. `pending_user_id` får däremot
 vara `NULL` efter aktivering. Vid fel, håll trafik och jobb pausade. Stäm av
-berörda rader mot en verifierad backup innan du går vidare. Radera inga
+berörda rader mot en verifierad backup före omstart. Radera inga
 rader och numrera inte om ID:n för att få igenom kontrollen.
 
+Gör skrivprovet enbart på testkopian. Skapa ett fiktivt företag i adminpanelen
+och öppna det igen för att bekräfta att uppgifterna sparats.
 Logga in med ett befintligt konto på kopian och ladda upp ett nytt intyg.
 Öppna både det nya och ett äldre intyg. Kontrollera företagskopplingar
 och fakturaunderlag innan du släpper på trafik.

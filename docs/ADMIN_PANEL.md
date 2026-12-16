@@ -131,6 +131,8 @@ Varje Gunicorn-process i produktionsbilden använder en egen PostgreSQL-pool.
 
 1. Följ [ordningen för första uppdateringen](DEPLOYMENT.md#första-uppdateringen-från-tidigare-main).
    Verifiera aktuell PostgreSQL-backup och anteckna den körande Git-revisionen.
+   [Provåterställ och testa att skapa ett företag](DEPLOYMENT.md#provåterställning-och-databasbyte)
+   på en isolerad kopia före uppgraderingen, även om databasen redan nått 0038.
 2. Låt pågående körningar av det schemalagda påminnelsejobbet och jobbet för
    interna aktiveringsmejl slutföras och pausa nya körningar. Uppdatera appen
    och jobben tillsammans i befintligt Compose-projekt. Behåll datavolymer,
@@ -138,7 +140,7 @@ Varje Gunicorn-process i produktionsbilden använder en egen PostgreSQL-pool.
 3. Databasen migreras vid uppstart. Logga in med det befintliga
    administratörskontot, registrera återställningsadressen och prova en extra
    administratör innan bootstrapuppgifter tas bort. Kontrollera att
-   `schema_migrations` innehåller alla versioner till och med 0038.
+   `schema_migrations` innehåller alla versioner till och med 0039.
 4. Prova kontostatus, ansökningsbeslut, en intygsuppladdning, en
    påminnelseförhandsgranskning och ett kontrollerat utskick. Kontrollera
    det ordinarie backupjobbet separat. Granska mottagarna i `ADMIN_EMAIL`
@@ -213,6 +215,14 @@ Kommandot behandlar 100 rader åt gången och kan köras om efter avbrott.
 Det beräknar saknade eller ändrade uppslag för företagsinloggningar med
 läsbar adress. Adresser lagras inte i klartext i uppslagstabellen. Första
 körningen kan ta tid. Utan förberäkningen görs beräkningen vid behov.
+
+Migration `0039_postgres_legacy_constraints` reparerar äldre PostgreSQL-tabeller
+där tidigare migreringar registrerats trots att tabellregler saknas. Den lägger
+till saknade standardvärden, nödvändiga `NOT NULL`-krav och unika nycklar för
+bland annat `companies.orgnr`, `users.personnummer` och `id`. Befintliga rader
+och standardvärden bevaras. Vid konflikt avbryts starten. Kontrollera berörda
+rader mot backupen före omstart utan att radera några poster. I SQLite
+registreras bara migreringsversionen.
 
 Vid [återgång till äldre kod](DEPLOYMENT.md#återgång-till-tidigare-appbild)
 behöver appen och utskicksjobben hanteras

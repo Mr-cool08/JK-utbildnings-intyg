@@ -1877,6 +1877,12 @@ def _migration_0038_company_email_lookups(conn: Connection) -> None:
     migrate_company_email_lookups(conn)
 
 
+def _migration_0039_postgres_legacy_constraints(conn: Connection) -> None:
+    from functions.postgres_legacy import restore_legacy_constraints
+
+    restore_legacy_constraints(conn)
+
+
 MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0001_companies", _migration_0001_companies),
     ("0002_remove_phone_columns", _migration_0002_remove_phone_columns),
@@ -1955,6 +1961,7 @@ MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0036_organization_request_generation", _migration_0036_organization_request_generation),
     ("0037_expiry_reminder_settings", _migration_0037_expiry_reminder_settings),
     ("0038_company_email_lookups", _migration_0038_company_email_lookups),
+    ("0039_postgres_legacy_constraints", _migration_0039_postgres_legacy_constraints),
 ]
 
 
@@ -1988,8 +1995,11 @@ def _ensure_postgres_reference_keys(conn: Connection) -> None:
         FROM pg_class t
         JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = 'id'
         WHERE t.relname IN (
-            'companies', 'company_users', 'pending_users', 'schema_migrations',
-            'supervisor_connections', 'user_pdfs', 'users'
+            'admin_audit_log', 'application_requests', 'companies', 'company_users',
+            'organization_link_requests', 'password_resets', 'pending_supervisors',
+            'pending_users', 'schema_migrations', 'supervisor_connections',
+            'supervisor_link_requests', 'supervisor_password_resets', 'supervisors',
+            'user_pdfs', 'users'
         )
           AND t.relkind IN ('r', 'p') AND pg_table_is_visible(t.oid)
         ORDER BY t.relname

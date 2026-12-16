@@ -563,19 +563,138 @@ def test_postgres_pdf_ids_survive_restarts(empty_postgres, generator):
                 assert identity == "ALWAYS"
 
 
+_LEGACY_CONSTRAINTS = "0039_postgres_legacy_constraints"
+
+
+def _rerun_legacy_constraints(conn):
+    migrations = database_module.schema_migrations_table
+    removed = conn.execute(migrations.delete().where(migrations.c.version == _LEGACY_CONSTRAINTS))
+    assert removed.rowcount == 1
+
+
+def test_postgres_restores_legacy_defaults_and_keys_without_rewriting_rows(admin_postgres):
+    with admin_postgres.begin() as conn:
+        _rerun_legacy_constraints(conn)
+        company = conn.exec_driver_sql(
+            "INSERT INTO companies (name, orgnr, invoice_reference) "
+            "VALUES ('Befintligt', '001', 'Referens') RETURNING *"
+        ).one()
+        pdf = conn.exec_driver_sql(
+            "INSERT INTO user_pdfs (personnummer, filename, content) "
+            "VALUES ('person', 'intyg.pdf', 'intyg') RETURNING *"
+        ).one()
+        conn.exec_driver_sql(
+            "ALTER TABLE companies ALTER COLUMN created_at DROP DEFAULT, "
+            "ALTER COLUMN updated_at DROP DEFAULT"
+        )
+        conn.exec_driver_sql("DROP INDEX ix_companies_orgnr")
+        conn.exec_driver_sql("CREATE UNIQUE INDEX partial_orgnr ON companies (orgnr) WHERE id < 0")
+        conn.exec_driver_sql(
+            "ALTER TABLE users ALTER COLUMN orgnr_normalized DROP DEFAULT, "
+            "DROP CONSTRAINT users_personnummer_key"
+        )
+        conn.exec_driver_sql("ALTER TABLE user_pdfs ALTER COLUMN uploaded_at DROP DEFAULT")
+        conn.exec_driver_sql(
+            "ALTER TABLE admin_audit_log DROP CONSTRAINT admin_audit_log_pkey, "
+            "ALTER COLUMN id DROP DEFAULT, ALTER COLUMN created_at DROP DEFAULT"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE company_users DROP CONSTRAINT uq_company_users_email_role"
+        )
+
+    database_module.create_database()
+    database_module.create_database()
+
+    with admin_postgres.begin() as conn:
+        assert conn.exec_driver_sql("SELECT * FROM companies").one() == company
+        assert conn.exec_driver_sql("SELECT * FROM user_pdfs").one() == pdf
+        created_at, updated_at = conn.exec_driver_sql(
+            "INSERT INTO companies (name, orgnr) VALUES ('Nytt', '002') "
+            "ON CONFLICT (orgnr) DO NOTHING RETURNING created_at, updated_at"
+        ).one()
+        assert created_at is not None and updated_at is not None
+        assert conn.exec_driver_sql(
+            "INSERT INTO users (username, email, password, personnummer) "
+            "VALUES ('Test', 'test@example.test', 'syntetiskt', 'person') "
+            "ON CONFLICT (personnummer) DO NOTHING RETURNING orgnr_normalized"
+        ).scalar_one() == ""
+        assert conn.exec_driver_sql(
+            "INSERT INTO user_pdfs (personnummer, filename, content) "
+            "VALUES ('person', 'nytt.pdf', 'nytt') RETURNING uploaded_at"
+        ).scalar_one() is not None
+        assert conn.exec_driver_sql(
+            "INSERT INTO company_users (name, email, role) VALUES "
+            "('A', 'a@example.test', 'foretagskonto'), ('B', 'a@example.test', 'foretagskonto') "
+            "ON CONFLICT (email, role) DO NOTHING"
+        ).rowcount == 1
+        key = sqlalchemy_inspect(conn).get_pk_constraint("admin_audit_log")
+        assert key["constrained_columns"] == ["id"]
+        assert conn.exec_driver_sql(
+            "INSERT INTO admin_audit_log (admin, action, details) "
+            "VALUES ('Admin', 'Test', 'Kontroll') RETURNING id"
+        ).scalar_one() > 0
+
+
+def test_postgres_preserves_existing_legacy_defaults_and_unique_keys(admin_postgres):
+    with admin_postgres.begin() as conn:
+        _rerun_legacy_constraints(conn)
+        conn.exec_driver_sql(
+            "ALTER TABLE companies ALTER COLUMN created_at SET DEFAULT clock_timestamp()"
+        )
+        conn.exec_driver_sql("ALTER INDEX ix_companies_orgnr RENAME TO legacy_orgnr")
+
+    database_module.create_database()
+
+    inspector = sqlalchemy_inspect(admin_postgres)
+    defaults = {col["name"]: col["default"] for col in inspector.get_columns("companies")}
+    assert defaults["created_at"] == "clock_timestamp()"
+    assert [index["name"] for index in inspector.get_indexes("companies") if index["unique"]] == [
+        "legacy_orgnr"
+    ]
+
+
+def test_postgres_duplicate_orgnr_rolls_back_without_exposing_values(admin_postgres):
+    with admin_postgres.begin() as conn:
+        _rerun_legacy_constraints(conn)
+        conn.exec_driver_sql("DROP INDEX ix_companies_orgnr")
+        conn.exec_driver_sql(
+            "INSERT INTO companies (name, orgnr) VALUES "
+            "('Testbolag A', '1234567890'), ('Testbolag B', '1234567890')"
+        )
+        before = conn.exec_driver_sql("SELECT * FROM companies ORDER BY id").all()
+        conn.exec_driver_sql(
+            "ALTER TABLE companies ALTER COLUMN created_at DROP DEFAULT, "
+            "ALTER COLUMN id DROP DEFAULT"
+        )
+
+    with pytest.raises(RuntimeError, match="companies") as error:
+        database_module.create_database()
+
+    assert "1234567890" not in str(error.value)
+    assert "Testbolag" not in str(error.value)
+    with admin_postgres.connect() as conn:
+        assert conn.exec_driver_sql("SELECT * FROM companies ORDER BY id").all() == before
+        inspector = sqlalchemy_inspect(conn)
+        defaults = {col["name"]: col["default"] for col in inspector.get_columns("companies")}
+        assert defaults["id"] is None
+        assert defaults["created_at"] is None
+        versions = conn.scalars(select(database_module.schema_migrations_table.c.version))
+        assert _LEGACY_CONSTRAINTS not in versions
+
+
 @pytest.mark.parametrize(
-    ("startup", "last_value", "expected"),
-    [("create", 1, 38), ("migrate", 1, 38), ("migrate", 101, 101), ("migrate", None, 38)],
+    ("startup", "last_value"),
+    [("create", 1), ("migrate", 1), ("migrate", 101), ("migrate", None)],
 )
-def test_postgres_migration_sequence_before_first_write(
-    admin_postgres, startup, last_value, expected,
-):
+def test_postgres_migration_sequence_before_first_write(admin_postgres, startup, last_value):
     migrations = database_module.schema_migrations_table
     version = "0038_company_email_lookups"
     with admin_postgres.begin() as conn:
         conn.execute(migrations.delete().where(migrations.c.version == version))
         conn.exec_driver_sql("DROP TABLE company_email_lookups")
         previous = conn.execute(select(migrations).order_by(migrations.c.id)).all()
+        assert _LEGACY_CONSTRAINTS in {row.version for row in previous}
+        expected = max(previous[-1].id + 1, last_value or 1)
         if last_value is None:
             conn.exec_driver_sql("DROP SEQUENCE schema_migrations_id_seq CASCADE")
         else:
