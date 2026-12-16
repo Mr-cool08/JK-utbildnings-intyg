@@ -8,7 +8,6 @@ import os
 import time
 from datetime import datetime, timezone
 from email.utils import format_datetime
-from html import escape
 from threading import Thread, local
 from typing import Optional
 
@@ -18,7 +17,6 @@ from functions.logging import AppTimezoneFormatter, collect_log_attachments, con
 
 
 logger = configure_module_logger(__name__)
-logger.setLevel(logging.INFO)
 
 load_environment()
 
@@ -50,6 +48,9 @@ class EmailErrorHandler(logging.Handler):
         try:
             # Only handle ERROR level logs (not CRITICAL - those are handled separately)
             if record.levelno != logging.ERROR:
+                return
+            # Låt inte e-postfel eller notifieringens egen loggrad starta nya utskick.
+            if record.name in {__name__, email_service.__name__}:
                 return
             if getattr(record, "skip_error_email", False):
                 return
@@ -207,9 +208,7 @@ def send_unified_notification(
         log_level: Python logging level to use (default: ERROR)
         recipients: Email recipients (uses ADMIN_EMAIL if not provided)
     """
-    timestamp = datetime.now(timezone.utc)
-    timestamp_str = format_datetime(timestamp)
-    iso_timestamp = timestamp.strftime("%Y-%m-%d %H:%M:%S UTC")
+    timestamp_str = format_datetime(datetime.now(timezone.utc))
     app_name = _get_app_name()
     hostname = _get_hostname()
 
@@ -231,10 +230,6 @@ def send_unified_notification(
     if not recipients:
         return
 
-    # Build email content
-    safe_description = escape(description)
-    safe_error = escape(error_message) if error_message else None
-
     event_colors = {
         "error": "#f97316",      # Orange
         "critical": "#dc3545",   # Red
@@ -246,28 +241,30 @@ def send_unified_notification(
     }
     color = event_colors.get(notification_type.lower(), "#6c757d")
 
-    content = (
-        f"<p><strong>Tidsstämpel:</strong> {timestamp_str}</p>"
-        f"<p><strong>Applikation:</strong> {escape(app_name)}</p>"
-        f"<p><strong>Värd:</strong> {escape(hostname)}</p>"
-        f"<p><strong>Händelsetyp:</strong> {escape(notification_type)}</p>"
-        "<p><strong>Beskrivning:</strong></p>"
-        f"<p style='margin-top:6px;white-space:pre-wrap;word-wrap:break-word;'>{safe_description}</p>"
-    )
-
-    if safe_error:
-        content += (
-            "<p><strong>Felmeddelande:</strong></p>"
-            "<p style='margin-top:6px;background-color:#fef2f2;border-left:4px solid #ef4444;"
-            "padding:10px;border-radius:6px;white-space:pre-wrap;word-wrap:break-word;'>"
-            f"{safe_error}</p>"
-        )
-
-    html_body = email_service.format_email_html(
+    html_body = email_service.render_email(
+        "critical_event.html",
         title,
-        content,
         accent_color=color,
+        timestamp=timestamp_str,
+        app_name=app_name,
+        hostname=hostname,
+        notification_type=notification_type,
+        description=description,
+        error_message=error_message,
     )
+
+    if notification_type == "compose":
+        # Kommandot avslutas direkt efter utskicket. Bifoga inga driftloggar.
+        if email_service.should_disable_email_sending():
+            return
+        for recipient in recipients:
+            try:
+                email_service.send_email(recipient, title, html_body)
+            except Exception as exc:
+                _EMAIL_FAILURE_LOGGER.error(
+                    "Compose-aviseringen misslyckades (%s).", type(exc).__name__,
+                )
+        return
 
     if _should_send_email_inline():
         _send_email_async(recipients, title, html_body)
@@ -309,8 +306,12 @@ def send_startup_notification(hostname: str = "Unknown") -> None:
     send_critical_event_email(
         event_type="startup",
         title="🟢 Applikation startad",
-        description=f"Applikationen har startats framgångsrikt.\n\nVärd: {escape(hostname)}\nTidsstämpel: {_get_timestamp()}",
+        description=(
+            "Applikationen har startats framgångsrikt.\n\n"
+            f"Värd: {hostname}\nTidsstämpel: {_get_timestamp()}"
+        ),
     )
+
 
 def send_crash_notification(
     error_message: str,
@@ -330,7 +331,9 @@ def send_restart_notification(reason: str = "Systemomstart") -> None:
     send_critical_event_email(
         event_type="restart",
         title="🔄 Applikation startas om",
-        description=f"Applikationen startas om.\n\nAnledning: {escape(reason)}\nTidsstämpel: {_get_timestamp()}",
+        description=(
+            f"Applikationen startas om.\n\nAnledning: {reason}\nTidsstämpel: {_get_timestamp()}"
+        ),
     )
 
 
@@ -344,7 +347,10 @@ def send_unhandled_exception_notification(
     if traceback:
         full_error = f"{error_message}\n\n--- Traceback ---\n{traceback}"
 
-    description = f"En obehandlad exception uppstod i applikationen.\n\nKontext: {escape(context)}\nTidsstämpel: {_get_timestamp()}"
+    description = (
+        "En obehandlad exception uppstod i applikationen.\n\n"
+        f"Kontext: {context}\nTidsstämpel: {_get_timestamp()}"
+    )
 
     send_critical_event_email(
         event_type="exception",
@@ -362,9 +368,9 @@ def send_critical_error_notification(
     """Send notification about a critical HTTP error (500)."""
     context_parts = []
     if endpoint:
-        context_parts.append(f"Endpoint: {escape(endpoint)}")
+        context_parts.append(f"Endpoint: {endpoint}")
     if user_ip:
-        context_parts.append(f"IP-adress: {escape(user_ip)}")
+        context_parts.append(f"IP-adress: {user_ip}")
 
     context_str = "\n".join(context_parts) if context_parts else "Okänd kontext"
 

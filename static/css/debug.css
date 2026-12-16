@@ -1,0 +1,151 @@
+.debug-accounts {
+    background: #fff6db;
+    color: #372b16;
+    border-bottom: 1px solid #e8ce89;
+    font: 0.9rem/1.5 "Segoe UI", sans-serif;
+}
+
+details.debug-accounts > summary,
+.debug-accounts .debug-content {
+    box-sizing: border-box;
+    width: min(100%, 1100px);
+    padding: 0.6rem clamp(1rem, 4vw, 2.5rem);
+    margin: 0 auto;
+}
+
+.debug-accounts summary {
+    cursor: pointer;
+    list-style: disclosure-closed inside;
+}
+
+.debug-accounts[open] summary {
+    list-style-type: disclosure-open;
+}
+
+.debug-accounts summary span {
+    margin-left: 0.7rem;
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+}
+
+.debug-accounts .debug-content {
+    padding-block: 0 1rem;
+    container-type: inline-size;
+}
+
+.debug-accounts .debug-groups {
+    display: grid;
+    grid-template-columns: 2fr 1.4fr 1fr;
+    gap: 1rem 2rem;
+    margin-block: 1rem;
+}
+
+.debug-accounts .debug-groups a {
+    font-weight: 700;
+    color: #792d19;
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+}
+
+.debug-accounts :is(dl, dd, p) {
+    margin: 0;
+}
+
+.debug-accounts dl > div {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 0.8rem;
+    border-top: 1px solid #ead8a8;
+    padding-block: 0.25rem;
+    overflow-wrap: anywhere;
+}
+
+.debug-accounts dl {
+    margin-top: 0.4rem;
+}
+
+.debug-accounts .debug-copy-value {
+    display: inline-flex;
+    align-items: center;
+    max-width: 100%;
+    vertical-align: middle;
+}
+
+.debug-accounts code {
+    font: 600 0.875rem/1.5 Consolas, monospace;
+    user-select: all;
+    overflow-wrap: anywhere;
+}
+
+.debug-accounts button.debug-copy {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    box-sizing: border-box;
+    width: 2.125rem;
+    min-height: 2.125rem;
+    padding: 0;
+    border: 0;
+    border-radius: 0.3rem;
+    color: #806947;
+    background: transparent;
+    cursor: pointer;
+}
+
+.debug-accounts .debug-copy:hover,
+.debug-accounts .debug-copy:focus-visible {
+    color: #713512;
+    background: #7135120d;
+}
+
+.debug-accounts .debug-copy:focus-visible {
+    outline: 2px solid #713512;
+    outline-offset: -2px;
+}
+
+.debug-accounts .debug-copy.is-copied {
+    color: #186044;
+    background: transparent;
+}
+
+.debug-accounts .debug-copy[hidden],
+.debug-copy.is-copied svg g,
+.debug-copy:not(.is-copied) .debug-check {
+    display: none;
+}
+
+.debug-copy-status:not(:empty) {
+    position: fixed;
+    z-index: 1100;
+    bottom: 1.25rem;
+    left: 50%;
+    transform: translateX(-50%);
+    width: max-content;
+    max-width: calc(100% - 4rem);
+    padding: 0.6rem 1rem;
+    border-radius: 0.5rem;
+    background: #372b16;
+    color: white;
+    font-weight: 600;
+    pointer-events: none;
+}
+
+.admin-main .debug-accounts {
+    margin-bottom: 1rem;
+}
+
+@container (max-width: 840px) {
+    .debug-accounts .debug-groups {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
+@media (pointer: coarse) {
+    .debug-accounts button.debug-copy {
+        width: 2.75rem;
+        min-height: 2.75rem;
+    }
+}
+
+/* Copyright (c) Liam Suorsa and Mika Suorsa */

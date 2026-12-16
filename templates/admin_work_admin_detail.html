@@ -1,0 +1,59 @@
+{% extends "admin_work_base.html" %}
+{% block title %}Administratörskonto{% endblock %}
+{% block content %}
+<p><a href="{{ url_for('admin_work.administrators') }}">Till administratörerna</a></p>
+<header class="admin-heading">
+  <h1>{{ account.display_name }}</h1>
+  <span class="status {{ 'status-active' if account.active else '' }}">{{ 'Aktivt' if account.active else 'Inaktivt' }}</span>
+</header>
+{% if error %}<p role="alert" class="notice notice-error">{{ error }}</p>{% endif %}
+<dl class="facts">
+  <div><dt>Konto-ID</dt><dd>{{ account.id }}</dd></div>
+  <div><dt>Skapad</dt><dd>{{ admin_local_time(account.created_at) }}</dd></div>
+  <div><dt>Senast inloggad</dt><dd>{{ admin_local_time(account.last_used_at) }}</dd></div>
+</dl>
+<section class="panel">
+  <h2>Kontouppgifter</h2>
+  <form method="post" class="form-stack" data-track-changes>
+    <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+    <input type="hidden" name="version" value="{{ account.version }}">
+    <label>Användarnamn <input name="username" value="{{ profile.username }}" maxlength="120" required></label>
+    <label>Visningsnamn <input name="display_name" value="{{ profile.display_name }}" maxlength="160" required></label>
+    <label>Återställningsadress <input name="email" value="{{ profile.email }}" type="email" maxlength="254"></label>
+    <button class="button" name="action" value="profil">Spara uppgifter</button>
+  </form>
+</section>
+<section class="panel">
+  <h2>Åtkomst och lösenord</h2>
+  <details>
+    <summary>{{ 'Inaktivera konto' if account.active else 'Aktivera konto' }}</summary>
+    <form method="post" class="form-stack">
+      <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+      <input type="hidden" name="version" value="{{ account.version }}">
+      <p>{{ 'Pågående adminsessioner för kontot avslutas vid nästa anrop.' if account.active else 'Kontot kan åter logga in med sitt lösenord.' }}</p>
+      <label class="checkbox"><input type="checkbox" name="confirm" value="ja" required> Bekräfta ändrad åtkomst</label>
+      <button class="button {{ 'danger' if account.active else 'secondary' }}" name="action" value="{{ 'inaktivera' if account.active else 'aktivera' }}">{{ 'Inaktivera konto' if account.active else 'Aktivera konto' }}</button>
+    </form>
+  </details>
+  {% if account.active and account.recovery_email %}
+  <details><summary>Skicka lösenordsåterställning</summary>
+    <form method="post" class="form-stack">
+      <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+      <input type="hidden" name="version" value="{{ account.version }}">
+      <p>En engångslänk skickas till {{ account.recovery_email }} och gäller i 30 minuter.</p>
+      <label class="checkbox"><input type="checkbox" name="confirm" value="ja" required> Bekräfta utskick</label>
+      <button class="button secondary" name="action" value="aterstall">Skicka återställning</button>
+    </form>
+  </details>
+  {% endif %}
+</section>
+<section class="panel">
+  <h2>Senaste händelser för kontot</h2>
+  {% if events %}
+  <ul class="event-list">
+    {% for event in events %}<li>{{ event.action }} · {{ event.admin }} <small>{{ admin_local_time(event.created_at) }} · {{ event.result or 'Uppgift saknas' }}</small></li>{% endfor %}
+  </ul>
+  {% else %}<p>Ingen historik registrerad.</p>{% endif %}
+</section>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

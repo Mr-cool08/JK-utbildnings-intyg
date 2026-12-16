@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import re
+from html import unescape
+
+from flask import Flask, current_app, request
+
 from functions.emails import service as email_service
 
 
@@ -16,6 +21,55 @@ def _capture_send_email(monkeypatch):
 
     monkeypatch.setattr(email_service, "send_email", _fake_send_email)
     return captured
+
+
+def test_email_layout_preserves_html_and_escapes_text_and_button_url_once():
+    url = "https://example.test/intyg?namn=O'Neil&kurs=\"HLR\""
+    body = email_service.render_email(
+        "certificate_expiry.html",
+        "Intyg & kurser <Väst>",
+        recipient="Åsa & Örjan",
+        certificates=[{"display_name": "Redo <AB>"}, {"display_name": "Test <A>"}],
+        url=url,
+        label="Öppna & läs <intyget>",
+        footer_text="Frågor & svar <Göteborg>",
+    )
+
+    assert "<p>Hej Åsa &amp; Örjan,</p>" in body
+    assert "<strong>Redo &lt;AB&gt;</strong>" in body
+    assert "<strong>Test &lt;A&gt;</strong>" in body
+    assert "Intyg &amp; kurser &lt;Väst&gt;" in body
+    assert "Öppna &amp; läs &lt;intyget&gt;" in body
+    assert "Frågor &amp; svar &lt;Göteborg&gt;" in body
+    href = re.search(r"""<a\b[^>]*\bhref=['"]([^'"]+)['"]""", body)
+    assert href
+    assert "&amp;kurs=" in href[1]
+    assert unescape(href[1]) == url
+
+
+def test_creation_email_keeps_both_links_and_restores_web_context(monkeypatch):
+    captured = _capture_send_email(monkeypatch)
+    web = Flask(__name__)
+    url = "https://example.test/aktivera?namn=Åsa&val=1"
+    with web.test_request_context("/"):
+        email_service.send_creation_email("test@example.test", url)
+        assert current_app.name == web.name
+        assert request.path == "/"
+
+    hrefs = re.findall(r"href='([^']+)'", captured["body"])
+    assert [unescape(href) for href in hrefs] == [url, url]
+    assert captured["body"].count("Åsa&amp;val=1") == 3
+
+
+def test_application_notification_preserves_subject_and_escapes_account_type(monkeypatch):
+    captured = _capture_send_email(monkeypatch)
+
+    email_service.new_application_email_to_support("Företag & skola <Öst>")
+
+    assert captured["recipient"] == email_service.SUPPORT_EMAIL
+    assert captured["subject"] == "Ny ansökan om konto för Företag & skola <Öst>"
+    assert "Företag &amp; skola &lt;Öst&gt;" in captured["body"]
+    assert "<Öst>" not in captured["body"]
 
 
 def test_send_application_rejection_email_uses_branded_support_email(monkeypatch):
@@ -114,11 +168,16 @@ def test_send_supervisor_expiry_summary_email(monkeypatch):
     normalized_body = " ".join(captured["body"].split())
 
     assert captured["recipient"] == "foretag@example.com"
-    assert captured["subject"] == "Intyg för anslutna konton som snart går ut"
-    assert "AT&amp;T AB" in normalized_body
-    assert "Anna Andersson" in normalized_body
-    assert "Truckkort" in normalized_body
-    assert "https://staging.utbildningsintyg.se/foretagskonto" in normalized_body
+    assert captured["subject"] == "Påminnelse om att kontrollera intyg"
+    assert captured["attachments"] is None
+    expected_text = "Logga in på företagskontot för att kontrollera intygens giltighetstider."
+    assert expected_text in normalized_body
+    assert re.findall(r"href='([^']+)'", normalized_body) == [
+        "https://staging.utbildningsintyg.se/foretagskonto",
+    ]
+    for detail in ("AT&T AB", "Anna Andersson", "foretag@example.com", "Truckkort", "2026-08-10"):
+        assert detail not in captured["subject"]
+        assert detail not in unescape(normalized_body)
 
 
 def test_send_email_skips_when_disable_emails_enabled(monkeypatch):

@@ -1,0 +1,56 @@
+{% macro copy_value(value, description) -%}
+  <span class="debug-copy-value">
+    <code>{{ value }}</code>
+    <button type="button" class="debug-copy" hidden
+            aria-label="Kopiera {{ description }}" title="Kopiera {{ description }}">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+           stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <g>
+          <rect x="8" y="8" width="13" height="13" rx="2"/>
+          <path d="M15 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h1"/>
+        </g>
+        <path class="debug-check" d="m4 12 5 5L20 6"/>
+      </svg>
+    </button>
+  </span>
+{%- endmacro %}
+
+<details class="debug-accounts">
+  <summary>
+    <strong>Debugläge</strong>
+    <span>Testkonton</span>
+  </summary>
+  <div class="debug-content">
+    {% if debug_password %}
+      <p>Startlösenord för testkontona i den här databasen {{ copy_value(debug_password, 'startlösenord') }}</p>
+    {% else %}
+      <p>Den här debugdatabasen är skapad med en äldre version. Använd dina befintliga lösenord.</p>
+    {% endif %}
+    <div class="debug-groups">
+      {% for role, endpoint, accounts in debug_logins %}
+        {% set field = {'login': 'personnummer', 'supervisor_login': 'organisationsnummer', 'login_admin': 'användarnamn'}[endpoint] %}
+        <div>
+          <a href="{{ url_for(endpoint) }}">{{ role }}<span aria-hidden="true"> →</span></a>
+          <dl>
+            {% for label, identifier in accounts %}
+              <div>
+                <dt>{{ label }}</dt>
+                <dd>{{ copy_value(identifier, field ~ ' för ' ~ label.split(' · ')[0]) }}</dd>
+              </div>
+            {% endfor %}
+          </dl>
+        </div>
+      {% endfor %}
+    </div>
+    {% if debug_emails_disabled %}
+      <p>Alla mejlutskick är avstängda.</p>
+    {% elif debug_emails_admin_only %}
+      <p>Mejl till administratörerna skickas på riktigt. Alla andra mejl stoppas.</p>
+    {% else %}
+      <p>Du arbetar med lokala testdata. Utgående mejl sparas i {{ copy_value('instance/debug/post', 'sökväg till testmejlen') }}</p>
+    {% endif %}
+  </div>
+  <div class="debug-copy-status" role="status" aria-atomic="true"></div>
+</details>
+<script src="{{ url_for('static', filename='js/debug-copy.js') }}" defer></script>
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

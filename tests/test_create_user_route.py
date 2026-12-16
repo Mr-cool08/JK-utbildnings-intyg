@@ -2,7 +2,7 @@ import app
 import functions
 
 
-def test_create_user_route_moves_pending_user_and_orgnr(empty_db):
+def test_existing_legacy_activation_moves_pending_user_and_orgnr(empty_db):
     personnummer = "19900101-1234"
     personnummer_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
     with empty_db.begin() as conn:
@@ -12,6 +12,7 @@ def test_create_user_route_moves_pending_user_and_orgnr(empty_db):
                 email=functions.hash_value(functions.normalize_email("user@example.com")),
                 personnummer=personnummer_hash,
                 orgnr_normalized="5569668337",
+                activation_generation=None,
             )
         )
 

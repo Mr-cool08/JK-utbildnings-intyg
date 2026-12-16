@@ -2,20 +2,22 @@
 from __future__ import annotations
 
 import importlib.util
-import logging
 import os
 import re
 import secrets
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import quote_plus
+from uuid import uuid4
 
 from sqlalchemy import (
     Boolean,
     Column,
     Date,
     DateTime,
+    ForeignKey,
     Index,
     Integer,
     LargeBinary,
@@ -24,6 +26,7 @@ from sqlalchemy import (
     Table,
     UniqueConstraint,
     case,
+    cast,
     create_engine as sqlalchemy_create_engine,
     event,
     false,
@@ -33,19 +36,20 @@ from sqlalchemy import (
     select,
     text,
 )
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.engine.url import make_url
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.schema import CreateIndex, DDL
 
-from config_loader import load_environment
+from config_loader import is_dev_mode, load_environment
 from course_categories import migrate_legacy_category_slugs
 from functions.logging import configure_module_logger, mask_sql_parameters
 
 
 logger = configure_module_logger(__name__)
-logger.setLevel(logging.DEBUG)
 
 if importlib.util.find_spec("pysqlite3") is not None:
     import sys
@@ -71,6 +75,8 @@ pending_users_table = Table(
     Column("email", String, nullable=False),
     Column("personnummer", String, nullable=False, unique=True),
     Column("orgnr_normalized", String, nullable=False, server_default="", index=True),
+    # Befintliga NULL-värden behåller äldre länkar. Appen ger nya rader ett eget värde.
+    Column("activation_generation", String(32), default=lambda: uuid4().hex),
 )
 
 users_table = Table(
@@ -98,12 +104,14 @@ user_pdfs_table = Table(
     Column("last_expiry_reminder_month", String, nullable=True),
     Column("last_expiry_reminder_sent_at", DateTime(timezone=True), nullable=True),
     Column("internal_import_id", String(36), nullable=True),
+    Column("reminder_key", String(32), default=lambda: secrets.token_hex(16)),
     Column(
         "uploaded_at",
         DateTime(timezone=True),
         server_default=func.now(),
         nullable=False,
     ),
+    Index("ix_user_pdfs_reminder_key", "reminder_key", unique=True),
 )
 
 certificate_imports_table = Table(
@@ -197,6 +205,7 @@ organization_link_requests_table = Table(
     "organization_link_requests",
     metadata,
     Column("id", Integer, primary_key=True),
+    Column("request_generation", String(32), default=lambda: uuid4().hex),
     Column("orgnr_normalized", String, nullable=False, index=True),
     Column("user_personnummer", String, nullable=False, index=True),
     Column("user_name", String, nullable=False),
@@ -255,6 +264,62 @@ supervisor_password_resets_table = Table(
     Column("used_at", DateTime(timezone=True)),
 )
 
+admin_accounts_table = Table(
+    "admin_accounts",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("username", String(120), nullable=False),
+    Column("username_key", String(120), nullable=False, unique=True),
+    Column("display_name", String(160), nullable=False),
+    Column("recovery_email", String(254), unique=True),
+    Column("password_hash", String, nullable=False),
+    Column("active", Boolean, server_default=text("TRUE"), nullable=False),
+    Column("version", Integer, server_default="1", nullable=False),
+    Column("created_at", DateTime(timezone=True), server_default=func.now(), nullable=False),
+    Column("last_used_at", DateTime(timezone=True)),
+)
+
+admin_write_guard_table = Table(
+    "admin_write_guard",
+    metadata,
+    Column("id", Integer, primary_key=True),
+)
+
+admin_recovery_tokens_table = Table(
+    "admin_recovery_tokens",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("account_id", ForeignKey("admin_accounts.id", ondelete="CASCADE"), nullable=False),
+    Column("token_digest", String(64), unique=True, nullable=False),
+    Column("account_version", Integer, nullable=False),
+    Column("created_at", DateTime(timezone=True), server_default=func.now(), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
+    Index("ix_admin_recovery_account_time", "account_id", "created_at"),
+)
+
+admin_case_notes_table = Table(
+    "admin_case_notes",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("subject_type", String(12), nullable=False),
+    Column("subject_key", String(64), nullable=False),
+    Column("author_id", ForeignKey("admin_accounts.id", ondelete="RESTRICT"), nullable=False),
+    Column("author_name", String(160), nullable=False),
+    Column("content", String(2000), nullable=False),
+    Column("follow_up", Boolean, server_default=text("FALSE"), nullable=False),
+    Column("created_at", DateTime(timezone=True), server_default=func.now(), nullable=False),
+    Index("ix_admin_case_notes_subject", "subject_type", "subject_key", "id"),
+)
+
+admin_upload_receipts_table = Table(
+    "admin_upload_receipts",
+    metadata,
+    Column("upload_id", String(36), primary_key=True),
+    Column("digest", String(64), nullable=False),
+    Column("pdf_id", ForeignKey("user_pdfs.id", ondelete="SET NULL"), index=True),
+    Column("saved_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+)
+
 admin_audit_log_table = Table(
     "admin_audit_log",
     metadata,
@@ -262,12 +327,30 @@ admin_audit_log_table = Table(
     Column("admin", String, nullable=False),
     Column("action", String, nullable=False),
     Column("details", String, nullable=False),
+    Column("admin_id", Integer),
+    Column("object_type", String(40)),
+    Column("object_id", Integer),
+    Column("result", String(24)),
     Column(
         "created_at",
         DateTime(timezone=True),
         server_default=func.now(),
         nullable=False,
     ),
+)
+
+daily_visitors_table = Table(
+    "daily_visitors",
+    metadata,
+    Column("day", Date, primary_key=True),
+    Column("visitors", Integer, nullable=False),
+)
+
+active_accounts_table = Table(
+    "active_accounts",
+    metadata,
+    Column("account_key", String(64), primary_key=True),
+    Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
 )
 
 schema_migrations_table = Table(
@@ -363,6 +446,28 @@ company_users_table = Table(
         nullable=False,
     ),
     UniqueConstraint("email", "role", name="uq_company_users_email_role"),
+)
+
+admin_company_link_proposals_table = Table(
+    "admin_company_link_proposals",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("person_id", ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("person_version", String(64), nullable=False),
+    Column("company_id", ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("login_id", ForeignKey("company_users.id", ondelete="CASCADE"), nullable=False),
+    Column("target_version", String(64), nullable=False),
+    Column("source_company_id", ForeignKey("companies.id", ondelete="CASCADE"), index=True),
+    Column("source_login_id", ForeignKey("company_users.id", ondelete="CASCADE")),
+    Column(
+        "source_connection_id",
+        ForeignKey("supervisor_connections.id", ondelete="CASCADE"),
+    ),
+    Column("source_version", String(64)),
+    Column("actor_id", Integer, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    UniqueConstraint("person_id", "company_id", name="uq_admin_company_link_proposal"),
+    sqlite_autoincrement=True,
 )
 
 TABLE_REGISTRY: dict[str, Table] = {
@@ -477,13 +582,6 @@ def _validate_sql_identifier(value: str, label: str) -> str:
 def _quote_sql_identifier(conn: Connection, value: str, label: str) -> str:
     validated_value = _validate_sql_identifier(value, label)
     return conn.dialect.identifier_preparer.quote(validated_value)
-
-
-def _quote_sql_path(conn: Connection, value: str, label: str) -> str:
-    return ".".join(
-        _quote_sql_identifier(conn, part, f"{label}-del")
-        for part in value.split(".")
-    )
 
 
 def _compile_sql_type(conn: Connection, sqlalchemy_type: Any) -> str:
@@ -1283,6 +1381,9 @@ def _migration_0017_fix_schema_migrations_duplicate_ids(conn: Connection) -> Non
             update["correct_id"],
         )
 
+    if conn.dialect.name == "postgresql":
+        _sync_postgres_id_sequence(conn, schema_migrations_table.c.id)
+
 
 def _migration_0018_fix_supervisor_password_resets_created_at(conn: Connection) -> None:
     # Fixa DEFAULT för created_at i supervisor_password_resets. Måste vara explicit på PostgreSQL.
@@ -1557,6 +1658,231 @@ def _migration_0025_internal_certificate_imports(conn: Connection) -> None:
     internal_activations_table.create(bind=conn, checkfirst=True)
 
 
+def _migration_0026_admin_identities(conn: Connection) -> None:
+    for table in (admin_accounts_table, admin_write_guard_table, admin_recovery_tokens_table):
+        table.create(conn, checkfirst=True)
+    if conn.scalar(select(admin_write_guard_table.c.id).where(admin_write_guard_table.c.id == 1)) is None:
+        conn.execute(admin_write_guard_table.insert().values(id=1))
+    for name, kind in (
+        ("admin_id", "INTEGER"), ("object_type", "VARCHAR(40)"),
+        ("object_id", "INTEGER"), ("result", "VARCHAR(24)"),
+    ):
+        _add_column_if_missing(conn, admin_audit_log_table.name, name, kind)
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_admin_audit_object "
+        "ON admin_audit_log (object_type, object_id, id)"
+    )
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_admin_audit_actor ON admin_audit_log (admin_id, id)"
+    )
+
+
+def _migration_0027_admin_case_notes(conn: Connection) -> None:
+    from services import admin_work_companies, admin_work_people
+
+    admin_case_notes_table.create(conn, checkfirst=True)
+    admin_work_people.migrate(conn)
+    admin_work_companies.migrate(conn)
+
+
+def _migration_0028_admin_upload_receipts(conn: Connection) -> None:
+    admin_upload_receipts_table.create(conn, checkfirst=True)
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_admin_pdf_uploaded ON user_pdfs (uploaded_at, id)"
+    )
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_admin_pdf_expiry ON user_pdfs (expires_on, id)"
+    )
+
+
+def _migration_0029_admin_delivery_history(conn: Connection) -> None:
+    from functions.internal_activation import internal_activations_table
+    from functions.outbound_mail import mail_deliveries_table
+    from functions.reminder_tracking import legacy_reminder_deliveries_table, reminder_runs_table
+
+    mail_deliveries_table.create(conn, checkfirst=True)
+    reminder_runs_table.create(conn, checkfirst=True)
+    legacy_reminder_deliveries_table.create(conn, checkfirst=True)
+    datetime_type = "TIMESTAMP WITH TIME ZONE" if conn.dialect.name == "postgresql" else "DATETIME"
+    for column, sql_type in (
+        ("queued_at", datetime_type),
+        ("last_attempt_at", datetime_type),
+        ("history_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("manual_retries", "INTEGER NOT NULL DEFAULT 0"),
+        ("activated_user_id", "INTEGER REFERENCES users(id) ON DELETE SET NULL"),
+    ):
+        _add_column_if_missing(conn, internal_activations_table.name, column, sql_type)
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_internal_activations_activated_user_id "
+        "ON internal_activations (activated_user_id)"
+    )
+    activation = internal_activations_table
+    conn.execute(
+        activation.update().where(
+            activation.c.state == "koat", activation.c.claim_id.is_not(None),
+        ).values(state="osakert", error_code="smtp_osakert", claim_id=None, claimed_until=None)
+    )
+
+
+def _migration_0030_pending_private_activation_generation(conn: Connection) -> None:
+    _add_column_if_missing(conn, pending_users_table.name, "activation_generation", "VARCHAR(32)")
+
+
+def _migration_0031_expiry_reminder_document_keys(conn: Connection) -> None:
+    from functions.reminder_tracking import (
+        legacy_reminder_deliveries_table,
+        reminder_deliveries_table,
+        reminder_runs_table,
+    )
+
+    pdf = user_pdfs_table.c
+    legacy = legacy_reminder_deliveries_table.c
+    run = reminder_runs_table.c
+    _add_column_if_missing(conn, user_pdfs_table.name, pdf.reminder_key.name, "VARCHAR(32)")
+    if conn.dialect.name == "postgresql":
+        conn.exec_driver_sql(
+            "ALTER TABLE user_pdfs ALTER COLUMN reminder_key "
+            "SET DEFAULT replace(gen_random_uuid()::text, '-', '')"
+        )
+        new_key = func.replace(cast(func.gen_random_uuid(), String), "-", "")
+        upload_time = pdf.uploaded_at
+        run_start = run.started_at
+        receipt_time = legacy.changed_at
+        marker_time = pdf.last_expiry_reminder_sent_at
+        insert_deliveries = postgresql_insert(reminder_deliveries_table)
+    else:
+        conn.exec_driver_sql(
+            "CREATE TRIGGER IF NOT EXISTS trg_user_pdfs_reminder_key "
+            "AFTER INSERT ON user_pdfs WHEN NEW.reminder_key IS NULL "
+            "BEGIN UPDATE user_pdfs SET reminder_key = lower(hex(randomblob(16))) "
+            "WHERE id = NEW.id; END"
+        )
+        new_key = func.lower(func.hex(func.randomblob(16)))
+        # SQLite lagrar ordinarie uppladdningstid med sekundprecision.
+        timestamp_format = "%Y-%m-%d %H:%M:%S"
+        upload_time = func.strftime(timestamp_format, pdf.uploaded_at)
+        run_start = func.strftime(timestamp_format, run.started_at)
+        receipt_time = func.strftime(timestamp_format, legacy.changed_at)
+        marker_time = func.strftime(timestamp_format, pdf.last_expiry_reminder_sent_at)
+        insert_deliveries = sqlite_insert(reminder_deliveries_table)
+
+    legacy_with_run = legacy_reminder_deliveries_table.outerjoin(
+        reminder_runs_table, legacy.run_id == run.id,
+    )
+    # Ändringstiden kan vara från slutet av utskicket, efter att ID:t redan återanvänts.
+    belongs_to_document = (
+        run.id.is_not(None) & (upload_time < run_start) & (run_start <= receipt_time)
+    )
+    has_unbound_delivery = (
+        select(legacy.pdf_id)
+        .select_from(legacy_with_run)
+        .where(
+            legacy.pdf_id == pdf.id,
+            legacy.period == pdf.last_expiry_reminder_month,
+            belongs_to_document.is_not(True),
+        )
+        .exists()
+    )
+    # Ett gammalt jobb kan ha märkt ersättningsintyget trots en senare markeringsklocka.
+    # Giltiga delutskick bevaras i den nya mottagarhistoriken.
+    stale_marker = (marker_time < upload_time) | has_unbound_delivery
+
+    conn.execute(
+        user_pdfs_table.update()
+        .where(pdf.reminder_key.is_(None))
+        .values(reminder_key=new_key)
+    )
+    conn.exec_driver_sql(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ix_user_pdfs_reminder_key "
+        "ON user_pdfs (reminder_key)"
+    )
+    conn.execute(
+        user_pdfs_table.update()
+        .where(stale_marker)
+        .values(last_expiry_reminder_month=None, last_expiry_reminder_sent_at=None)
+    )
+    reminder_deliveries_table.create(conn, checkfirst=True)
+    legacy_deliveries = (
+        select(
+            legacy.period, pdf.reminder_key, legacy.pdf_id, legacy.recipient_type,
+            legacy.recipient_id, legacy.attempts, legacy.status, legacy.changed_at, legacy.run_id,
+        )
+        .select_from(legacy_with_run.join(user_pdfs_table, pdf.id == legacy.pdf_id))
+        .where(belongs_to_document)
+    )
+    # Den gamla tabellen bevaras även när leveransen saknar en säker intygsreferens.
+    conn.execute(
+        insert_deliveries.from_select(
+            (
+                "period", "certificate_key", "pdf_id", "recipient_type",
+                "recipient_id", "attempts", "status", "changed_at", "run_id",
+            ),
+            legacy_deliveries,
+        ).on_conflict_do_nothing()
+    )
+
+
+def _migration_0032_admin_upload_receipt_sqlite_unlink(conn: Connection) -> None:
+    if conn.dialect.name == "sqlite":
+        # Kvittot behöver bryta länken vid radering även utan aktiverade främmande nycklar.
+        conn.exec_driver_sql(
+            "CREATE TRIGGER IF NOT EXISTS trg_admin_upload_receipts_unlink_pdf "
+            "AFTER DELETE ON user_pdfs FOR EACH ROW "
+            "BEGIN UPDATE admin_upload_receipts SET pdf_id = NULL WHERE pdf_id = OLD.id; END"
+        )
+        receipts = admin_upload_receipts_table
+        # Bryt bara länkar där det nuvarande intyget är yngre än kvittot.
+        later_pdf = (
+            select(user_pdfs_table.c.id)
+            .where(
+                user_pdfs_table.c.id == receipts.c.pdf_id,
+                func.julianday(user_pdfs_table.c.uploaded_at) > func.julianday(receipts.c.saved_at),
+            )
+            .exists()
+        )
+        conn.execute(receipts.update().where(later_pdf).values(pdf_id=None))
+
+
+def _migration_0033_admin_company_link_proposals(conn: Connection) -> None:
+    admin_company_link_proposals_table.create(conn, checkfirst=True)
+
+
+def _migration_0034_account_email_changes(conn: Connection) -> None:
+    from services.account_email_changes import migrate
+
+    migrate(conn)
+
+
+def _migration_0035_overview_statistics(conn: Connection) -> None:
+    daily_visitors_table.create(conn, checkfirst=True)
+    active_accounts_table.create(conn, checkfirst=True)
+
+
+def _migration_0036_organization_request_generation(conn: Connection) -> None:
+    # Äldre utskick saknar säker bindning när ett ärende-id har återanvänts.
+    _add_column_if_missing(
+        conn, organization_link_requests_table.name, "request_generation", "VARCHAR(32)"
+    )
+
+
+def _migration_0037_expiry_reminder_settings(conn: Connection) -> None:
+    from functions.reminder_tracking import reminder_settings_table
+
+    reminder_settings_table.create(conn, checkfirst=True)
+
+
+def _migration_0038_company_email_lookups(conn: Connection) -> None:
+    from functions.supervisors import migrate_company_email_lookups
+
+    migrate_company_email_lookups(conn)
+
+
+def _migration_0039_postgres_legacy_constraints(conn: Connection) -> None:
+    from functions.postgres_legacy import restore_legacy_constraints
+
+    restore_legacy_constraints(conn)
+
+
 MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0001_companies", _migration_0001_companies),
     ("0002_remove_phone_columns", _migration_0002_remove_phone_columns),
@@ -1619,26 +1945,163 @@ MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ),
     ("0024_mark_original_pdf_filenames", _migration_0024_mark_original_pdf_filenames),
     ("0025_internal_certificate_imports", _migration_0025_internal_certificate_imports),
+    ("0026_admin_identities", _migration_0026_admin_identities),
+    ("0027_admin_case_notes", _migration_0027_admin_case_notes),
+    ("0028_admin_upload_receipts", _migration_0028_admin_upload_receipts),
+    ("0029_admin_delivery_history", _migration_0029_admin_delivery_history),
+    (
+        "0030_pending_private_activation_generation",
+        _migration_0030_pending_private_activation_generation,
+    ),
+    ("0031_expiry_reminder_document_keys", _migration_0031_expiry_reminder_document_keys),
+    ("0032_admin_upload_receipt_sqlite_unlink", _migration_0032_admin_upload_receipt_sqlite_unlink),
+    ("0033_admin_company_link_proposals", _migration_0033_admin_company_link_proposals),
+    ("0034_account_email_changes", _migration_0034_account_email_changes),
+    ("0035_overview_statistics", _migration_0035_overview_statistics),
+    ("0036_organization_request_generation", _migration_0036_organization_request_generation),
+    ("0037_expiry_reminder_settings", _migration_0037_expiry_reminder_settings),
+    ("0038_company_email_lookups", _migration_0038_company_email_lookups),
+    ("0039_postgres_legacy_constraints", _migration_0039_postgres_legacy_constraints),
 ]
 
 
-def run_migrations(engine: Engine) -> None:
+def _ensure_postgres_id_generator(conn: Connection, table_name: str) -> None:
+    table = metadata.tables[table_name]
+    owned_sequence = func.pg_get_serial_sequence(table_name, "id")
+    sequence = conn.scalar(select(func.quote_literal(owned_sequence)))
+    if sequence:
+        # DROP DEFAULT kan lämna kvar en ägd sekvens med redan utdelade ID:n.
+        statement = DDL(
+            "ALTER TABLE %(fullname)s ALTER COLUMN id SET DEFAULT nextval(%(sequence)s)",
+            context={"sequence": sequence},
+        )
+    else:
+        statement = DDL(
+            "ALTER TABLE %(fullname)s ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY"
+        )
+    conn.execute(statement.against(table))
+
+
+def _ensure_postgres_reference_keys(conn: Connection) -> None:
+    # create_all behöver giltiga mål för främmande nycklar redan före migreringarna.
+    columns = conn.execute(text("""
+        SELECT t.relname, NOT a.attnotnull, a.atthasdef OR a.attidentity <> '',
+               EXISTS (
+                   SELECT 1 FROM pg_index i
+                   WHERE i.indrelid = t.oid AND i.indkey[0] = a.attnum
+                     AND i.indnkeyatts = 1 AND i.indpred IS NULL
+                     AND i.indisunique AND i.indisvalid AND i.indimmediate
+               )
+        FROM pg_class t
+        JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = 'id'
+        WHERE t.relname IN (
+            'admin_audit_log', 'application_requests', 'companies', 'company_users',
+            'organization_link_requests', 'password_resets', 'pending_supervisors',
+            'pending_users', 'schema_migrations', 'supervisor_connections',
+            'supervisor_link_requests', 'supervisor_password_resets', 'supervisors',
+            'user_pdfs', 'users'
+        )
+          AND t.relkind IN ('r', 'p') AND pg_table_is_visible(t.oid)
+        ORDER BY t.relname
+    """))
+    inspector = inspect(conn)
+    for name, nullable, has_generator, unique in columns:
+        table = _quote_sql_identifier(conn, name, "tabellnamn")
+        changes = []
+        if nullable:
+            changes.append("ALTER COLUMN id SET NOT NULL")
+        # Äldre dubbletter i migrationshistoriken hanteras av migrering 0017.
+        if not unique and name != schema_migrations_table.name:
+            primary_key = inspector.get_pk_constraint(name)
+            key = "UNIQUE" if primary_key["constrained_columns"] else "PRIMARY KEY"
+            changes.append(f"ADD {key} (id)")
+        if changes:
+            try:
+                conn.exec_driver_sql(f"ALTER TABLE {table} {', '.join(changes)}")
+            except IntegrityError:
+                raise RuntimeError(
+                    f"Kan inte återställa {name}.id. "
+                    "Kontrollera om det finns tomma eller dubblerade ID:n."
+                ) from None
+        if not has_generator:
+            _ensure_postgres_id_generator(conn, name)
+        if name == schema_migrations_table.name or changes or not has_generator:
+            _sync_postgres_id_sequence(conn, metadata.tables[name].c.id)
+
+
+def _ensure_activation_reference(conn: Connection) -> None:
+    # När en primärnyckel tidigare tagits bort med CASCADE kan även relationen saknas.
+    constraints = conn.execute(text("""
+        SELECT c.conname, c.convalidated,
+               c.confrelid = to_regclass('pending_users') AND target.attname = 'id'
+               AND c.confdeltype = 'n' AND c.confupdtype = 'a' AS expected
+        FROM pg_constraint c
+        JOIN pg_attribute source ON source.attrelid = c.conrelid
+                                AND c.conkey = ARRAY[source.attnum]
+        JOIN pg_attribute target ON target.attrelid = c.confrelid
+                                AND c.confkey = ARRAY[target.attnum]
+        WHERE c.contype = 'f' AND c.conrelid = to_regclass('internal_activations')
+          AND source.attname = 'pending_user_id'
+    """)).all()
+    if any(not row.expected for row in constraints):
+        raise RuntimeError(
+            "Felaktig främmande nyckel för internal_activations.pending_user_id. "
+            "Kontrollera kopplingen till pending_users.id före uppgradering."
+        )
+    try:
+        if not constraints:
+            conn.exec_driver_sql(
+                "ALTER TABLE internal_activations ADD FOREIGN KEY (pending_user_id) "
+                "REFERENCES pending_users(id) ON DELETE SET NULL"
+            )
+        for row in constraints:
+            if not row.convalidated:
+                name = conn.dialect.identifier_preparer.quote(row.conname)
+                conn.exec_driver_sql(f"ALTER TABLE internal_activations VALIDATE CONSTRAINT {name}")
+    except IntegrityError:
+        raise RuntimeError(
+            "Det finns rader i internal_activations som saknar motsvarande post i "
+            "pending_users. Kontrollera aktiveringarna mot säkerhetskopian."
+        ) from None
+
+
+@contextmanager
+def _schema_transaction(engine: Engine) -> Iterator[Connection]:
+    dev_mode = is_dev_mode()
+    if dev_mode and not is_debug_database(engine):
+        raise RuntimeError("Debugläget kräver en isolerad databas.")
     with engine.begin() as conn:
-        inspector = inspect(conn)
-        existing_tables = set(inspector.get_table_names())
-        if schema_migrations_table.name not in existing_tables:
-            schema_migrations_table.create(bind=conn)
-        applied_versions = {
-            row.version for row in conn.execute(select(schema_migrations_table.c.version))
-        }
-        for version, migration_fn in MIGRATIONS:
-            if version in applied_versions:
-                continue
-            migration_fn(conn)
-            conn.execute(insert(schema_migrations_table).values(version=version, applied_at=func.now()))
+        if conn.dialect.name == "postgresql":
+            # Samma lås som äldre versioner tar vid sekvenssynk.
+            lock_key = func.hashtext("jk_utbildnings_intyg:pk_sequence_sync")
+            conn.execute(select(func.pg_advisory_xact_lock(lock_key)))
+            _ensure_postgres_reference_keys(conn)
+        elif conn.dialect.name == "sqlite":
+            # Ta skrivlåset före schemaläsningen även för en vanlig SQLite-fil.
+            conn.execute(text("BEGIN IMMEDIATE"))
+        yield conn
+
+
+def run_migrations(engine: Engine) -> None:
+    with _schema_transaction(engine) as conn:
+        _apply_migrations(conn)
+
+
+def _apply_migrations(conn: Connection) -> None:
+    schema_migrations_table.create(bind=conn, checkfirst=True)
+    applied_versions = set(conn.scalars(select(schema_migrations_table.c.version)))
+    for version, migration_fn in MIGRATIONS:
+        if version in applied_versions:
+            continue
+        migration_fn(conn)
+        conn.execute(insert(schema_migrations_table).values(version=version, applied_at=func.now()))
+
+    if conn.dialect.name == "postgresql":
+        _ensure_activation_reference(conn)
 
 
 _ENGINE: Optional[Engine] = None
+_ENGINE_DEV_MODE = False
 
 
 def _is_truthy(value: Optional[str]) -> bool:
@@ -1666,27 +2129,52 @@ def _is_truthy(value: Optional[str]) -> bool:
     }
 
 
-def _build_engine() -> Engine:
-    # Create a SQLAlchemy engine based on configuration.
-    db_url = os.getenv("DATABASE_URL")
-    sqlite_database_path: Optional[str] = None
-    dev_mode = _is_truthy(os.getenv("DEV_MODE", "False"))
-    should_use_local_sqlite = dev_mode and not db_url
+def debug_directory() -> Path:
+    directory = Path(APP_ROOT).resolve() / "instance" / "debug"
+    if not is_dev_mode():
+        return directory
+    for path in (directory.parent, directory, directory / "post"):
+        if path.is_symlink() or path.resolve() != path:
+            raise RuntimeError("Debuglagringen kräver separata lokala kataloger utan länkar.")
+    return directory
 
-    if should_use_local_sqlite:
-        test_db_path = os.getenv("LOCAL_TEST_DB_PATH", "instance/test.db")
-        if test_db_path == ":memory:":
-            db_url = "sqlite:///:memory:"
-            logger.info("Använder SQLite-testdatabas i minnet")
-        else:
-            raw_path = Path(test_db_path).expanduser()
-            if not raw_path.is_absolute():
-                raw_path = Path(APP_ROOT) / raw_path
-            raw_path.parent.mkdir(parents=True, exist_ok=True)
-            resolved = raw_path.resolve()
-            sqlite_database_path = str(resolved)
-            db_url = f"sqlite:///{resolved.as_posix()}"
-            logger.info("Använder lokal SQLite-testdatabas på %s", resolved)
+
+def _debug_database_path() -> Path:
+    path = debug_directory() / "utbildningsintyg.sqlite3"
+    if not is_dev_mode():
+        # Utanför debugläget används sökvägen bara för jämförelse med DATABASE_URL.
+        return path
+    # SQLite kan även skriva journalen och filer för delat minne bredvid databasen.
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        candidate = path.with_name(path.name + suffix)
+        if candidate.is_symlink() or (candidate.exists() and candidate.stat().st_nlink > 1):
+            raise RuntimeError("Debugdatabasen måste vara en separat lokal fil.")
+    return path
+
+
+def is_debug_database(engine: Engine) -> bool:
+    # Kontrollera också den faktiska motorn innan testdata skrivs.
+    return (
+        is_dev_mode()
+        and engine.url.get_backend_name() == "sqlite"
+        and engine.url.database == str(_debug_database_path())
+    )
+
+
+def _build_engine() -> Engine:
+    db_url = os.getenv("DATABASE_URL")
+    if db_url and db_url.startswith("sqlite"):
+        configured_path = make_url(db_url).database
+        if (
+            configured_path and configured_path != ":memory:"
+            and Path(configured_path).resolve() == _debug_database_path().resolve()
+        ):
+            raise RuntimeError("Debugdatabasen får inte anges som DATABASE_URL.")
+    if is_dev_mode():
+        # Välj databas före första anslutningen, oavsett produktionsinställningar.
+        path = _debug_database_path()
+        db_url = f"sqlite:///{path}"
+        logger.info("Använder isolerad debugdatabas i %s", path)
     elif not db_url:
         host = os.getenv("POSTGRES_HOST")
         if not host:
@@ -1714,8 +2202,6 @@ def _build_engine() -> Engine:
         port_segment = f":{port}" if port else ""
         db_url = f"postgresql://{credentials}@{host}{port_segment}/{encoded_db}"
     url = make_url(db_url)
-    if sqlite_database_path and url.get_backend_name() == "sqlite":
-        url = url.set(database=sqlite_database_path)
     logger.debug("Skapar engine för %s", url.render_as_string(hide_password=True))
 
     if url.get_backend_name() == "postgresql":
@@ -1755,6 +2241,9 @@ def _build_engine() -> Engine:
             os.makedirs(os.path.dirname(database), exist_ok=True)
         connect_args = engine_kwargs.setdefault("connect_args", {})
         connect_args["check_same_thread"] = False
+        if is_dev_mode():
+            # Första starten skapar bland annat alla lösenord under samma skrivlås.
+            connect_args["timeout"] = 60
         if database in ("", ":memory:"):
             engine_kwargs["poolclass"] = StaticPool
     try:
@@ -1763,6 +2252,13 @@ def _build_engine() -> Engine:
         create_engine_fn = sqlalchemy_create_engine
 
     engine = create_engine_fn(url, **engine_kwargs)
+    if is_dev_mode() and isinstance(engine, Engine):
+        # SQLAlchemy öppnar filen först när en riktig anslutning behövs.
+        @event.listens_for(engine, "do_connect")
+        def _check_debug_storage(_dialect, _record, _args, _params):
+            if not is_debug_database(engine):
+                raise RuntimeError("Debugläget kräver en isolerad databas.")
+
     _attach_query_logger(engine)
     return engine
 
@@ -1806,98 +2302,93 @@ def reset_engine() -> None:
 
 
 def get_engine() -> Engine:
-    # Return a cached SQLAlchemy engine instance.
-    global _ENGINE
+    global _ENGINE, _ENGINE_DEV_MODE
+    dev_mode = is_dev_mode()
+    if _ENGINE is not None and _ENGINE_DEV_MODE != dev_mode:
+        reset_engine()
     if _ENGINE is None:
         _ENGINE = _build_engine()
+        _ENGINE_DEV_MODE = dev_mode
     return _ENGINE
 
 
+def _postgres_sequence_restart(
+    conn: Connection, column: Column, sequence: Table
+) -> int | None:
+    maximum = conn.scalar(select(func.max(column)))
+    if maximum is None:
+        return None
+    current, called = conn.execute(select(sequence.c.last_value, sequence.c.is_called)).one()
+    if current > maximum or (current == maximum and called):
+        return None
+    return int(maximum) + 1
+
+
+def _sync_postgres_id_sequence(conn: Connection, column: Column) -> None:
+    table = column.table
+    owned_sequence = func.pg_get_serial_sequence(table.name, column.name)
+    parts = conn.scalar(select(func.parse_ident(owned_sequence)))
+    if not parts:
+        return
+    schema, name = parts
+    sequence = Table(
+        name, MetaData(), Column("last_value", Integer), Column("is_called", Boolean), schema=schema
+    )
+    if _postgres_sequence_restart(conn, column, sequence) is None:
+        return
+
+    # Vänta in pågående skrivningar och läs om läget under lås. RESTART kan rullas tillbaka.
+    conn.execute(DDL("LOCK TABLE %(fullname)s IN SHARE ROW EXCLUSIVE MODE").against(table))
+    restart = _postgres_sequence_restart(conn, column, sequence)
+    if restart is not None:
+        statement = DDL(
+            "ALTER SEQUENCE %(fullname)s RESTART WITH %(restart)s", context={"restart": restart}
+        )
+        conn.execute(statement.against(sequence))
+        logger.info("Synkroniserade ID-sekvensen för %s.%s", table.name, column.name)
+
+
 def _sync_postgres_primary_key_sequences(conn: Connection) -> None:
-    # Synka PostgreSQL-sekvenser med högsta befintliga primärnyckelvärdet.
     if conn.dialect.name != "postgresql":
         return
 
-    # Serialisera synken inom transaktionen så att parallella körningar inte
-    # kan flytta en sekvens bakåt mellan MAX(id)- och setval-anrop.
-    conn.execute(
-        select(
-            func.pg_advisory_xact_lock(
-                func.hashtext("jk_utbildnings_intyg:pk_sequence_sync")
-            )
-        )
-    )
-
     for table in metadata.sorted_tables:
-        primary_key_columns = list(table.primary_key.columns)
-        if len(primary_key_columns) != 1:
-            continue
+        columns = list(table.primary_key.columns)
+        if len(columns) == 1 and isinstance(columns[0].type, Integer):
+            _sync_postgres_id_sequence(conn, columns[0])
 
-        primary_key_column = primary_key_columns[0]
-        if not isinstance(primary_key_column.type, Integer):
-            continue
 
-        if not SQL_IDENTIFIER_RE.match(table.name) or not SQL_IDENTIFIER_RE.match(
-            primary_key_column.name
-        ):
-            logger.warning(
-                "Hoppar över sekvenssynk för ogiltig identifierare: %s.%s",
-                table.name,
-                primary_key_column.name,
+def _ensure_legacy_schema(conn: Connection) -> None:
+    inspector = inspect(conn)
+    columns = {col["name"] for col in inspector.get_columns("user_pdfs")}
+    if "categories" not in columns:
+        conn.execute(
+            text("ALTER TABLE user_pdfs ADD COLUMN categories TEXT DEFAULT '' NOT NULL")
+        )
+    if "note" not in columns:
+        conn.execute(text("ALTER TABLE user_pdfs ADD COLUMN note TEXT DEFAULT '' NOT NULL"))
+    if "expires_on" not in columns:
+        conn.execute(text("ALTER TABLE user_pdfs ADD COLUMN expires_on DATE"))
+    if "last_expiry_reminder_month" not in columns:
+        conn.execute(
+            text("ALTER TABLE user_pdfs ADD COLUMN last_expiry_reminder_month TEXT")
+        )
+    if "last_expiry_reminder_sent_at" not in columns:
+        datetime_type = _compile_sql_type(conn, DateTime(timezone=True))
+        conn.execute(
+            text(
+                "ALTER TABLE user_pdfs "
+                f"ADD COLUMN last_expiry_reminder_sent_at {datetime_type}"
             )
-            continue
-
-        sequence_result = conn.execute(
-            select(func.pg_get_serial_sequence(table.name, primary_key_column.name))
         )
-        if sequence_result is None or not hasattr(sequence_result, "scalar_one_or_none"):
-            continue
-
-        sequence_name = sequence_result.scalar_one_or_none()
-        if not sequence_name:
-            continue
-
-        try:
-            quoted_sequence_name = _quote_sql_path(conn, sequence_name, "sekvensnamn")
-        except ValueError:
-            logger.warning(
-                "Hoppar över sekvenssynk för ogiltigt sekvensnamn: %s",
-                sequence_name,
-            )
-            continue
-
-        max_result = conn.execute(select(func.max(primary_key_column)))
-        if max_result is None or not hasattr(max_result, "scalar_one_or_none"):
-            continue
-
-        max_primary_key = max_result.scalar_one_or_none()
-        sequence_state_result = conn.execute(
-            text(f"SELECT last_value, is_called FROM {quoted_sequence_name}")
-        )
-        if sequence_state_result is None or not hasattr(
-            sequence_state_result, "one_or_none"
-        ):
-            continue
-
-        sequence_state = sequence_state_result.one_or_none()
-        if sequence_state is None:
-            continue
-
-        current_sequence_value = int(sequence_state[0])
-        sequence_has_been_called = bool(sequence_state[1])
-        max_primary_key_value = int(max_primary_key) if max_primary_key is not None else 0
-        synchronized_value = max(max_primary_key_value, current_sequence_value)
-        has_existing_rows = max_primary_key is not None or sequence_has_been_called
-
-        conn.execute(select(func.setval(sequence_name, synchronized_value, has_existing_rows)))
-        logger.debug(
-            "Synkroniserade PostgreSQL-sekvens %s för %s.%s till %s (has_rows=%s)",
-            sequence_name,
-            table.name,
-            primary_key_column.name,
-            synchronized_value,
-            has_existing_rows,
-        )
+    existing_tables = set(inspector.get_table_names())
+    for table in (
+        password_resets_table,
+        supervisor_password_resets_table,
+        admin_audit_log_table,
+    ):
+        if table.name not in existing_tables:
+            table.create(bind=conn)
 
 
 def create_database() -> None:
@@ -1907,16 +2398,15 @@ def create_database() -> None:
     for attempt in range(1, max_attempts + 1):
         engine = get_engine()
         try:
-            metadata.create_all(engine)
+            with _schema_transaction(engine) as conn:
+                metadata.create_all(conn)
+                _apply_migrations(conn)
+                _ensure_legacy_schema(conn)
+                _sync_postgres_primary_key_sequences(conn)
             break
         except OperationalError as exc:
             switched_host = _switch_postgres_host_after_dns_error(engine, exc)
             if attempt == max_attempts:
-                switched_to_dev_sqlite = _switch_to_dev_sqlite_after_failed_retries(engine)
-                if switched_to_dev_sqlite:
-                    engine = get_engine()
-                    metadata.create_all(engine)
-                    break
                 raise
             wait_seconds = min(2 * attempt, 10)
             if switched_host:
@@ -1935,70 +2425,7 @@ def create_database() -> None:
                     max_attempts,
                 )
             time.sleep(wait_seconds)
-    run_migrations(engine)
-    with engine.begin() as conn:
-        inspector = inspect(conn)
-        columns = {col["name"] for col in inspector.get_columns("user_pdfs")}
-        if "categories" not in columns:
-            conn.execute(
-                text("ALTER TABLE user_pdfs ADD COLUMN categories TEXT DEFAULT '' NOT NULL")
-            )
-        if "note" not in columns:
-            conn.execute(text("ALTER TABLE user_pdfs ADD COLUMN note TEXT DEFAULT '' NOT NULL"))
-        if "expires_on" not in columns:
-            conn.execute(text("ALTER TABLE user_pdfs ADD COLUMN expires_on DATE"))
-        if "last_expiry_reminder_month" not in columns:
-            conn.execute(
-                text("ALTER TABLE user_pdfs ADD COLUMN last_expiry_reminder_month TEXT")
-            )
-        if "last_expiry_reminder_sent_at" not in columns:
-            datetime_type = _compile_sql_type(conn, DateTime(timezone=True))
-            conn.execute(
-                text(
-                    "ALTER TABLE user_pdfs "
-                    f"ADD COLUMN last_expiry_reminder_sent_at {datetime_type}"
-                )
-            )
-        existing_tables = set(inspector.get_table_names())
-        for table in (
-            password_resets_table,
-            supervisor_password_resets_table,
-            admin_audit_log_table,
-        ):
-            if table.name not in existing_tables:
-                table.create(bind=conn)
-        _sync_postgres_primary_key_sequences(conn)
     logger.info("Databasen har initialiserats")
-
-
-def _switch_to_dev_sqlite_after_failed_retries(engine: Engine) -> bool:
-    # Växla till lokal SQLite i utvecklingsläge när PostgreSQL inte kan nås efter alla försök.
-    if not _is_truthy(os.getenv("DEV_MODE", "False")):
-        return False
-    if engine.url.get_backend_name() != "postgresql":
-        return False
-
-    test_db_path = os.getenv("LOCAL_TEST_DB_PATH", "instance/test.db").strip() or "instance/test.db"
-    if test_db_path == ":memory:":
-        fallback_url = "sqlite:///:memory:"
-        destination = "minne"
-    else:
-        raw_path = Path(test_db_path).expanduser()
-        if not raw_path.is_absolute():
-            raw_path = Path(APP_ROOT) / raw_path
-        raw_path.parent.mkdir(parents=True, exist_ok=True)
-        resolved = raw_path.resolve()
-        fallback_url = f"sqlite:///{resolved.as_posix()}"
-        destination = str(resolved)
-
-    os.environ["DATABASE_URL"] = fallback_url
-    reset_engine()
-    logger.warning(
-        "PostgreSQL kunde inte nås efter upprepade försök. "
-        "DEV_MODE är aktivt, växlar till lokal SQLite-testdatabas (%s).",
-        destination,
-    )
-    return True
 
 
 def _is_postgres_dns_error(error: OperationalError) -> bool:

@@ -3,11 +3,12 @@ import app
 import functions
 
 
+from admin_test_helpers import sign_in_admin
+
+
 def _admin_client():
     client = app.app.test_client()
-    with client.session_transaction() as session:
-        session["admin_logged_in"] = True
-        session["admin_username"] = "säkerhetstest"
+    sign_in_admin(client, "säkerhetstest", csrf_token="test-token")
     return client
 
 
@@ -15,33 +16,27 @@ def test_wildcard_search_is_escaped(empty_db):
     engine = empty_db
     with engine.begin() as conn:
         conn.execute(
-            functions.pending_users_table.insert(),
+            functions.companies_table.insert(),
             [
                 {
-                    "username": "Anna",
-                    "email": functions.hash_value("anna@example.com"),
-                    "personnummer": functions.hash_value(
-                        functions.normalize_personnummer("19900101-9999")
-                    ),
+                    "name": "Anna AB",
+                    "orgnr": "5560000012",
                 },
                 {
-                    "username": "Bo",
-                    "email": functions.hash_value("bo@example.com"),
-                    "personnummer": functions.hash_value(
-                        functions.normalize_personnummer("19900202-9999")
-                    ),
+                    "name": "Bo AB",
+                    "orgnr": "5560000020",
                 },
             ],
         )
 
     with _admin_client() as client:
-        all_rows = client.get("/admin/advanced/api/rows/pending_users")
+        all_rows = client.get("/admin/advanced/api/rows/companies")
         assert all_rows.status_code == 200
         total = len(all_rows.get_json()["rows"])
         assert total == 2
 
         response = client.get(
-            "/admin/advanced/api/rows/pending_users",
+            "/admin/advanced/api/rows/companies",
             query_string={"sok": "%"},
         )
         assert response.status_code == 200
@@ -51,10 +46,10 @@ def test_wildcard_search_is_escaped(empty_db):
 
         # Kontrollera att en vanlig sökning fortfarande fungerar.
         normal_response = client.get(
-            "/admin/advanced/api/rows/pending_users",
+            "/admin/advanced/api/rows/companies",
             query_string={"sok": "anna"},
         )
         assert normal_response.status_code == 200
         rows = normal_response.get_json()["rows"]
         assert len(rows) == 1
-        assert rows[0]["username"] == "Anna"
+        assert rows[0]["name"] == "Anna AB"

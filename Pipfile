@@ -6,7 +6,7 @@ name = "pypi"
 [packages]
 flask = "==3.1.3"
 python-dotenv = "==1.2.3"
-werkzeug = "==3.1.8"
+werkzeug = "==3.1.9"
 jinja2 = "==3.1.6"
 itsdangerous = "==2.2.0"
 click = "==8.4.2"
@@ -17,7 +17,7 @@ pytest = "==9.1.1"
 pytest-xdist = "==3.8.0"
 pytest-docker = "==3.2.5"
 requests = "==2.34.2"
-pillow = "==12.3.0"
+pillow = "==13.0.0"
 psutil = "==7.2.2"
 psycopg = {version = "==3.3.4", markers = "platform_system == \"Linux\""}
 psycopg2-binary = {version = "==2.9.13", markers = "platform_system == \"Linux\" or platform_system == \"Windows\""}

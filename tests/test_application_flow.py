@@ -374,8 +374,19 @@ def test_foretagskonto_application_rejects_duplicate_orgnr(fresh_app_db):
         )
 
 
-def test_missing_invoice_fields_for_foretagskonto_raises(fresh_app_db):
-    with pytest.raises(ValueError):
+@pytest.mark.parametrize(("missing", "message"), [
+    ("invoice_address", "Fakturaadress krävs"),
+    ("invoice_contact", "Kontaktperson för fakturering krävs"),
+    ("invoice_reference", "Märkning för fakturering krävs"),
+])
+def test_missing_invoice_fields_for_foretagskonto_raises(fresh_app_db, missing, message):
+    invoice = {
+        "invoice_address": "Testgatan 1",
+        "invoice_contact": "Kontakt",
+        "invoice_reference": "Ref",
+    }
+    invoice[missing] = None
+    with pytest.raises(ValueError, match=message):
         functions.create_application_request(
             account_type="foretagskonto",
             name="Test",
@@ -383,9 +394,7 @@ def test_missing_invoice_fields_for_foretagskonto_raises(fresh_app_db):
             orgnr="5569668337",
             company_name="Bolaget",
             comment=None,
-            invoice_address=None,
-            invoice_contact="Kontakt",
-            invoice_reference="Ref",
+            **invoice,
         )
 
 
@@ -684,7 +693,8 @@ def test_standard_application_approval_handles_pending_users_without_orgnr_defau
                     username VARCHAR NOT NULL,
                     email VARCHAR NOT NULL,
                     personnummer VARCHAR NOT NULL UNIQUE,
-                    orgnr_normalized VARCHAR NOT NULL
+                    orgnr_normalized VARCHAR NOT NULL,
+                    activation_generation VARCHAR(32)
                 )
                 """
             )
@@ -695,10 +705,18 @@ def test_standard_application_approval_handles_pending_users_without_orgnr_defau
     assert result["user_activation_required"] is True
     with fresh_app_db.connect() as conn:
         pending_user = conn.execute(functions.pending_users_table.select()).first()
+        application = conn.execute(
+            functions.application_requests_table.select().where(
+                functions.application_requests_table.c.id == application_id
+            )
+        ).one()
 
     assert pending_user is not None
     assert pending_user.email == "legacy-standard@example.com"
     assert pending_user.orgnr_normalized == ""
+    assert pending_user.activation_generation is not None
+    assert application.status == "approved"
+    assert application.reviewed_by == "admin"
 
 
 def test_standard_application_rejects_orgnr(fresh_app_db):
@@ -715,11 +733,3 @@ def test_standard_application_rejects_orgnr(fresh_app_db):
             comment="",
             personnummer="8801011234",
         )
-
-        application = conn.execute(
-            functions.application_requests_table.select().where(
-                functions.application_requests_table.c.id == application_id
-            )
-        ).first()
-        assert application.status == "approved"
-        assert application.reviewed_by == "admin"

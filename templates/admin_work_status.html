@@ -1,0 +1,27 @@
+{% extends "admin_work_base.html" %}
+{% block title %}Avancerad administration{% endblock %}
+{% block content %}
+<h1>Avancerad administration</h1>
+<p>Driftuppgifter lästa {{ admin_local_time(observed) }}.</p>
+<section class="panel">
+  <h2>Applikation och jobb</h2>
+  <dl class="facts">
+    <div><dt>Applikation</dt><dd>Svarade på begäran</dd></div>
+    <div><dt>Databaskontakt</dt><dd>{{ 'Svarade på kontrollfrågan' if available else 'Kontrollen misslyckades' }}</dd></div>
+    <div><dt>PDF-skanning</dt><dd>{{ 'Skanningsprogrammet hittades. Tjänststatus är okänd.' if scanner else 'Skanningsprogrammet hittades inte.' }}</dd></div>
+    <div><dt>Senaste schemalagda påminnelsekörning</dt><dd>{{ admin_local_time(latest.finished_at or latest.started_at) if latest else 'Uppgift saknas' }}</dd></div>
+    <div><dt>Senaste registrerade import</dt><dd>{{ admin_local_time(imports) }}</dd></div>
+    <div><dt>Säkerhetskopiering</dt><dd>Senaste resultat är inte tillgängligt för webbappen. Kontrollera backupjobbet i driftmiljön.</dd></div>
+  </dl>
+</section>
+<section class="panel">
+  <h2>Underhåll</h2>
+  <ul class="queue">
+    <li><a href="{{ url_for('admin_work.integration') }}">Interna intygsimporter</a></li>
+    <li><a href="{{ url_for('admin_accounts', status='aldre-epost') }}">Äldre e-postreferenser</a></li>
+    <li><a href="{{ url_for('admin_invoicing', missing='yes') }}">Ofullständiga fakturauppgifter</a></li>
+    <li><a href="{{ url_for('admin_work.audit') }}">Administrativ historik</a></li>
+  </ul>
+</section>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

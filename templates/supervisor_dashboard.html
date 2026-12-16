@@ -38,6 +38,9 @@
     </header>
 
     <nav class="supervisor-section-nav" aria-label="Navigation i företagsportalen">
+        {% if has_pending_email_change %}
+            <a href="{{ url_for('email_changes.owner_requests') }}">Bekräfta e-postbyte</a>
+        {% endif %}
         <a href="#anvandare">
             <span>Användare och intyg</span>
             <span class="supervisor-section-nav__count">{{ users | length }}</span>

@@ -216,7 +216,13 @@ Använd `GET` för att följa aktiveringsmejlet efter en lyckad import. Ett fel 
 - `smtp_anslutningsfel` eller `smtp_utskicksfel` innebär att driftansvarig behöver kontrollera e-postjobbets nätanslutning och SMTP-serverns drift.
 - `smtp_konfigurationsfel` innebär att driftansvarig behöver kontrollera SMTP-inställningar och autentisering.
 - `smtp_mottagare_avvisad` innebär att admin behöver kontrollera den sparade e-postadressen och SMTP-serverns svar.
+- `smtp_osakert` visas med status `misslyckat` när SMTP-servern kan ha tagit emot mejlet utan att appen fått en bekräftelse. Detta gäller även utskick som var reserverade vid migrering 0029. Kontrollera leveransen hos SMTP-leverantören. Automatisk omsändning och nya försök från personvyn är spärrade vid osäkert utfall.
 - `aktiveringslank_utgangen` innebär att länkens giltighetstid har passerat före utskick.
+
+Om en pausad process återupptas efter den tio minuter långa reservationen kan
+den återföra sitt eget jobb till kön när länken fortfarande är giltig och
+processen vet att den aldrig påbörjade SMTP-anropet. Försöket räknas då inte.
+En försenad bekräftelse från SMTP ger ingen automatisk omsändning.
 
 Exempel på ett `200`-svar från `GET` för ett sparat intyg där utskicket har misslyckats.
 
@@ -231,7 +237,7 @@ Exempel på ett `200`-svar från `GET` för ett sparat intyg där utskicket har 
 }
 ```
 
-När problemet har åtgärdats kan admin välja **Skicka skapa-konto-länk** för det väntande kontot. Åtgärden köar ett mejl till kontots sparade e-postadress och gör tidigare länk ogiltig. Den nya länken gäller i 48 timmar från köningen och kan användas en gång. Mejlet visar när länken går ut. [Adminpanelen](ADMIN_PANEL.md#konton)
+Vid ett bekräftat fel kan admin efter åtgärd välja **Skicka skapa-konto-länk** för det väntande kontot. Åtgärden köar ett mejl till kontots sparade e-postadress och gör tidigare länk ogiltig. Den nya länken gäller i 48 timmar från köningen och kan användas en gång. Mejlet visar när länken går ut. [Adminpanelen](ADMIN_PANEL.md#konton)
 
 När admin ändrar e-postadressen för ett väntande konto från integrationen köas en ny aktiveringslänk automatiskt. Den tidigare länken blir ogiltig när ändringen sparas.
 
@@ -268,15 +274,26 @@ networks:
 
 Sätt `BASE_URL` till den publika HTTPS-adressen i `.env` och kontrollera den befintliga SMTP-konfigurationen. Sätt `DEV_MODE=false` i produktion.
 
-Använd båda Compose-filerna för start och uppdatering på integrationsservern.
+Vid nyinstallation, använd båda Compose-filerna och invänta webbappen
+och API:t innan du startar jobbet för aktiveringsmejl.
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.integration.yml config --quiet
-docker compose -f docker-compose.yml -f docker-compose.integration.yml build app
-docker compose -f docker-compose.yml -f docker-compose.integration.yml up -d app intyg-api intyg-aktiveringsmejl
+docker compose -f docker-compose.yml -f docker-compose.integration.yml build app expiry_reminder
+docker compose -f docker-compose.yml -f docker-compose.integration.yml up -d --wait --wait-timeout 300 postgres app postgres_backup
+docker compose -f docker-compose.yml -f docker-compose.integration.yml up -d --wait --wait-timeout 300 --no-deps intyg-api
+docker compose -f docker-compose.yml -f docker-compose.integration.yml up -d --wait --no-deps intyg-aktiveringsmejl
 ```
 
-`scripts/update_app.py` använder grundfilen och kan återskapa webbappen utan integrationskonfigurationen. Verifiera integrationen efter varje uppdatering.
+Vid uppdatering, följ [ordningen för första uppdateringen](DEPLOYMENT.md#första-uppdateringen-från-tidigare-main).
+Pausa importer, låt pågående utskick gå klart och kontrollera att inga
+aktiveringsmejl väntar. Efter hämtning och kontroll av rätt Git-revision
+kör du `python scripts/update_app.py --no-pull --integration`.
+Uppdateraren startar aktiveringsjobbet sist. Vid
+[återgång](DEPLOYMENT.md#återgång-till-tidigare-appbild) lämnas båda
+integrationsprocesserna stoppade.
+
+Verifiera integrationen efter varje uppdatering.
 
 1. Kontrollera att API:t och webbappen är friska med `docker compose -f docker-compose.yml -f docker-compose.integration.yml ps`.
 2. Kontrollera att `jk_intyg_integration_net` är internt och att API- och klientcontainern är anslutna. Testa `http://intyg-api:8080/health` från klienten samt ett API-anrop utan nyckel för att få `401`.

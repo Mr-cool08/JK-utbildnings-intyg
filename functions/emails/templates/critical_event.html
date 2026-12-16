@@ -1,0 +1,14 @@
+{% extends "layout.html" %}
+{% block content %}
+    <p><strong>Tidsstämpel:</strong> {{ timestamp }}</p>
+    <p><strong>Applikation:</strong> {{ app_name }}</p>
+    <p><strong>Värd:</strong> {{ hostname }}</p>
+    <p><strong>Händelsetyp:</strong> {{ notification_type }}</p>
+    <p><strong>Beskrivning:</strong></p>
+    <p style='margin-top:6px;white-space:pre-wrap;word-wrap:break-word;'>{{ description }}</p>
+    {% if error_message %}
+        <p><strong>Felmeddelande:</strong></p>
+        <p style='margin-top:6px;background-color:#fef2f2;border-left:4px solid #ef4444;padding:10px;border-radius:6px;white-space:pre-wrap;word-wrap:break-word;'>{{ error_message }}</p>
+    {% endif %}
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

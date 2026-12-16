@@ -1,6 +1,7 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -8,6 +9,8 @@ from sqlalchemy import select, update
 
 from course_categories import COURSE_CATEGORIES
 import functions
+from functions.database import run_migrations, schema_migrations_table
+from functions.reminder_tracking import reminder_settings_table, save_reminder_months
 from scripts import send_expiry_reminders as expiry_reminders
 
 
@@ -23,10 +26,61 @@ def _personnummer_hash(personnummer: str) -> str:
     return functions.hash_value(functions.normalize_personnummer(personnummer))
 
 
+@pytest.mark.parametrize(
+    ("counts", "expected"),
+    [
+        ({}, 0),
+        ({"skipped_duplicate_guard": 1}, 0),
+        ({"failed_emails": 1}, 1),
+        ({"suppressed_emails": 1}, 1),
+        ({"uncertain_emails": 1}, 1),
+        ({"exhausted_recipients": 1}, 1),
+        ({"unresolved_private_recipients": 1}, 1),
+        ({"unresolved_supervisor_recipients": 1}, 1),
+        ({"skipped_concurrent": 1}, 1),
+        ({"skipped_changed": 1}, 1),
+    ],
+)
+def test_job_exit_code_matches_run_status(monkeypatch, counts, expected):
+    _set_reminder_config(monkeypatch, enabled=True)
+    complete = expiry_reminders.ReminderJobResult(1, 0, 0, 0, 0, 0, 0, 0)
+    monkeypatch.setattr(expiry_reminders, "create_database", lambda: None)
+    monkeypatch.setattr(
+        expiry_reminders, "run_expiry_reminder_job", lambda: replace(complete, **counts),
+    )
+    assert expiry_reminders.main() == expected
+
+
 def test_reminders_enabled_accepts_uppercase_value(monkeypatch):
     monkeypatch.setenv("CERTIFICATE_EXPIRY_REMINDERS_ENABLED", " True ")
 
     assert expiry_reminders._reminders_enabled() is True
+
+
+@pytest.mark.parametrize("engine_fixture", ["empty_db", "admin_postgres"])
+def test_reminder_months_survive_restart_and_migrations(request, engine_fixture, monkeypatch):
+    engine = request.getfixturevalue(engine_fixture)
+    with engine.begin() as conn:
+        reminder_settings_table.drop(conn)
+        conn.execute(schema_migrations_table.delete().where(
+            schema_migrations_table.c.version == "0037_expiry_reminder_settings",
+        ))
+    run_migrations(engine)
+
+    monkeypatch.delenv("CERTIFICATE_EXPIRY_REMINDER_MONTHS", raising=False)
+    assert expiry_reminders._get_reminder_months() == 6
+    monkeypatch.setenv("CERTIFICATE_EXPIRY_REMINDER_MONTHS", "4")
+    assert expiry_reminders._get_reminder_months() == 4
+    with engine.begin() as conn:
+        save_reminder_months(conn, 2)
+        save_reminder_months(conn, 3)
+
+    functions.reset_engine()
+    functions.create_database()
+    run_migrations(functions.get_engine())
+    assert expiry_reminders._get_reminder_months() == 3
+    with functions.get_engine().connect() as conn:
+        assert conn.scalars(select(reminder_settings_table.c.reminder_months)).all() == [3]
 
 
 def test_duplicate_guard_minutes_rejects_negative_value(monkeypatch):

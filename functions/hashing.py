@@ -8,7 +8,7 @@ from functools import lru_cache
 
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from config_loader import load_environment
+from config_loader import is_dev_mode, load_environment
 from functions.logging import configure_module_logger
 
 
@@ -16,7 +16,7 @@ logger = configure_module_logger(__name__)
 
 load_environment()
 
-SALT = os.getenv("HASH_SALT", "static_salt")
+SALT = "utbildningsintyg-debug" if is_dev_mode() else os.getenv("HASH_SALT", "static_salt")
 if SALT == "static_salt":
     logger.warning("Standardvärdet för HASH_SALT används; ange HASH_SALT i miljön för starkare säkerhet")
 

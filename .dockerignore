@@ -4,6 +4,8 @@ __pycache__/
 *.pyo
 *.pyd
 *.log
+*.log.*
+logs/
 *.sqlite
 
 # Virtual environments
@@ -32,9 +34,20 @@ node_modules/
 
 # App local data
 uploads/
+instance/
+.env
+.env.*
+*.env
+*.secret
+*.key
+*.pem
+*.db
+*.sqlite3
 
-artifacts/pytesttmp/
-artifacts/pytesttmp/**
+artifacts/
+.cache_ggshield
+.codex/
+.agents/
 **/pytesttmp/
 **/pytesttmp/**
 

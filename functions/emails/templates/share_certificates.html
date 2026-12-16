@@ -1,0 +1,27 @@
+{% extends "layout.html" %}
+{% block content %}
+<p>Hej,</p>
+{% if certificates|length == 1 %}
+    {% if owner %}
+    <p><strong>{{ sender }}</strong> delar <strong>{{ owner }}</strong>s intyg med dig via utbildningsintyg.se.</p>
+    {% else %}
+    <p><strong>{{ sender }}</strong> har delat ett intyg med dig via utbildningsintyg.se.</p>
+    {% endif %}
+    <p>Intyget följer nedan med sin kategori som rubrik. Klicka på filnamnet för att öppna bilagan.</p>
+{% else %}
+    {% if owner %}
+    <p><strong>{{ sender }}</strong> delar intyg som tillhör <strong>{{ owner }}</strong> med dig via utbildningsintyg.se.</p>
+    {% else %}
+    <p><strong>{{ sender }}</strong> har delat flera intyg med dig via utbildningsintyg.se.</p>
+    {% endif %}
+    <p>Intygen följer nedan med sin kategori som rubrik. Klicka på ett filnamn för att öppna bilagan.</p>
+{% endif %}
+{% for certificate in certificates %}
+<div style='margin:20px 0;'>
+    <h2 style='margin:0 0 8px;font-family:Arial,sans-serif;font-size:18px;line-height:1.4;color:#4c1d95;'>{{ certificate.heading }}</h2>
+    <p style='margin:0;'><a href='cid:{{ certificate.content_id }}' style='color:#6d28d9;font-weight:bold;text-decoration:underline;'>{{ certificate.filename }}</a></p>
+</div>
+{% endfor %}
+<p>Har du inte begärt {{ "detta intyg" if certificates|length == 1 else "dessa intyg" }} kan du ignorera detta e-postmeddelande.</p>
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

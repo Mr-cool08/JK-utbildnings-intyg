@@ -23,88 +23,57 @@ HTTP_PORT="${HTTP_PORT:-80}"
 APP_PORT="${APP_PORT:-${HTTP_PORT}}"
 LOG_DIR="${LOG_DIR:-/app/logs}"
 
-# Se till att loggkatalogen finns och kan skrivas av app-användaren
-mkdir -p "${LOG_DIR}"
-chown -R app:app "${LOG_DIR}"
-
-# Validate external PostgreSQL configuration or enable local SQLite fallback.
-if [ -z "${DATABASE_URL:-}" ]; then
-  enable_local_db="${DEV_MODE:-false}"
-  enable_local_db="$(printf '%s' "${enable_local_db}" | tr '[:upper:]' '[:lower:]')"
-
-  case "${enable_local_db}:${enable_demo_mode}" in
-    true:*|*:1|*:true|*:on|*:yes|*:ja|*:sant)
-      local_db_path="${LOCAL_TEST_DB_PATH:-instance/test.db}"
-      if [ "${local_db_path}" = ":memory:" ]; then
-        export DATABASE_URL="sqlite:///:memory:"
-        echo "Using in-memory SQLite database for local tests"
-      else
-        if [ "${local_db_path#/}" = "${local_db_path}" ]; then
-          local_db_path="/app/${local_db_path}"
-        fi
-        mkdir -p "$(dirname "${local_db_path}")"
-        export DATABASE_URL="sqlite:///${local_db_path}"
-        echo "Using local SQLite database for tests at ${local_db_path}"
-      fi
-      ;;
-    *)
-      if [ -z "${POSTGRES_HOST:-}" ]; then
-        echo "Sätt DATABASE_URL, aktivera DEV_MODE eller konfigurera POSTGRES_HOST med uppgifter" >&2
-        exit 1
-      fi
-
-      if [ -z "${POSTGRES_USER:-}" ]; then
-        echo "POSTGRES_USER must be set when POSTGRES_HOST is configured" >&2
-        exit 1
-      fi
-
-      if [ -z "${POSTGRES_DB:-}" ]; then
-        echo "POSTGRES_DB must be set when POSTGRES_HOST is configured" >&2
-        exit 1
-      fi
-
-      POSTGRES_PORT="${POSTGRES_PORT:-5432}"
-
-      encoded_user="$(python -c "import os, urllib.parse; print(urllib.parse.quote_plus(os.environ['POSTGRES_USER']))")"
-      encoded_password="$(python -c "import os, urllib.parse; print(urllib.parse.quote_plus(os.environ.get('POSTGRES_PASSWORD', '')) if 'POSTGRES_PASSWORD' in os.environ else '')")"
-      encoded_db="$(python -c "import os, urllib.parse; print(urllib.parse.quote_plus(os.environ['POSTGRES_DB']))")"
-
-      if [ -n "${POSTGRES_PASSWORD:-}" ]; then
-        credentials="${encoded_user}:${encoded_password}"
-      else
-        credentials="${encoded_user}"
-      fi
-
-      if [ -n "${POSTGRES_PORT}" ]; then
-        port_segment=":${POSTGRES_PORT}"
-      else
-        port_segment=""
-      fi
-
-      export DATABASE_URL="postgresql+psycopg://${credentials}@${POSTGRES_HOST}${port_segment}/${encoded_db}"
-      echo "Using external PostgreSQL server at ${POSTGRES_HOST}${port_segment}"
-      ;;
-  esac
+# Compose-filen bestämmer vilket nät som är tillgängligt. Stoppa en
+# felkonfigurerad start innan appen kan skapa konton eller ta emot trafik.
+DEV_MODE="$(printf '%s' "${DEV_MODE:-false}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+export DEV_MODE
+if [ "${1:-}" = "production" ] && [ "$DEV_MODE" != "false" ]; then
+  echo "Produktion kräver DEV_MODE=false. Använd docker-compose.debug.yml för debugläge." >&2
+  exit 1
+fi
+if [ "${1:-}" = "debug" ] && [ "$DEV_MODE" != "true" ]; then
+  echo "Den isolerade debugmiljön kräver DEV_MODE=true." >&2
+  exit 1
 fi
 
-# Starta Gunicorn (kör som app:app)
-# Justera workers/threads efter CPU
 WEB_CONCURRENCY="${WEB_CONCURRENCY:-2}"
 THREADS="${THREADS:-8}"
+preload="--preload"
+log_level="$(printf '%s' "${LOG_LEVEL:-INFO}" | tr '[:upper:]' '[:lower:]')"
+case "$log_level" in
+  debug|info|warning|error|critical) ;;
+  *) log_level=info ;;
+esac
+if [ "$DEV_MODE" = "true" ]; then
+  # Python väljer den isolerade SQLite-databasen. Skapa den som app-användaren.
+  unset DATABASE_URL
+  WEB_CONCURRENCY=1
+  preload=""
+  log_level=debug
+  mkdir -p /app/instance/debug
+elif [ -z "${DATABASE_URL:-}" ] && [ -z "${POSTGRES_HOST:-}" ]; then
+  echo "Konfigurera DATABASE_URL eller POSTGRES_HOST i produktionsmiljön." >&2
+  exit 1
+fi
 
-# Kontrollera att wsgi:app finns (ändra modul om din heter något annat)
-GUNICORN_CMD="gunicorn --bind 0.0.0.0:${APP_PORT} \
-    --workers ${WEB_CONCURRENCY} --threads ${THREADS} \
-    --access-logfile ${LOG_DIR}/gunicorn-access.log \
-    --access-logformat '%(h)s %(t)s %(m)s %(U)s %(H)s %(s)s %(b)s' \
-    --error-logfile ${LOG_DIR}/gunicorn-error.log \
+# Starta Gunicorn som app:app.
+mkdir -p "${LOG_DIR}"
+for target in "$LOG_DIR" "$LOG_DIR/app.log" "$LOG_DIR/gunicorn-access.log" "$LOG_DIR/gunicorn-error.log"; do
+  if [ -e "$target" ] && [ ! -w "$target" ]; then
+    echo "Användaren app behöver skrivrättighet till $target. Kontrollera loggvolymens ägare." >&2
+    exit 1
+  fi
+done
+gunicorn --bind "0.0.0.0:${APP_PORT}" \
+    --workers "${WEB_CONCURRENCY}" --threads "${THREADS}" \
+    --log-level "$log_level" \
+    --access-logfile "${LOG_DIR}/gunicorn-access.log" \
+    --access-logformat '%(h)s %(t)s %(m)s %(H)s %(s)s %(b)s' \
+    --error-logfile "${LOG_DIR}/gunicorn-error.log" \
     --timeout 60 \
     --user app --group app \
-    --preload \
-    wsgi:app"
-
-echo "Starting Gunicorn: $GUNICORN_CMD"
-sh -c "$GUNICORN_CMD" &
+    $preload \
+    wsgi:app &
 GUNICORN_PID=$!
 
 # Självläkning: avsluta Gunicorn om hela webbappen slutar svara.

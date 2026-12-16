@@ -1,17 +1,15 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
 from __future__ import annotations
 
-import logging
 import os
 import ssl
 import time
-from contextlib import ExitStack
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email import policy
 from email.message import EmailMessage
 from email.utils import format_datetime, make_msgid
-from html import escape
 from smtplib import (
     SMTP,
     SMTPAuthenticationError,
@@ -22,22 +20,30 @@ from smtplib import (
     SMTPServerDisconnected,
     SMTP_SSL,
 )
-from typing import Any, Mapping, Sequence
-from urllib.parse import urljoin
+from typing import Any, Literal, Mapping, Sequence
+from urllib.parse import urljoin, urlsplit
+from uuid import uuid4
 
-from config_loader import load_environment
+from flask import Flask, has_request_context, render_template, request
+from jinja2 import StrictUndefined
+
+from config_loader import emails_admin_only, is_dev_mode, load_environment
+from functions.database import debug_directory
 from functions.logging import configure_module_logger, mask_hash
 
 import functions
 
 
 logger = configure_module_logger(__name__)
-logger.setLevel(logging.INFO)
 
 load_environment()
 
 SUPPORT_EMAIL = "support@utbildningsintyg.se"
 SMTP_CONNECT_MAX_ATTEMPTS = 3
+
+# Bakgrundsjobb skickar också mejl och har ingen Flask-kontext.
+_mail_app = Flask(__name__, static_folder=None)
+_mail_app.jinja_env.undefined = StrictUndefined
 
 
 @dataclass(frozen=True)
@@ -123,7 +129,8 @@ def _recipient_delivery_error(refused: Mapping[str, tuple[int, bytes]]) -> Email
 
 
 def send_email_message(
-    msg: EmailMessage, normalized_recipient: str, settings: SMTPSettings
+    msg: EmailMessage, normalized_recipient: str, settings: SMTPSettings,
+    *, delivery_guard: AbstractContextManager[None] | None = None,
 ) -> None:
     """Send ``msg`` to ``normalized_recipient`` using ``settings``."""
 
@@ -141,11 +148,23 @@ def send_email_message(
         smtp.login(settings.user, settings.password)
         logger.debug("SMTP inloggning lyckades för %s", masked_user)
 
-        refused = smtp.send_message(
-            msg,
-            from_addr=settings.from_address,
-            to_addrs=[normalized_recipient],
-        )
+        try:
+            # Håll eventuella behörighetslås bara under själva SMTP-överlämningen.
+            with delivery_guard if delivery_guard is not None else nullcontext():
+                refused = smtp.send_message(
+                    msg,
+                    from_addr=settings.from_address,
+                    to_addrs=[normalized_recipient],
+                )
+        except (SMTPRecipientsRefused, SMTPResponseException):
+            # The server gave a definite negative response.
+            raise
+        except OSError as exc:
+            # The acknowledgement may have been lost after the server accepted the data.
+            logger.warning("SMTP-utskickets resultat är okänt för %s.", recipient_mask)
+            raise EmailDeliveryError(
+                "smtp_osakert", "E-postserverns svar på utskicket kunde inte bekräftas."
+            ) from exc
         logger.debug("SMTP avvisade %d mottagare", len(refused))
         if refused:
             raise SMTPRecipientsRefused(refused)
@@ -266,20 +285,34 @@ def should_disable_email_sending() -> bool:
     return disable_emails in {"1", "true", "yes", "on"}
 
 
+def email_delivery_mode(recipient: str) -> Literal["disabled", "local", "smtp"]:
+    """Totalstopp går före adminutskick, som i sin tur går före debugläget."""
+    if should_disable_email_sending():
+        return "disabled"
+    if emails_admin_only():
+        admins = os.getenv("ADMIN_EMAIL", "").split(",")
+        address = recipient.strip().lower()
+        if not address or not any(address == admin.strip().lower() for admin in admins):
+            return "disabled"
+        return "smtp"
+    return "local" if is_dev_mode() else "smtp"
+
+
 def send_email(
     recipient_email: str,
     subject: str,
     html_body: str,
     attachments: Sequence[tuple[str, bytes]] | None = None,
     attachment_content_ids: Sequence[str] | None = None,
-) -> None:
-    """Create an ``EmailMessage`` and send it to ``recipient_email``."""
+    *,
+    delivery_guard: AbstractContextManager[None] | None = None,
+) -> bool:
+    """Returnera True för accepterad leverans eller ett lokalt sparat testmejl."""
 
     normalized_email = normalize_valid_email(recipient_email)
     recipient_mask = mask_hash(functions.hash_value(normalized_email))
     logger.info(
-        "Förbereder e-post med ämne '%s' till %s (bilagor: %s)",
-        subject,
+        "Förbereder e-post till %s (bilagor: %s)",
         recipient_mask,
         len(attachments) if attachments else 0,
     )
@@ -289,22 +322,15 @@ def send_email(
     ):
         raise ValueError("Antalet bilage-ID:n måste motsvara antalet bilagor.")
 
-    if should_disable_email_sending():
-        logger.info("E-postutskick är avstängt i aktuell miljö; hoppar över sändning")
-        return
+    mode = email_delivery_mode(normalized_email)
+    if mode == "disabled":
+        logger.info("E-postutskick till %s är avstängda.", recipient_mask)
+        return False
 
-    settings = load_smtp_settings()
-    logger.debug(
-        "SMTP-inställningar laddade: server=%s port=%s användare=%s avsändare=%s",
-        settings.server,
-        settings.port,
-        mask_hash(functions.hash_value(settings.user)),
-        mask_hash(functions.hash_value(settings.from_address)),
-    )
-
+    settings = load_smtp_settings() if mode == "smtp" else None
     msg = EmailMessage(policy=policy.SMTP.clone(max_line_length=1000))
     msg["Subject"] = subject
-    msg["From"] = settings.from_address
+    msg["From"] = settings.from_address if settings else "utbildningsintyg@example.test"
     msg["To"] = normalized_email
     msg["Message-ID"] = make_msgid()
     msg["Date"] = format_datetime(datetime.now(timezone.utc))
@@ -326,171 +352,145 @@ def send_email(
                 **attachment_headers,
             )
 
-    send_email_message(msg, normalized_email, settings)
-    logger.info("E-post med ämne '%s' skickad till %s", subject, recipient_mask)
+    if settings is None:
+        # Spara även bilagor och aktiveringslänkar, men aldrig i loggen.
+        outbox = debug_directory() / "post"
+        outbox.mkdir(parents=True, exist_ok=True)
+        filename = f"{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex}.eml"
+        payload = msg.as_bytes()
+        with delivery_guard if delivery_guard is not None else nullcontext():
+            (outbox / filename).write_bytes(payload)
+        logger.info("Testmejl sparat i den lokala brevlådan.")
+        return True
+
+    if delivery_guard is None:
+        send_email_message(msg, normalized_email, settings)
+    else:
+        send_email_message(msg, normalized_email, settings, delivery_guard=delivery_guard)
+    logger.info("E-post accepterad av SMTP för %s", recipient_mask)
+    return True
 
 
-def format_email_html(
+def render_email(
+    template_name: str,
     title: str,
-    content_html: str,
+    *,
     accent_color: str = "#0f766e",
     footer_text: str = (
         "Detta är ett automatiskt meddelande från utbildningsintyg.se. "
         "Svara inte på detta e-postmeddelande."
     ),
+    **values: Any,
 ) -> str:
-    """Wrap HTML content in a shared, styled email layout."""
-    safe_title = escape(title)
-    safe_footer = escape(footer_text)
-    return f"""
-        <html>
-            <body style='margin:0;padding:0;background-color:#f4f7fb;'>
-                <table role='presentation' cellpadding='0' cellspacing='0' width='100%' style='background-color:#f4f7fb;padding:24px 0;'>
-                    <tr>
-                        <td align='center'>
-                            <table role='presentation' cellpadding='0' cellspacing='0' width='600' style='width:600px;max-width:100%;background-color:#ffffff;border-radius:12px;overflow:hidden;box-shadow:0 6px 18px rgba(15,23,42,0.08);'>
-                                <tr>
-                                    <td style='background-color:{accent_color};padding:24px 32px;'>
-                                        <h1 style='margin:0;font-family:Arial,sans-serif;font-size:22px;line-height:1.3;color:#ffffff;'>{safe_title}</h1>
-                                    </td>
-                                </tr>
-                                <tr>
-                                    <td style='padding:28px 32px;font-family:Arial,sans-serif;color:#1f2937;font-size:15px;line-height:1.6;'>
-                                        {content_html}
-                                    </td>
-                                </tr>
-                                <tr>
-                                    <td style='padding:20px 32px;background-color:#f8fafc;border-top:1px solid #e2e8f0;font-family:Arial,sans-serif;font-size:12px;color:#64748b;text-align:center;'>
-                                        {safe_footer}
-                                    </td>
-                                </tr>
-                            </table>
-                        </td>
-                    </tr>
-                </table>
-            </body>
-        </html>
-    """
+    """Rendera hela mejlet med Flasks automatiska HTML-kodning."""
+    with _mail_app.app_context():
+        return render_template(
+            template_name,
+            title=title,
+            accent_color=accent_color,
+            footer_text=footer_text,
+            support_email=SUPPORT_EMAIL,
+            **values,
+        )
 
 
-def _render_action_button(url: str, label: str) -> str:
-    safe_url = escape(url, quote=True)
-    safe_label = escape(label)
-    return (
-        "<table role='presentation' cellspacing='0' cellpadding='0' style='margin:16px 0 8px;'>"
-        "<tr>"
-        "<td align='center' style='border-radius:6px;' bgcolor='#0f766e'>"
-        f"<a href='{safe_url}' "
-        "style='display:inline-block;padding:12px 20px;font-family:Arial,sans-serif;"
-        "font-size:15px;color:#ffffff;text-decoration:none;font-weight:bold;'>"
-        f"{safe_label}</a>"
-        "</td>"
-        "</tr>"
-        "</table>"
+def _debug_origin() -> str:
+    # Bygg adressen av kända lokala värdar och en numerisk port.
+    fallback = f"http://127.0.0.1:{os.getenv('PORT') or '8000'}"
+    if not has_request_context():
+        return fallback
+    try:
+        parts = urlsplit(request.host_url)
+        port = parts.port
+    except ValueError:
+        return fallback
+    host = {"localhost": "localhost", "127.0.0.1": "127.0.0.1", "::1": "[::1]"}.get(
+        parts.hostname or ""
     )
+    if not host or parts.username is not None or parts.password is not None:
+        return fallback
+    scheme = "https" if parts.scheme == "https" else "http"
+    return f"{scheme}://{host}:{port:d}" if port else f"{scheme}://{host}"
 
 
-def _build_app_url(path: str) -> str:
-    base_url = (os.getenv("BASE_URL") or "").strip() or "https://utbildningsintyg.se"
+def build_app_url(path: str) -> str:
+    if is_dev_mode():
+        base_url = _debug_origin()
+    else:
+        base_url = (os.getenv("BASE_URL") or "").strip() or "https://utbildningsintyg.se"
     normalized_base_url = f"{base_url.rstrip('/')}/"
     return urljoin(normalized_base_url, path.lstrip("/"))
 
 
-def send_creation_email(to_email: str, link: str, *, expires_at: datetime | None = None) -> None:
+def send_creation_email(to_email: str, link: str, *, expires_at: datetime | None = None) -> bool:
     """Send an account creation email containing ``link``."""
 
-    safe_link = escape(link, quote=True)
-    validity = ""
-    if expires_at is not None:
-        deadline = expires_at.astimezone(timezone.utc)
-        validity = f"<p>Länken gäller till {deadline:%Y-%m-%d kl. %H.%M} UTC.</p>"
-    content = (
-        "<p>Hej,</p>"
-        "<p>Vi har tagit emot en begäran om att skapa ett konto. "
-        "Klicka på knappen nedan för att komma igång.</p>"
-        f"{_render_action_button(link, 'Skapa konto')}"
-        "<p>Om knappen inte fungerar kan du kopiera länken:</p>"
-        f"<p><a href='{safe_link}'>{safe_link}</a></p>"
-        f"{validity}"
-        "<p>Om du inte begärde detta e-postmeddelande kan du ignorera det.</p>"
+    deadline = expires_at.astimezone(timezone.utc) if expires_at is not None else None
+    body = render_email(
+        "create_account.html",
+        "Skapa ditt konto",
+        accent_color="#07b91f",
+        url=link,
+        label="Skapa konto",
+        deadline=deadline,
     )
-
-    body = format_email_html("Skapa ditt konto", content, accent_color="#07b91f")
-    send_email(to_email, "Skapa ditt konto", body)
+    return send_email(to_email, "Skapa ditt konto", body)
 
 
-def send_password_reset_email(to_email: str, link: str) -> None:
-    """Send a password reset email containing ``link``."""
+def send_password_reset_email(
+    to_email: str, link: str, *, validity_minutes: int | None = None,
+) -> bool:
+    """Skicka länk för att återställa lösenordet."""
 
-    safe_link = escape(link, quote=True)
-    content = (
-        "<p>Hej,</p>"
-        "<p>Du har begärt att återställa ditt lösenord. "
-        "Använd knappen nedan för att välja ett nytt lösenord.</p>"
-        f"{_render_action_button(link, 'Återställ lösenord')}"
-        "<p>Om knappen inte fungerar kan du kopiera länken:</p>"
-        f"<p><a href='{safe_link}'>{safe_link}</a></p>"
-        "<p>Länken är giltig i 48 timmar. Om du inte begärde detta kan du ignorera meddelandet.</p>"
+    body = render_email(
+        "reset_password.html",
+        "Återställ ditt lösenord",
+        accent_color="#2563eb",
+        url=link,
+        label="Återställ lösenord",
+        validity="48 timmar" if validity_minutes is None else f"{validity_minutes} minuter",
     )
-
-    body = format_email_html("Återställ ditt lösenord", content, accent_color="#2563eb")
-    send_email(to_email, "Återställ ditt lösenord", body)
+    return send_email(to_email, "Återställ ditt lösenord", body)
 
 
-def send_account_deletion_email(to_email: str, username: str | None = None) -> None:
-    """Send an account deletion notification."""
+def send_account_deletion_email(to_email: str, username: str | None = None) -> bool:
+    """Skicka bekräftelse på att ett konto har raderats."""
 
-    stripped = username.strip() if username is not None else ""
-    display_name = escape(stripped) if stripped else "ditt konto"
-    content = (
-        "<p>Hej,</p>"
-        f"<p>Vi vill informera dig om att {display_name} hos utbildningsintyg.se har raderats.</p>"
-        "<p>Om detta inte stämmer, kontakta vår support på "
-        f"<a href='mailto:{SUPPORT_EMAIL}'>{SUPPORT_EMAIL}</a>.</p>"
-        "<p>Tack för att du har använt utbildningsintyg.se.</p>"
+    body = render_email(
+        "account_deleted.html",
+        "Ditt konto har raderats",
+        accent_color="#ef4444",
+        display_name=(username or "").strip() or "ditt konto",
     )
-
-    body = format_email_html("Ditt konto har raderats", content, accent_color="#ef4444")
-    send_email(to_email, "Ditt konto har raderats", body)
+    return send_email(to_email, "Ditt konto har raderats", body)
 
 
-def send_organization_link_approved_email(to_email: str, company_name: str) -> None:
+def send_organization_link_approved_email(to_email: str, company_name: str) -> bool:
     """Skicka besked om godkänd organisationskoppling."""
 
-    company_label = (company_name or "").strip() or "organisationen"
-    safe_company = escape(company_label)
-    subject = f"Kopplingen till {company_label} \u00e4r godk\u00e4nd"
-    content = (
-        "<p>Hej,</p>"
-        f"<p>Din koppling till {safe_company} har godk\u00e4nts.</p>"
-        "<p>Du kan nu logga in och forts\u00e4tta anv\u00e4nda ditt privatkonto som vanligt.</p>"
-        "<p>Har du fr\u00e5gor \u00e4r du v\u00e4lkommen att kontakta support.</p>"
-    )
-    body = format_email_html(
-        "Din organisationskoppling \u00e4r godk\u00e4nd",
-        content,
+    company = (company_name or "").strip() or "organisationen"
+    body = render_email(
+        "organization_link.html",
+        "Din organisationskoppling är godkänd",
         accent_color="#15803d",
+        company=company,
+        approved=True,
     )
-    send_email(to_email, subject, body)
+    return send_email(to_email, f"Kopplingen till {company} är godkänd", body)
 
 
-def send_organization_link_rejected_email(to_email: str, company_name: str) -> None:
+def send_organization_link_rejected_email(to_email: str, company_name: str) -> bool:
     """Skicka besked om avslagen organisationskoppling."""
 
-    company_label = (company_name or "").strip() or "organisationen"
-    safe_company = escape(company_label)
-    subject = f"Kopplingen till {company_label} avslogs"
-    content = (
-        "<p>Hej,</p>"
-        f"<p>Din f\u00f6rfr\u00e5gan om koppling till {safe_company} har avslagits.</p>"
-        "<p>Om du anser att det blivit fel kan du kontakta organisationen eller v\u00e5r support.</p>"
-    )
-    body = format_email_html(
+    company = (company_name or "").strip() or "organisationen"
+    body = render_email(
+        "organization_link.html",
         "Din organisationskoppling avslogs",
-        content,
         accent_color="#b91c1c",
+        company=company,
+        approved=False,
     )
-    send_email(to_email, subject, body)
+    return send_email(to_email, f"Kopplingen till {company} avslogs", body)
 
 
 def send_certificate_expiry_summary_email(
@@ -499,33 +499,20 @@ def send_certificate_expiry_summary_email(
     expiring_certificates: Sequence[dict[str, str]],
     *,
     months: int = 6,
-) -> None:
+) -> bool:
     """Skicka samlingsmejl om intyg som snart går ut till ett privatkonto."""
 
-    safe_name = escape((recipient_name or "").strip() or "där")
-    month_text = f"{months} månader" if months != 1 else "1 månad"
-    item_list = "".join(
-        (
-            "<li><strong>"
-            f"{escape(certificate.get('display_name', 'Intyg'))}"
-            "</strong> – går ut "
-            f"{escape(certificate.get('expires_on', 'okänt datum'))}</li>"
-        )
-        for certificate in expiring_certificates
-    )
-    content = (
-        f"<p>Hej {safe_name},</p>"
-        f"<p>Följande intyg förfaller inom kort:</p>"
-        f"<ul>{item_list}</ul>"
-        "<p>Logga in för att se dina intyg:</p>"
-        f"{_render_action_button(_build_app_url('/dashboard'), 'Öppna dashboard')}"
-    )
-    body = format_email_html(
-        "Intyg som snart går ut",
-        content,
+    title = "Intyg som snart går ut"
+    body = render_email(
+        "certificate_expiry.html",
+        title,
         accent_color="#b45309",
+        recipient=(recipient_name or "").strip() or "där",
+        certificates=expiring_certificates,
+        url=build_app_url("/dashboard"),
+        label="Öppna dashboard",
     )
-    send_email(to_email, "Intyg som snart går ut", body)
+    return send_email(to_email, title, body)
 
 
 def send_supervisor_expiry_summary_email(
@@ -534,45 +521,19 @@ def send_supervisor_expiry_summary_email(
     expiring_by_user: Sequence[dict[str, Any]],
     *,
     months: int = 6,
-) -> None:
-    """Skicka samlingsmejl om intyg som snart går ut till ett företagskonto."""
+) -> bool:
+    """Skicka en neutral påminnelse med länk till företagskontot."""
 
-    safe_company = escape((company_name or "").strip() or "företagskontot")
-    month_text = f"{months} månader" if months != 1 else "1 månad"
-    user_sections = []
-    for user_entry in expiring_by_user:
-        safe_user_name = escape(str(user_entry.get("user_name", "Anslutet konto")))
-        certificates = user_entry.get("certificates", [])
-        certificate_list = "".join(
-            (
-                "<li><strong>"
-                f"{escape(certificate.get('display_name', 'Intyg'))}"
-                "</strong> – går ut "
-                f"<div style='color:red'>{escape(certificate.get('expires_on', 'okänt datum'))}</div></li>"
-            )
-            for certificate in certificates
-        )
-        user_sections.append(
-            f"<p><strong>{safe_user_name}</strong></p><ul>{certificate_list}</ul>"
-        )
-
-    content = (
-        "<p>Hej,</p>"
-        f"<p>Följande intyg för {safe_company} förfaller inom kort:</p>"
-        f"{''.join(user_sections)}"
-        "<p>Logga in på företagskontot:</p>"
-        f"{_render_action_button(_build_app_url('/foretagskonto'), 'Öppna företagskonto')}"
+    # Behåll anropssignaturen men lämna inga kunduppgifter till mejlmallen.
+    del company_name, expiring_by_user, months
+    title = "Påminnelse om att kontrollera intyg"
+    body = render_email(
+        "supervisor_expiry.html",
+        title,
+        url=build_app_url("/foretagskonto"),
+        label="Öppna företagskonto",
     )
-    body = format_email_html(
-        "Intyg för anslutna konton som snart går ut",
-        content,
-        accent_color="#0f766e",
-    )
-    send_email(
-        to_email,
-        "Intyg för anslutna konton som snart går ut",
-        body,
-    )
+    return send_email(to_email, title, body)
 
 
 def send_pdf_share_email(
@@ -581,7 +542,9 @@ def send_pdf_share_email(
     sender_name: str,
     owner_name: str | None = None,
     category_labels: Sequence[Sequence[str]] | None = None,
-) -> None:
+    *,
+    delivery_guard: AbstractContextManager[None] | None = None,
+) -> bool:
     """Send shared certificate emails with ``attachments``."""
 
     if not attachments:
@@ -591,8 +554,6 @@ def send_pdf_share_email(
 
     sender_label = sender_name.strip() or "Ett standardkonto"
     owner_label = (owner_name or "").strip()
-    safe_sender = escape(sender_label)
-    safe_owner = escape(owner_label) if owner_label else None
     attachment_content_ids = [
         make_msgid(idstring=f"intyg-{index + 1}", domain="utbildningsintyg.se")
         for index in range(len(attachments))
@@ -601,24 +562,12 @@ def send_pdf_share_email(
     certificate_sections = []
     for index, (filename, _) in enumerate(attachments):
         labels = category_labels[index] if category_labels is not None else ()
-        safe_categories = [escape(label.strip()) for label in labels if label.strip()]
-        category_heading = " · ".join(safe_categories) or "Okategoriserade intyg"
-        safe_filename = escape(filename)
-        content_id_reference = escape(
-            attachment_content_ids[index].strip("<>"),
-            quote=True,
-        )
-        certificate_sections.append(
-            "<div style='margin:20px 0;'>"
-            f"<h2 style='margin:0 0 8px;font-family:Arial,sans-serif;font-size:18px;"
-            f"line-height:1.4;color:#4c1d95;'>{category_heading}</h2>"
-            f"<p style='margin:0;'><a href='cid:{content_id_reference}' "
-            "style='color:#6d28d9;font-weight:bold;text-decoration:underline;'>"
-            f"{safe_filename}</a></p>"
-            "</div>"
-        )
-
-    certificate_list = "".join(certificate_sections)
+        heading = " · ".join(label.strip() for label in labels if label.strip())
+        certificate_sections.append({
+            "heading": heading or "Okategoriserade intyg",
+            "filename": filename,
+            "content_id": attachment_content_ids[index].strip("<>"),
+        })
 
     subject_prefix = "Delade" if len(attachments) > 1 else "Delat"
     if owner_label:
@@ -626,76 +575,48 @@ def send_pdf_share_email(
     else:
         subject = f"{subject_prefix} intyg från {sender_label}"
 
-    if len(attachments) == 1:
-        if safe_owner:
-            sharing_line = f"<p><strong>{safe_sender}</strong> delar <strong>{safe_owner}</strong>s intyg med dig via utbildningsintyg.se.</p>"
-        else:
-            sharing_line = f"<p><strong>{safe_sender}</strong> har delat ett intyg med dig via utbildningsintyg.se.</p>"
-        content = (
-            "<p>Hej,</p>"
-            + sharing_line
-            + "<p>Intyget följer nedan med sin kategori som rubrik. "
-            "Klicka på filnamnet för att öppna bilagan.</p>"
-            + certificate_list
-            + "<p>Har du inte begärt detta intyg kan du ignorera detta "
-            "e-postmeddelande.</p>"
-        )
-    else:
-        if safe_owner:
-            sharing_line = f"<p><strong>{safe_sender}</strong> delar intyg som tillhör <strong>{safe_owner}</strong> med dig via utbildningsintyg.se.</p>"
-        else:
-            sharing_line = f"<p><strong>{safe_sender}</strong> har delat flera intyg med dig via utbildningsintyg.se.</p>"
-        content = (
-            "<p>Hej,</p>"
-            + sharing_line
-            + "<p>Intygen följer nedan med sin kategori som rubrik. "
-            "Klicka på ett filnamn för att öppna bilagan.</p>"
-            + certificate_list
-            + "<p>Har du inte begärt dessa intyg kan du ignorera detta "
-            "e-postmeddelande.</p>"
-        )
-
-    body_html = format_email_html(subject, content, accent_color="#a40ee9")
-    send_email(
+    body_html = render_email(
+        "share_certificates.html",
+        subject,
+        accent_color="#a40ee9",
+        sender=sender_label,
+        owner=owner_label,
+        certificates=certificate_sections,
+    )
+    return send_email(
         recipient_email,
         subject,
         body_html,
         attachments=attachments,
         attachment_content_ids=attachment_content_ids,
+        delivery_guard=delivery_guard,
     )
 
 
-def send_application_rejection_email(to_email: str, company_name: str, reason: str) -> None:
+def send_application_rejection_email(to_email: str, company_name: str, reason: str) -> bool:
     """Skicka besked om avslagen ansökan."""
 
     company_label = (company_name or "").strip() or "företaget"
-    safe_company = escape(company_label)
-    safe_reason = escape(reason)
-    subject = f"Ansökan avslogs för {company_label}"
-    content = (
-        "<p>Hej,</p>"
-        f"<p>Vi har tyvärr inte kunnat godkänna din ansökan om konto kopplat till {safe_company}.</p>"
-        "<p><strong>Motivering:</strong></p>"
-        f"<p style='background-color:#fef2f2;border-left:4px solid #ef4444;padding:12px 14px;border-radius:6px;margin-top:6px;'>"
-        f"{safe_reason}</p>"
-        f"<p>Har du frågor är du välkommen att kontakta oss på {SUPPORT_EMAIL}.</p>"
-        "<p>Vänliga hälsningar<br>utbildningsintyg.se</p>"
+    body = render_email(
+        "application_rejected.html",
+        "Din ansökan blev avslagen",
+        accent_color="#ff0000",
+        company=company_label,
+        reason=reason,
     )
-    body = format_email_html("Din ansökan blev avslagen", content, accent_color="#ff0000")
-    send_email(to_email, subject, body)
+    return send_email(to_email, f"Ansökan avslogs för {company_label}", body)
 
 
-def new_application_email_to_support(account_type) -> None:
-    """Notify support about a new application."""
+def new_application_email_to_support(account_type: str) -> bool:
+    """Meddela supporten om en ny ansökan."""
 
-    subject = f"Ny ansökan om konto för {account_type}"
-    content = (
-        "<p>Hej supportteamet,</p>"
-        f"<p>En ny ansökan har inkommit för {account_type}.</p>"
-        "<p>Vänligen granska ansökan i adminpanelen och vidta nödvändiga åtgärder.</p>"
-        "<p>Vänliga hälsningar<br>utbildningsintyg.se</p>"
+    body = render_email(
+        "new_application.html",
+        "Ny ansökan om konto",
+        accent_color="#2563eb",
+        account_type=account_type,
     )
-    body = format_email_html("Ny ansökan om konto", content, accent_color="#2563eb")
-    send_email(SUPPORT_EMAIL, subject, body)
-    logger.info("Support har informerats om en ny ansökan för %s", account_type)
+    return send_email(SUPPORT_EMAIL, f"Ny ansökan om konto för {account_type}", body)
+
+
 # © 2026 Liam Suorsa. All rights reserved.

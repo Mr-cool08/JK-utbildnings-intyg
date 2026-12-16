@@ -1,0 +1,55 @@
+{% extends 'admin_work_cert_base.html' %}
+{% from 'admin_work_cert_fields.html' import upload_fields with context %}
+{% block title %}Skapa standardkonto{% endblock %}
+
+{% block certificate_content %}
+    <header class="work-cert-head">
+        <div>
+            <a href="{{ url_for('admin_work.people_list') }}">Tillbaka till konton</a>
+            <h1>Skapa standardkonto</h1>
+        </div>
+    </header>
+
+    <section class="work-cert-panel" data-account-result tabindex="-1"{% if not success %} hidden{% endif %}>
+        <h2>Kontot har skapats</h2>
+        <p class="notice" role="status">{{ success or '' }}</p>
+        <div class="work-cert-actions">
+            <a class="button secondary" href="{{ mail_url or url_for('admin_work.mail_history') }}" data-account-mail>Öppna Utskick</a>
+            <a href="{{ url_for('admin_work.person_create') }}">Skapa ett till standardkonto</a>
+        </div>
+    </section>
+
+    {% if not success %}
+        <form class="work-cert-form" method="post" action="{{ url_for('admin_work.person_create') }}"
+              enctype="multipart/form-data" autocomplete="off" data-account-create data-cert-watch data-cert-upload
+              data-cert-max-rows="{{ max_rows }}" data-cert-max-mb="{{ max_upload_mb }}"
+              data-cert-pending="Kontrollerar uppgifterna och skapar kontot …">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <p class="notice notice-error" role="alert" data-account-error tabindex="-1"
+               {% if not errors.get('__all__') %}hidden{% endif %}>{{ errors.get('__all__', '') }}</p>
+            <section class="work-cert-panel" aria-labelledby="account-heading">
+                <h2 id="account-heading">Kontouppgifter</h2>
+                <p>Användaren får ett aktiveringsmejl, väljer lösenord och kan se alla intyg vid första inloggningen.</p>
+                <div class="work-cert-fields">
+                    {% for key, label, maximum in [('name', 'Namn', 200), ('personnummer', 'Personnummer', 20), ('email', 'E-postadress', 254)] %}
+                        <div class="work-cert-field">
+                            <label for="{{ key }}">{{ label }}</label>
+                            <input id="{{ key }}" name="{{ key }}" type="{{ 'email' if key == 'email' else 'text' }}"
+                                   {% if key == 'personnummer' %}inputmode="numeric" placeholder="ÅÅÅÅMMDD-XXXX"{% endif %}
+                                   maxlength="{{ maximum }}" value="{{ values.get(key, '') }}" required
+                                   aria-describedby="{{ key }}-error"{% if errors.get(key) %} aria-invalid="true"{% endif %}>
+                            <span id="{{ key }}-error" class="work-cert-error" data-account-field="{{ key }}"
+                                  {% if not errors.get(key) %}hidden{% endif %}>{{ errors.get(key, '') }}</span>
+                        </div>
+                    {% endfor %}
+                </div>
+            </section>
+            {{ upload_fields(optional=true) }}
+            <div class="work-cert-actions">
+                <button class="button" type="submit">Skapa konto och skicka aktiveringsmejl</button>
+                <span class="work-cert-status" data-cert-pending-status role="status"></span>
+            </div>
+        </form>
+    {% endif %}
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

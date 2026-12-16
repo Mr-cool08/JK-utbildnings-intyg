@@ -1,0 +1,123 @@
+{% extends 'admin_work_base.html' %}
+{% block title %}{{ 'Aktiveringskö' if history == 'activation' else 'Utskick' }}{% endblock %}
+
+{% block content %}
+{% set history_endpoint = 'admin_work.activation_history' if history == 'activation' else 'admin_work.mail_history' %}
+{% set filters = dict(failed='1' if failed_only else none, object_id=object_id|default(none), activated_user_id=activated_user_id|default(none), scope=scope|default(none, true), kind=kind|default(none, true)) %}
+<header class="admin-heading">
+    <div>
+        <h1>{{ 'Aktiveringskö' if history == 'activation' else 'Utskick' }}</h1>
+        <p>När e-postservern har accepterat ett utskick kan det fortfarande saknas i mottagarens inkorg. Beslut och kontoändringar har sin egen status i respektive ärende.</p>
+    </div>
+</header>
+
+<nav class="admin-actions" aria-label="Utskick och påminnelser">
+    <a class="button{% if history != 'mail' %} secondary{% endif %}" href="{{ url_for('admin_work.mail_history') }}"{% if history == 'mail' %} aria-current="page"{% endif %}>Utskick</a>
+    <a class="button{% if history != 'activation' %} secondary{% endif %}" href="{{ url_for('admin_work.activation_history') }}"{% if history == 'activation' %} aria-current="page"{% endif %}>Aktiveringskö</a>
+    <a class="button secondary" href="{{ url_for('admin_work.reminders') }}">Utgångspåminnelser</a>
+</nav>
+
+<section class="panel" aria-labelledby="mail-history-heading">
+    <h2 id="mail-history-heading">Utskickshistorik</h2>
+    <p>Äldre utskick kan sakna registrerad historik. Mottagaren visas maskerad när en aktuell adress kan hämtas.</p>
+    {% if activated_user_id %}
+    <p>Urvalet gäller aktiveringen av privatkonto {{ activated_user_id }}.</p>
+    {% elif object_id %}
+    <p>Urvalet gäller {{ {'application': 'ansökan', 'organization': 'företag'}.get(scope|default(''), 'konto' if history == 'activation' else 'objekt') }} {{ object_id }}.</p>
+    {% endif %}
+    <form method="get" action="{{ url_for(history_endpoint) }}" class="admin-filters">
+        {% if object_id %}
+        <input type="hidden" name="object_id" value="{{ object_id }}">
+        {% endif %}
+        {% if activated_user_id %}
+        <input type="hidden" name="activated_user_id" value="{{ activated_user_id }}">
+        {% endif %}
+        {% if scope %}
+        <input type="hidden" name="scope" value="{{ scope }}">
+        {% endif %}
+        {% if kinds and history == 'mail' %}
+        <label for="mail-kind">
+            Typ av utskick
+            <select id="mail-kind" name="kind">
+                <option value=""{% if not kind %} selected{% endif %}>Alla typer</option>
+                {% for value, label in kinds.items() %}
+                <option value="{{ value }}"{% if value == kind %} selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        {% endif %}
+        <label for="mail-failed">
+            Visa
+            <select id="mail-failed" name="failed">
+                <option value=""{% if not failed_only %} selected{% endif %}>Alla resultat</option>
+                <option value="1"{% if failed_only %} selected{% endif %}>Utskick med problem</option>
+            </select>
+        </label>
+        <button class="button secondary" type="submit">Filtrera</button>
+        {% if failed_only or object_id or activated_user_id or kind %}
+        <a class="button secondary" href="{{ url_for(history_endpoint) }}">Återställ filter</a>
+        {% endif %}
+    </form>
+
+    <p role="status">{{ total }} {{ 'post' if total == 1 else 'poster' }}{% if pages > 1 %}, sida {{ page }} av {{ pages }}{% endif %}.</p>
+    {% if rows %}
+    <form method="post" action="{{ url_for('admin_work.mail_retry_preview', page=page, **filters) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="history" value="{{ history }}">
+        {% if rows|selectattr('retryable')|list %}
+        <p id="mail-batch-help">Markera upp till {{ batch_limit }} utskick på den här sidan. Kontrollera mottagare och urval innan du bekräftar.</p>
+        <p><button class="button" type="submit" aria-describedby="mail-batch-help">Förhandsgranska återförsök</button></p>
+        {% endif %}
+        <div class="table-region" tabindex="0" role="region" aria-labelledby="mail-history-heading">
+            <table>
+                <thead>
+                    <tr>
+                        <th scope="col">Markera</th>
+                        <th scope="col">Utskick</th>
+                        <th scope="col">Kopplat objekt</th>
+                        <th scope="col">Aktuell mottagare</th>
+                        <th scope="col">Registrerat</th>
+                        <th scope="col">Senaste försök</th>
+                        <th scope="col">Resultat</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for row in rows %}
+                    <tr>
+                        <td>
+                            {% if row.retryable %}
+                            <input type="checkbox" name="selected" value="{{ row.id }}" aria-labelledby="mail-kind-{{ loop.index }} mail-object-{{ loop.index }}">
+                            {% else %}
+                            <span aria-label="Återförsök ej tillgängligt">–</span>
+                            {% endif %}
+                        </td>
+                        <th scope="row" id="mail-kind-{{ loop.index }}">{{ row.kind_label }}</th>
+                        <td id="mail-object-{{ loop.index }}">
+                            {% if row.object_url %}<a href="{{ row.object_url }}">{{ row.object_label }}</a>{% else %}{{ row.object_label or 'Saknas' }}{% endif %}
+                        </td>
+                        <td>{{ row.recipient or 'Aktuell adress saknas' }}</td>
+                        <td>{{ format_time(row.created_at) if row.created_at else 'Saknas' }}</td>
+                        <td>{{ format_time(row.last_attempt_at) if row.last_attempt_at else 'Inget registrerat' }}{% if row.attempts %}<br>{{ row.attempts }} försök{% endif %}</td>
+                        <td>
+                            <strong class="status{% if row.status in ('accepted', 'accepterat_av_smtp') %} status-active{% endif %}">{{ row.status_label }}</strong>
+                            {% if row.error %}<br>{{ row.error }}{% endif %}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </form>
+    {% else %}
+    <p class="empty-state">{{ 'Inga utskick matchar filtret.' if failed_only or object_id or activated_user_id or kind else 'Inga utskick har registrerats ännu.' }}</p>
+    {% endif %}
+
+    {% if pages > 1 %}
+    <nav class="pagination" aria-label="Historikens sidor">
+        {% if page > 1 %}<a href="{{ url_for(history_endpoint, page=page-1, **filters) }}" rel="prev">Föregående sida</a>{% endif %}
+        {% if page < pages %}<a href="{{ url_for(history_endpoint, page=page+1, **filters) }}" rel="next">Nästa sida</a>{% endif %}
+    </nav>
+    {% endif %}
+</section>
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

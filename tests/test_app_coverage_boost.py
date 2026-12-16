@@ -65,12 +65,12 @@ def test_supervisor_create_branches(monkeypatch, client):
 
     monkeypatch.setattr(
         app.functions,
-        "get_pending_supervisor_email_by_token",
-        lambda value: None if value == "absent" else "chef@example.com",
+        "get_pending_supervisor_by_activation_token",
+        lambda value: None if value == "absent" else (1, "chef@example.com"),
     )
 
     # Aktivering misslyckas.
-    monkeypatch.setattr(app.functions, "supervisor_activate_account", lambda *_: False)
+    monkeypatch.setattr(app.functions, "supervisor_activate_account", lambda *_, **_options: False)
     resp_failed = client.post(
         "/foretagskonto/skapa/testhash",
         data={"password": "a", "confirm": "a"},
@@ -78,7 +78,10 @@ def test_supervisor_create_branches(monkeypatch, client):
     assert "kunde inte aktiveras" in resp_failed.text
 
     # Felaktiga värden kastar undantag.
-    monkeypatch.setattr(app.functions, "supervisor_activate_account", lambda *_: (_ for _ in ()).throw(ValueError("fel")))
+    def reject_invalid_activation(*_args, **_options):
+        raise ValueError("fel")
+
+    monkeypatch.setattr(app.functions, "supervisor_activate_account", reject_invalid_activation)
     resp_error = client.post(
         "/foretagskonto/skapa/testhash",
         data={"password": "a", "confirm": "a"},
@@ -90,7 +93,7 @@ def test_supervisor_create_branches(monkeypatch, client):
     assert resp_invalid.status_code == 200
 
     # Lyckad aktivering leder till redirect.
-    monkeypatch.setattr(app.functions, "supervisor_activate_account", lambda *_: True)
+    monkeypatch.setattr(app.functions, "supervisor_activate_account", lambda *_, **_options: True)
     resp_success = client.post(
         "/foretagskonto/skapa/ok",
         data={"password": "abc", "confirm": "abc"},
@@ -136,7 +139,11 @@ def test_supervisor_login_paths(monkeypatch, client):
         "get_supervisor_login_details_for_orgnr",
         lambda _orgnr: {"email": "e@example.com", "email_hash": "hash"},
     )
-    monkeypatch.setattr(app.functions, "verify_supervisor_credentials", lambda *_: False)
+    monkeypatch.setattr(
+        app, "get_supervisor_credential",
+        lambda _: app.SupervisorCredential(1, "Bossen", "provhash"),
+    )
+    monkeypatch.setattr(app.functions, "verify_password", lambda *_: False)
     resp_bad_pw = client.post(
         "/foretagskonto/login",
         data={"orgnr": "123", "password": "pw", "csrf_token": "test-token"},
@@ -146,7 +153,7 @@ def test_supervisor_login_paths(monkeypatch, client):
     # Ogiltig kontokonfiguration kastar fel.
     monkeypatch.setattr(
         app.functions,
-        "verify_supervisor_credentials",
+        "verify_password",
         lambda *_: (_ for _ in ()).throw(ValueError("felaktig konfiguration")),
     )
     resp_config_error = client.post(
@@ -156,8 +163,7 @@ def test_supervisor_login_paths(monkeypatch, client):
     assert "ogiltiga" in resp_config_error.text.lower()
 
     # Lyckad inloggning.
-    monkeypatch.setattr(app.functions, "verify_supervisor_credentials", lambda *_: True)
-    monkeypatch.setattr(app.functions, "get_supervisor_name_by_hash", lambda _hash: "Bossen")
+    monkeypatch.setattr(app.functions, "verify_password", lambda *_: True)
     resp_ok = client.post(
         "/foretagskonto/login",
         data={"orgnr": "123", "password": "pw", "csrf_token": "test-token"},
@@ -176,15 +182,26 @@ def test_supervisor_login_requires_csrf(client):
 
 
 def _login_user(session_store):
-    session_store["user_logged_in"] = True
-    session_store["personnummer"] = "hash"
-    session_store["personnummer_raw"] = "9001011234"
+    with app.app.app_context():
+        proof = app._private_session_proof(_TEST_CREDENTIAL)
+    session_store.update(
+        user_logged_in=True, personnummer=functions.hash_value("9001011234"),
+        personnummer_raw="9001011234", private_proof=proof,
+    )
 
 
-def test_user_upload_and_dashboard_actions(monkeypatch, client):
+_TEST_CREDENTIAL = app.PrivateSessionCredential(1, "Testperson", "syntetiskt-lösenordshash")
+
+
+@pytest.fixture
+def private_credential(monkeypatch):
+    monkeypatch.setattr(app, "get_private_session_credential", lambda _identity: _TEST_CREDENTIAL)
+
+
+def test_user_upload_and_dashboard_actions(monkeypatch, client, private_credential):
     monkeypatch.setattr(app, "validate_csrf_token", lambda allow_if_absent=False: True)
     monkeypatch.setattr(app, "save_pdf_for_user", lambda *args, **kwargs: None)
-    monkeypatch.setattr(app.functions, "list_user_link_requests", lambda *_: [])
+    monkeypatch.setattr(app.functions, "list_user_link_requests", lambda *_, **_options: [])
     monkeypatch.setattr(app.functions, "list_user_supervisor_connections", lambda *_: [])
     monkeypatch.setattr(app.sec.ensure_csrf_token, "__call__", lambda *_args, **_kwargs: "token")
 
@@ -217,7 +234,7 @@ def test_user_upload_and_dashboard_actions(monkeypatch, client):
     assert resp_delete.status_code == 302
 
 
-def test_user_upload_error_paths(monkeypatch, client):
+def test_user_upload_error_paths(monkeypatch, client, private_credential):
     monkeypatch.setattr(app, "validate_csrf_token", lambda allow_if_absent=False: False)
     with client.session_transaction() as sess:
         _login_user(sess)
@@ -272,7 +289,7 @@ def test_user_upload_error_paths(monkeypatch, client):
     assert resp_generic_error.status_code == 302
 
 
-def test_dashboard_actions_csrf_failures(monkeypatch, client):
+def test_dashboard_actions_csrf_failures(monkeypatch, client, private_credential):
     monkeypatch.setattr(app, "validate_csrf_token", lambda allow_if_absent=False: False)
     with client.session_transaction() as sess:
         _login_user(sess)

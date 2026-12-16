@@ -1,0 +1,73 @@
+# Startas fristående så att testkontona aldrig nås via produktionens tunnel.
+name: jk-utbildnings-intyg-debug
+services:
+  app:
+    extends:
+      file: ./deploy/debug-email.yml
+      service: admin-${EMAILS_ADMIN_ONLY:-false}
+    build: .
+    command: ["./entrypoint.sh", "debug"]
+    environment:
+      DEV_MODE: ${DEV_MODE:-false}
+      EMAILS_ADMIN_ONLY: ${EMAILS_ADMIN_ONLY:-false}
+      DISABLE_EMAILS: ${DISABLE_EMAILS:-false}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      PORT: "80"
+    volumes:
+      - debug_data:/app/instance/debug
+    networks:
+      - dev_net
+
+  dev_http:
+    image: traefik
+    environment:
+      DEV_MODE: ${DEV_MODE:-false}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        DEV_MODE="$$(printf '%s' "$${DEV_MODE}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$$//')"
+        if [ "$${DEV_MODE}" != "true" ]; then
+          echo "HTTP-proxyn kräver DEV_MODE=true." >&2
+          exit 1
+        fi
+        exec traefik --entrypoints.web.address=:80 --providers.file.filename=/etc/traefik/dev-http.yml
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "${DEV_HTTP_BIND_IP:-127.0.0.1}:80:80"
+    volumes:
+      - ./deploy/traefik/dev-http.yml:/etc/traefik/dev-http.yml:ro
+    networks:
+      - dev_net
+      - local_http
+
+  vscode:
+    image: codercom/code-server:latest
+    profiles: [vscode]
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      PASSWORD: ${VSCODE_PASSWORD:-}
+      TZ: ${TZ:-Europe/Stockholm}
+    working_dir: /workspace
+    ports:
+      - "${VSCODE_BIND_IP:-127.0.0.1}:8087:8080"
+    volumes:
+      - .:/workspace
+    networks:
+      - dev_net
+      - local_http
+
+volumes:
+  debug_data:
+
+networks:
+  dev_net:
+    internal: true
+  # Bara appen med EMAILS_ADMIN_ONLY=true får utgående nätåtkomst.
+  debug_smtp: {}
+  local_http: {}
+
+# Copyright (c) Liam Suorsa and Mika Suorsa

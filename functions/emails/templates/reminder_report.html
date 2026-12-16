@@ -1,0 +1,84 @@
+{% extends "layout.html" %}
+
+{% macro account_fields(account) %}
+    <li><strong>Personnummer-hash:</strong> {{ account.owner_hash }}</li>
+    <li><strong>Namn:</strong> {{ account.username }}</li>
+    <li><strong>E-post i users.email:</strong> {{ account.email }}</li>
+    <li><strong>Organisationsnummer:</strong> {{ account.orgnr_normalized }}</li>
+{% endmacro %}
+
+{% macro certificate_list(certificates) %}
+    <p><strong>Berörda intyg:</strong></p>
+    {% if certificates %}
+        <ul>
+            {% for certificate in certificates %}
+                <li>
+                    <strong>PDF-ID:</strong> {{ certificate.pdf_id }} |
+                    <strong>Filnamn:</strong> {{ certificate.filename }} |
+                    <strong>Kategorier:</strong> {{ certificate.categories }} |
+                    <strong>Går ut:</strong> {{ certificate.expires_on }} |
+                    <strong>Uppladdad:</strong> {{ certificate.uploaded_at }} |
+                    <strong>last_expiry_reminder_month:</strong> {{ certificate.last_expiry_reminder_month }} |
+                    <strong>last_expiry_reminder_sent_at:</strong> {{ certificate.last_expiry_reminder_sent_at }} |
+                    <strong>Anteckning:</strong> {{ certificate.note }}
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p>Inga berörda intyg hittades.</p>
+    {% endif %}
+{% endmacro %}
+
+{% block content %}
+    <p>Hej,</p>
+    <p>Minst ett konto hoppades över eller kunde inte få sitt påminnelsemejl. Följ upp kontona nedan.</p>
+    <p><strong>Kördatum:</strong> {{ today }}<br>
+        <strong>Påminnelseperiod:</strong> {{ reminder_months }} månader<br>
+        <strong>Privatkonton att följa upp:</strong> {{ private_issue_count }}<br>
+        <strong>Företagskonton att följa upp:</strong> {{ supervisor_issue_count }}</p>
+    {% for issue in issues %}
+        {% set payload = issue.account_payload %}
+        {% set private = issue.issue_type == "private" %}
+        <section style='margin-top:24px;'>
+            <h2 style='margin:0 0 12px 0;font-size:20px;'>{{ "Privatkonto" if private else "Företagskonto" }} som kräver manuell åtgärd</h2>
+            <ul>
+                <li><strong>Problem:</strong> {{ issue.reason }}</li>
+                <li><strong>Kontotyp:</strong> {{ "företagskonto" if issue.recipient_type == "foretagskonto" else issue.recipient_type }}</li>
+                {% if private %}
+                    {{ account_fields(payload) }}
+                {% else %}
+                    <li><strong>supervisor_connections.supervisor_email:</strong> {{ payload.supervisor_reference }}</li>
+                    <li><strong>company_users.id:</strong> {{ payload.company_user_id }}</li>
+                    <li><strong>company_users.company_id:</strong> {{ payload.company_id }}</li>
+                    <li><strong>company_users.name:</strong> {{ payload.company_user_name }}</li>
+                    <li><strong>company_users.email:</strong> {{ payload.company_user_email }}</li>
+                    <li><strong>companies.name:</strong> {{ payload.company_name }}</li>
+                    <li><strong>companies.orgnr:</strong> {{ payload.company_orgnr }}</li>
+                    <li><strong>companies.invoice_address:</strong> {{ payload.invoice_address }}</li>
+                    <li><strong>companies.invoice_contact:</strong> {{ payload.invoice_contact }}</li>
+                    <li><strong>companies.invoice_reference:</strong> {{ payload.invoice_reference }}</li>
+                    <li><strong>company_users.created_via_application_id:</strong> {{ payload.created_via_application_id }}</li>
+                    <li><strong>company_users.created_at:</strong> {{ payload.company_user_created_at }}</li>
+                    <li><strong>company_users.updated_at:</strong> {{ payload.company_user_updated_at }}</li>
+                    <li><strong>companies.created_at:</strong> {{ payload.company_created_at }}</li>
+                    <li><strong>companies.updated_at:</strong> {{ payload.company_updated_at }}</li>
+                {% endif %}
+            </ul>
+            {% if private %}
+                {{ certificate_list(payload.certificates) }}
+            {% else %}
+                {% for account in payload.linked_accounts %}
+                    <div style='margin-top:16px;padding:12px;border:1px solid #e2e8f0;border-radius:8px;'>
+                        <p style='margin:0 0 8px 0;'><strong>Anslutet konto</strong></p>
+                        <ul>{{ account_fields(account) }}</ul>
+                        {{ certificate_list(account.certificates) }}
+                    </div>
+                {% else %}
+                    <p>Inga anslutna konton hittades.</p>
+                {% endfor %}
+            {% endif %}
+        </section>
+    {% endfor %}
+    <p>Kontrollera uppgifterna ovan och uppdatera databasen manuellt vid behov.</p>
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

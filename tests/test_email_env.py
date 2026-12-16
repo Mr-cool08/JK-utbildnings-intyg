@@ -1,6 +1,8 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
+import runpy
 from email.message import EmailMessage
 from smtplib import SMTP, SMTPDataError, SMTPRecipientsRefused
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -10,6 +12,64 @@ from functions.emails import service as email_service
 @pytest.fixture(autouse=True)
 def _enable_email_sending(monkeypatch):
     monkeypatch.setenv("DISABLE_EMAILS", "false")
+
+
+@pytest.mark.parametrize("dev_mode", ["true", "false"])
+def test_admin_only_sends_to_exact_admin_addresses_via_smtp(monkeypatch, debug_db, dev_mode):
+    monkeypatch.setenv("DEV_MODE", dev_mode)
+    monkeypatch.setenv("EMAILS_ADMIN_ONLY", "true")
+    monkeypatch.setenv("ADMIN_EMAIL", " admin@example.test, , Team@Example.test ")
+    settings = email_service.SMTPSettings(
+        "smtp.example.test", 587, "user", "password", 10, "from@example.test",
+    )
+    smtp = MagicMock()
+    smtp.__enter__.return_value = smtp
+    smtp.send_message.return_value = {}
+    monkeypatch.setattr(email_service, "load_smtp_settings", lambda: settings)
+    monkeypatch.setattr(email_service, "SMTP", lambda *args, **kwargs: smtp)
+
+    assert not email_service.send_email("nonadmin@example.test", "Stopp", "Innehåll")
+    assert not email_service.send_email("admin@example.test.se", "Stopp", "Innehåll")
+    assert email_service.send_email(" ADMIN@example.test ", "Första", "Innehåll")
+    assert email_service.send_email("team@example.test", "Andra", "Innehåll")
+
+    calls = smtp.send_message.call_args_list
+    assert [call.kwargs["to_addrs"] for call in calls] == [
+        ["admin@example.test"], ["team@example.test"],
+    ]
+    assert [call.args[0]["Subject"] for call in calls] == ["Första", "Andra"]
+    assert not (email_service.debug_directory() / "post").exists()
+
+
+@pytest.mark.parametrize("admins, disabled", [("", "false"), ("admin@example.test", "true")])
+def test_admin_only_respects_missing_admin_and_total_stop(monkeypatch, debug_db, admins, disabled):
+    monkeypatch.setenv("EMAILS_ADMIN_ONLY", "true")
+    monkeypatch.setenv("ADMIN_EMAIL", admins)
+    monkeypatch.setenv("DISABLE_EMAILS", disabled)
+    monkeypatch.setattr(email_service, "load_smtp_settings", lambda: pytest.fail("SMTP lästes"))
+
+    assert not email_service.send_email("admin@example.test", "Stopp", "Innehåll")
+    assert not (email_service.debug_directory() / "post").exists()
+
+
+@pytest.mark.parametrize("dev_mode", ["true", "false"])
+def test_standalone_email_script_respects_admin_only(monkeypatch, dev_mode):
+    monkeypatch.setenv("DEV_MODE", dev_mode)
+    monkeypatch.setenv("EMAILS_ADMIN_ONLY", "true")
+    monkeypatch.setenv("ADMIN_EMAIL", "admin@example.test")
+    monkeypatch.setattr(email_service, "load_smtp_settings", lambda: pytest.fail("SMTP lästes"))
+    with pytest.raises(SystemExit, match="utskick till testadressen är avstängda"):
+        runpy.run_module("scripts.send_test_email", run_name="__main__")
+
+
+def test_standalone_email_script_cannot_send_in_debug_mode(monkeypatch):
+    def reject_smtp(*args, **kwargs):
+        pytest.fail("Testskriptet försökte ansluta till SMTP i debugläge.")
+
+    monkeypatch.setenv("DEV_MODE", "true")
+    monkeypatch.setattr(email_service, "SMTP", reject_smtp)
+    with pytest.raises(SystemExit, match="avstängda i debugläge"):
+        runpy.run_module("scripts.send_test_email", run_name="__main__")
 
 
 def test_send_creation_email_uses_env_credentials(monkeypatch):

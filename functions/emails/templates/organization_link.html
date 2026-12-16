@@ -1,0 +1,13 @@
+{% extends "layout.html" %}
+{% block content %}
+<p>Hej,</p>
+{% if approved %}
+<p>Din koppling till {{ company }} har godkänts.</p>
+<p>Logga in på ditt privatkonto för att se kopplingen. Om kontot väntar på aktivering behöver du aktivera det först.</p>
+<p>Har du frågor är du välkommen att kontakta support.</p>
+{% else %}
+<p>Din förfrågan om koppling till {{ company }} har avslagits.</p>
+<p>Om du anser att det blivit fel kan du kontakta organisationen eller vår support.</p>
+{% endif %}
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

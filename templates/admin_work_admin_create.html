@@ -1,0 +1,18 @@
+{% extends "admin_work_base.html" %}
+{% block title %}Skapa administratörskonto{% endblock %}
+{% block content %}
+<p><a href="{{ url_for('admin_work.administrators') }}">Till administratörerna</a></p>
+<h1>Skapa administratörskonto</h1>
+<form method="post" class="panel form-stack" data-track-changes>
+  {% if error %}<p role="alert" class="notice notice-error">{{ error }}</p>{% endif %}
+  <input type="hidden" name="csrf_token" value="{{ admin_csrf_token() }}">
+  <label>Användarnamn <input name="username" value="{{ profile.username|default('') }}" required maxlength="120" autocomplete="off"></label>
+  <label>Visningsnamn <input name="display_name" value="{{ profile.display_name|default('') }}" required maxlength="160"></label>
+  <label>Återställningsadress <input name="email" type="email" value="{{ profile.email|default('') }}" maxlength="254"></label>
+  <label>Lösenord <input name="password" type="password" minlength="14" maxlength="256" autocomplete="new-password" required></label>
+  <label>Bekräfta lösenord <input name="confirm" type="password" minlength="14" maxlength="256" autocomplete="new-password" required></label>
+  <p>Använd minst 14 tecken. Ge lösenordet till mottagaren via en säker kanal eller låt mottagaren välja ett eget genom återställning.</p>
+  <button type="submit" class="button">Skapa administratör</button>
+</form>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

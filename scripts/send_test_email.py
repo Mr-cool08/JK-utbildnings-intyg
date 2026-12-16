@@ -1,38 +1,16 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
-import os, smtplib, ssl
-from email.message import EmailMessage
+import sys
+from pathlib import Path
 
-# --- Läs .env om möjligt (valfritt) ---
-try:
-    from dotenv import load_dotenv  # pip install python-dotenv
-    load_dotenv()
-except Exception:
-    pass
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from functions.emails import service as email_service  # noqa: E402
 
-# --- Hämta env-variabler ---
-server = os.getenv("smtp_server")
-port = int(os.getenv("smtp_port", "587"))
-user = os.getenv("smtp_user")
-password = os.getenv("smtp_password")
+recipient = "liamsuorsa08@gmail.com"  # Byt till din adress.
+if email_service.email_delivery_mode(recipient) == "local":
+    raise SystemExit("Externa testmejl är avstängda i debugläge.")
 
-if not server or not user or not password:
-    raise SystemExit("Saknar env: smtp_server, smtp_user eller smtp_password. Kontrollera din .env eller miljö.")
-
-# --- Meddelande ---
-msg = EmailMessage()
-msg["Subject"] = "Testmejl"
-msg["From"] = user
-msg["To"] = "liamsuorsa08@gmail.com"  # <-- byt till din adress
-msg.set_content("Hej! Detta är ett testmejl.")
-
-# --- Skicka via STARTTLS på port 587 ---
-context = ssl.create_default_context()
-with smtplib.SMTP(server, port, timeout=30) as smtp:
-    smtp.ehlo()
-    smtp.starttls(context=context)   # funkar nu utan server_hostname
-    smtp.ehlo()
-    smtp.login(user, password)
-    smtp.send_message(msg)
+if not email_service.send_email(recipient, "Testmejl", "Hej! Detta är ett testmejl."):
+    raise SystemExit("E-postutskick till testadressen är avstängda.")
 
 print("Testmejl skickat!")
 

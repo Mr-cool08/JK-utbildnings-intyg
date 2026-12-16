@@ -1,0 +1,89 @@
+{% extends 'admin_work_base.html' %}
+{% block title %}{{ 'Resultat av återförsök' if results is defined and results is not none else 'Förhandsgranska återförsök' }}{% endblock %}
+
+{% block content %}
+{% set has_results = results is defined and results is not none %}
+{% set history_endpoint = 'admin_work.activation_history' if history == 'activation' else 'admin_work.mail_history' %}
+{% set return_args = history_query|default({}) %}
+<header class="admin-heading">
+    <h1>{{ 'Resultat av återförsök' if has_results else 'Förhandsgranska återförsök' }}</h1>
+    <a class="button secondary" href="{{ url_for(history_endpoint, **return_args) }}">Tillbaka till {{ 'aktiveringskön' if history == 'activation' else 'utskicken' }}</a>
+</header>
+
+{% if error %}<p class="notice notice-error" role="alert">{{ error }}</p>{% endif %}
+
+{% if has_results %}
+<section class="panel" aria-labelledby="mail-retry-result-heading">
+    <h2 id="mail-retry-result-heading">Utfall per utskick</h2>
+    {% if results %}
+    <div class="table-region" tabindex="0" role="region" aria-labelledby="mail-retry-result-heading">
+        <table>
+            <thead>
+                <tr>
+                    <th scope="col">Utskick</th>
+                    <th scope="col">Kopplat objekt</th>
+                    <th scope="col">Resultat</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for result in results %}
+                <tr>
+                    <th scope="row">{{ result.row.kind_label }}</th>
+                    <td>{{ result.row.object_label or 'Saknas' }}</td>
+                    <td>{{ result.message }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <p>Inga återförsök genomfördes.</p>
+    {% endif %}
+</section>
+{% else %}
+<section class="panel" aria-labelledby="mail-retry-confirm-heading">
+    <h2 id="mail-retry-confirm-heading">Valda utskick</h2>
+    {% if rows %}
+    <p>Du har valt {{ rows|length }} utskick. Bekräftelsen gäller återförsök av de valda utskick som fortfarande är giltiga.</p>
+    <div class="table-region" tabindex="0" role="region" aria-labelledby="mail-retry-confirm-heading">
+        <table>
+            <thead>
+                <tr>
+                    <th scope="col">Utskick</th>
+                    <th scope="col">Kopplat objekt</th>
+                    <th scope="col">Aktuell mottagare</th>
+                    <th scope="col">Återförsök</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in rows %}
+                <tr>
+                    <th scope="row">{{ row.kind_label }}</th>
+                    <td>{{ row.object_label or 'Saknas' }}</td>
+                    <td>{{ row.recipient or 'Aktuell adress saknas' }}</td>
+                    <td>
+                        <strong class="status{% if row.retryable %} status-active{% endif %}">{{ 'Kan återförsökas' if row.retryable else row.status_label }}</strong>
+                        {% if row.error %}<br>{{ row.error }}{% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% if confirmation %}
+    <form method="post" action="{{ url_for('admin_work.mail_retry_apply', **return_args) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="history" value="{{ history }}">
+        <input type="hidden" name="confirmation" value="{{ confirmation }}">
+        <p><button class="button" type="submit">Bekräfta återförsök av valda utskick</button></p>
+    </form>
+    {% else %}
+    <p>Inget i urvalet kan återförsökas just nu.</p>
+    {% endif %}
+    {% else %}
+    <p>Gå tillbaka till historiken och markera vilka utskick du vill återförsöka.</p>
+    {% endif %}
+</section>
+{% endif %}
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

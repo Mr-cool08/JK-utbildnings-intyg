@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="sv">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>E-postbyte · Utbildningsintyg</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/admin-work.css') }}">
+</head>
+<body class="admin-work">
+<main class="admin-main admin-signin-content">
+    <h1>E-postbyte</h1>
+    {% if message %}<p role="status">{{ message }}</p>{% endif %}
+    {% if error %}<p role="alert">{{ error }}</p>{% endif %}
+    {% if login_required %}
+    <p>Logga in på kontot som e-postbytet gäller.</p>
+    <a href="{{ url_for('login') }}">Logga in på privatkonto</a>
+    <a href="{{ url_for('supervisor_login') }}">Logga in på företagskonto</a>
+    {% endif %}
+    {% if action %}
+    <p>Den nya adressen är <strong>{{ address }}</strong>. Båda bekräftelserna krävs innan adressen ändras.</p>
+    <form method="post" class="form-stack">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button class="button" type="submit">{{ action }}</button>
+    </form>
+    {% endif %}
+    {% for proposal in owner_requests %}
+    <section class="panel">
+        <h2>{{ proposal.name }}</h2>
+        <p>Godkänn att kontots e-postadress ändras till <strong>{{ proposal.email }}</strong>.</p>
+        <form method="post" class="form-stack">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="request_id" value="{{ proposal.id }}">
+            <label for="password-{{ proposal.id }}">Ditt nuvarande lösenord</label>
+            <input id="password-{{ proposal.id }}" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
+            <button type="submit" class="button">Godkänn e-postbytet</button>
+        </form>
+    </section>
+    {% else %}
+    {% if owner_requests is defined and not message %}<p>Det finns inget väntande e-postbyte för ditt konto.</p>{% endif %}
+    {% endfor %}
+</main>
+</body>
+</html>
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

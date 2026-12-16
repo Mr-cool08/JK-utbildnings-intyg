@@ -1,0 +1,35 @@
+{% from 'admin_work_record_components.html' import csrf, field %}
+<section class="panel" id="anteckningar" aria-labelledby="notes-heading">
+    <h2 id="notes-heading">Interna stödanteckningar</h2>
+    <p>Anteckningarna visas endast för administratörer.</p>
+    {% if notes %}
+    <ol class="event-list">
+        {% for note in notes %}
+        <li>
+            <p><strong>{{ note.author or note.author_name or 'Administratör' }}</strong> · {{ record_time(note.created_at) }}
+                {% if note.follow_up %} · Behöver följas upp{% endif %}
+            </p>
+            <p class="admin-note-body">{{ note.body }}</p>
+            {% if note.follow_up %}
+            <form method="post">
+                {{ csrf(record_csrf) }}
+                <input type="hidden" name="action" value="close_note">
+                <input type="hidden" name="note_id" value="{{ note.id }}">
+                <button class="button secondary" type="submit">Markera som uppföljd</button>
+            </form>
+            {% endif %}
+        </li>
+        {% endfor %}
+    </ol>
+    {% else %}
+    <p>Inga interna anteckningar finns för den här posten.</p>
+    {% endif %}
+    <form class="form-stack" method="post" data-track-changes>
+        {{ csrf(record_csrf) }}
+        <input type="hidden" name="action" value="note">
+        {{ field('body', 'Ny anteckning', form.get('body') if failed_action == 'note' else '', type='textarea', required=true, maximum=2000, invalid=error_field == 'body') }}
+        <label class="admin-check"><input type="checkbox" name="follow_up" value="yes"{% if failed_action == 'note' and form.get('follow_up') == 'yes' %} checked{% endif %}> Behöver följas upp</label>
+        <button class="button secondary" type="submit">Spara anteckning</button>
+    </form>
+</section>
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

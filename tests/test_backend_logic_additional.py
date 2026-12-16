@@ -6,7 +6,9 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, InternalError
 
 import functions
+import functions.database as database
 import functions.organization_links as organization_links_module
+from services.admin_work_companies import create_company
 
 
 def test_get_table_schema_describes_known_columns(empty_db):
@@ -243,6 +245,9 @@ def test_register_standard_account_sets_org_request_fields_without_db_defaults(e
             )
         )
 
+        database._migration_0036_organization_request_generation(conn)
+        database._migration_0036_organization_request_generation(conn)
+
     registration = functions.register_standard_account(
         "Status Person",
         "status.person@example.com",
@@ -261,6 +266,7 @@ def test_register_standard_account_sets_org_request_fields_without_db_defaults(e
     assert request_row is not None
     assert request_row.status == "pending"
     assert request_row.user_email == "status.person@example.com"
+    assert len(request_row.request_generation) == 32
     assert request_row.created_at is not None
     assert request_row.updated_at is not None
 
@@ -278,6 +284,7 @@ def test_register_standard_account_recovers_after_duplicate_org_request(
                 orgnr_normalized=normalized_orgnr,
                 user_personnummer=personnummer_hash,
                 user_name="Gammalt Namn",
+                request_generation="a" * 32,
                 user_email="gammal@example.com",
                 status="rejected",
                 handled_by_supervisor_email=functions.hash_value("chef@example.com"),
@@ -370,17 +377,35 @@ def test_register_standard_account_recovers_after_duplicate_org_request(
     assert len(request_rows) == 1
     assert pending_user is not None
     assert request_rows[0].user_name == "Nytt Namn"
+    assert len(request_rows[0].request_generation) == 32
+    assert request_rows[0].request_generation != "a" * 32
     assert request_rows[0].user_email == "nytt.namn@example.com"
     assert request_rows[0].status == "pending"
     assert request_rows[0].handled_by_supervisor_email is None
     assert request_rows[0].handled_at is None
 
 
+def _create_active_organization_supervisor(orgnr, email):
+    create_company(
+        {
+            "orgnr": orgnr,
+            "name": "Testföretag",
+            "email": email,
+            "login_name": "Testkontakt",
+            "invoice_address": "Testgatan 1",
+            "invoice_contact": "Testkontakt",
+            "invoice_reference": "Prov",
+        },
+        actor=1,
+    )
+    assert functions.supervisor_activate_account(email, "Tillfälligt testlösenord 1")
+    return functions.get_supervisor_email_hash(email)
+
+
 def test_approve_organization_link_request_reuses_existing_connection(empty_db):
     normalized_orgnr = functions.validate_orgnr("556966-8337")
     supervisor_email = "chef@example.com"
-    assert functions.admin_create_supervisor(supervisor_email, "Chef")
-    supervisor_hash = functions.get_supervisor_email_hash(supervisor_email)
+    supervisor_hash = _create_active_organization_supervisor(normalized_orgnr, supervisor_email)
     registration = functions.register_standard_account(
         "Godkand Person",
         "godkand@example.com",
@@ -431,7 +456,7 @@ def test_approve_organization_link_request_reuses_existing_connection(empty_db):
 
 def test_organization_link_actions_handle_invalid_inputs_and_missing_user(empty_db):
     normalized_orgnr = functions.validate_orgnr("556966-8337")
-    supervisor_hash = functions.hash_value("chef@example.com")
+    supervisor_hash = _create_active_organization_supervisor(normalized_orgnr, "chef@example.com")
 
     with functions.get_engine().begin() as conn:
         request_result = conn.execute(

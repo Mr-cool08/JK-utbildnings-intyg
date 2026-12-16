@@ -1,0 +1,67 @@
+{% macro csrf(token) -%}
+<input type="hidden" name="csrf_token" value="{{ token }}">
+{%- endmacro %}
+
+{% macro confirm(label, name='confirm') -%}
+<label class="admin-check"><input type="checkbox" name="{{ name }}" value="yes" required> {{ label }}</label>
+{%- endmacro %}
+
+{% macro badge(value) -%}
+<span class="status">{{ value }}</span>
+{%- endmacro %}
+
+{% macro banner(error, error_field=none) -%}
+{% if error %}<p class="notice notice-error" id="record-error" role="alert">{{ error }}</p>{% endif %}
+{%- endmacro %}
+
+{% macro field(key, label, value='', type='text', required=false, maximum=255, invalid=false) -%}
+<label class="field" for="{{ key }}">
+    <span>{{ label }}</span>
+    {% if type == 'textarea' %}
+    <textarea id="{{ key }}" name="{{ key.split('__')[0] }}" rows="3" maxlength="{{ maximum }}"{% if required %} required{% endif %}{% if invalid %} aria-invalid="true" aria-describedby="record-error"{% endif %}>{{ value or '' }}</textarea>
+    {% else %}
+    <input id="{{ key }}" name="{{ key.split('__')[0] }}" type="{{ type }}" value="{{ value or '' }}" maxlength="{{ maximum }}"{% if required %} required{% endif %}{% if invalid %} aria-invalid="true" aria-describedby="record-error"{% endif %}>
+    {% endif %}
+</label>
+{%- endmacro %}
+
+{% macro page_nav(pager) -%}
+{% if pager.pages > 1 or pager.previous %}
+<nav class="pagination" aria-label="Sidindelning">
+    {% if pager.previous %}<a href="{{ pager.previous }}">Föregående</a>{% endif %}
+    <span>Sida {{ pager.page }} av {{ pager.pages }}</span>
+    {% if pager.next %}<a href="{{ pager.next }}">Nästa</a>{% endif %}
+</nav>
+{% endif %}
+{%- endmacro %}
+
+{% macro person_link(row) -%}
+{% if row.user_id %}
+<a href="{{ url_for('admin_work.account_detail', kind='active', account_id=row.user_id) }}">{{ row.user_name or 'Privatkonto' }}</a>
+{% elif row.pending_id %}
+<a href="{{ url_for('admin_work.account_detail', kind='pending', account_id=row.pending_id) }}">{{ row.user_name or 'Väntande privatkonto' }}</a>
+{% else %}
+{{ row.user_name or 'Konto saknas' }}
+{% endif %}
+{%- endmacro %}
+
+{% macro history_section(history, record_time, history_url=none) -%}
+<section class="panel" id="historik" aria-labelledby="history-heading">
+    <h2 id="history-heading">Administrativ historik</h2>
+    {% if history %}
+    <ol class="event-list">
+        {% for event in history %}
+        <li>
+            <strong>{{ event.action }}</strong> · {{ event.admin }} · {{ record_time(event.created_at) }}{% if event.result %} · {{ event.result }}{% endif %}
+            {% if event.details %}<p>{{ event.details }}</p>{% endif %}
+        </li>
+        {% endfor %}
+    </ol>
+    {% else %}
+    <p>Ingen registrerad administrativ händelse för den här posten.</p>
+    {% endif %}
+    {% if history_url %}<a href="{{ history_url }}">Öppna hela historiken för posten</a>{% endif %}
+</section>
+{%- endmacro %}
+
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

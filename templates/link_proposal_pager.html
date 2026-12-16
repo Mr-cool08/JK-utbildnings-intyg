@@ -1,0 +1,14 @@
+{% macro proposal_nav(page, more, rows, endpoint, anchor, params) -%}
+{% if page > 1 or more %}
+<nav class="pagination connection-actions" aria-label="Sidor med kopplingsförslag">
+    {% if not rows %}
+    <a href="{{ url_for(endpoint, _anchor=anchor, **params) }}">Visa kopplingsförslag från början</a>
+    {% else %}
+    {% if page > 1 %}<a href="{{ url_for(endpoint, proposals_page=page-1, _anchor=anchor, **params) }}">Nyare kopplingsförslag</a>{% endif %}
+    <span>Sida {{ page }}</span>
+    {% if more %}<a href="{{ url_for(endpoint, proposals_page=page+1, _anchor=anchor, **params) }}">Äldre kopplingsförslag</a>{% endif %}
+    {% endif %}
+</nav>
+{% endif %}
+{%- endmacro %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

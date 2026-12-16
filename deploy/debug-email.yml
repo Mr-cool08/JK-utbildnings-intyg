@@ -1,0 +1,19 @@
+services:
+  admin-false: &local {}
+  admin-False: *local
+  admin-FALSE: *local
+  admin-true: &smtp
+    networks:
+      - debug_smtp
+    environment:
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      smtp_server: ${smtp_server:-}
+      smtp_port: ${smtp_port:-587}
+      smtp_user: ${smtp_user:-}
+      smtp_password: ${smtp_password:-}
+      smtp_from: ${smtp_from:-}
+      smtp_timeout: ${smtp_timeout:-10}
+  admin-True: *smtp
+  admin-TRUE: *smtp
+
+# Copyright (c) Liam Suorsa and Mika Suorsa

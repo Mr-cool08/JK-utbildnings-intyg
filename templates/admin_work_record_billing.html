@@ -1,0 +1,50 @@
+{% extends 'admin_work_base.html' %}
+{% from 'admin_work_record_components.html' import person_link %}
+{% block title %}Faktureringsunderlag för {{ item.name }}{% endblock %}
+{% block content %}
+<header class="admin-heading">
+    <div>
+        <a href="{{ url_for('admin_work.billing_list', **state) }}">Tillbaka till faktureringsunderlaget</a>
+        <h1>{{ item.name }}</h1>
+        <p>Aktuellt registerutdrag, hämtat {{ record_time(retrieved_at) }}.</p>
+    </div>
+    <a class="button secondary" href="{{ url_for('admin_work.company_detail', company_id=item.id) }}">Öppna företagsdetaljen</a>
+</header>
+<div class="overview-grid">
+    <section class="panel" aria-labelledby="billing-fields-heading">
+        <h2 id="billing-fields-heading">Faktureringsuppgifter</h2>
+        <dl class="facts">
+            <div><dt>Organisationsnummer</dt><dd>{{ item.orgnr or 'Saknas' }}</dd></div>
+            <div><dt>Fakturakontakt</dt><dd>{{ item.invoice_contact or 'Saknas' }}</dd></div>
+            <div><dt>Adress</dt><dd class="admin-note-body">{{ item.invoice_address or 'Saknas' }}</dd></div>
+            <div><dt>Referens</dt><dd>{{ item.invoice_reference or 'Saknas' }}</dd></div>
+        </dl>
+        {% if item.billing_missing %}
+        <a href="{{ url_for('admin_work.company_detail', company_id=item.id, _anchor='foretagsuppgifter') }}">Komplettera faktureringsuppgifterna</a>
+        {% endif %}
+    </section>
+    <section class="panel" aria-labelledby="billing-count-heading">
+        <h2 id="billing-count-heading">Beräkningsgrund</h2>
+        <p>{{ total }} {{ 'unik person' if total == 1 else 'unika personer' }} i företagets aktuella kopplingar. En person med flera företagsinloggningar räknas en gång.</p>
+    </section>
+</div>
+<section class="panel" aria-labelledby="billing-people-heading">
+    <h2 id="billing-people-heading">Personer som ingår i underlaget</h2>
+    {% if rows %}
+    <div class="table-region" tabindex="0" role="region" aria-label="Personkopplingar i underlaget">
+        <table class="admin-table">
+            <thead><tr><th scope="col">Person</th><th scope="col">Antal kopplingar</th><th scope="col">Första koppling</th></tr></thead>
+            <tbody>{% for person in rows %}<tr><th scope="row">{{ person_link(person) }}</th><td>{{ person.connection_count }}</td><td>{{ record_time(person.created_at) }}</td></tr>{% endfor %}</tbody>
+        </table>
+    </div>
+    {% else %}<p>Inga personkopplingar på den här sidan.</p>{% endif %}
+    {% if pages > 1 or page > 1 %}
+    <nav class="pagination" aria-label="Sidindelning för personer i underlaget">
+        {% if page > 1 %}<a href="{{ url_for('admin_work.billing_detail', company_id=item.id, billing_page=page-1, **state) }}">Föregående</a>{% endif %}
+        <span>Sida {{ page }} av {{ pages }}</span>
+        {% if page < pages %}<a href="{{ url_for('admin_work.billing_detail', company_id=item.id, billing_page=page+1, **state) }}">Nästa</a>{% endif %}
+    </nav>
+    {% endif %}
+</section>
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

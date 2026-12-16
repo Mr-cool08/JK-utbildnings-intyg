@@ -1,4 +1,6 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
+from admin_test_helpers import activate_private_test_account
+
 import functions
 
 
@@ -13,7 +15,7 @@ def test_user_create_hashes_password(empty_db):
             )
         )
 
-    assert functions.user_create_user("mypassword", pnr_hash)
+    assert activate_private_test_account("mypassword", pnr_hash)
 
     with empty_db.connect() as conn:
         row = conn.execute(

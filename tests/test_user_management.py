@@ -4,6 +4,8 @@ import sys
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 
+from admin_test_helpers import activate_private_test_account  # noqa: E402
+
 import functions  # noqa: E402
 
 
@@ -31,7 +33,7 @@ def test_user_create_user_success(empty_db):
     assert functions.admin_create_user(email, username, personnummer)
 
     pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert functions.user_create_user("secret", pnr_hash)
+    assert activate_private_test_account("secret", pnr_hash)
 
     with empty_db.connect() as conn:
         pending = conn.execute(

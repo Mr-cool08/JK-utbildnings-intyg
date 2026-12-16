@@ -13,6 +13,20 @@ jobs:
     runs-on: ubuntu-latest
     env:
       CODACY_PROJECT_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN }}
+      TEST_ADMIN_POSTGRES_URL: postgresql+psycopg://postgres@127.0.0.1:5432/postgres
+    services:
+      postgres:
+        # Samma officiella PostgreSQL-bild, oberoende av Docker Hubs inloggning i CI.
+        image: public.ecr.aws/docker/library/postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
     strategy:
       fail-fast: false
       matrix:
@@ -24,6 +38,14 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Använd samma Docker-spegel för pytest som i produktionsbygget
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -33,8 +55,20 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          # Pillow 13 kräver Python 3.11. Behåll hela sviten även för 3.10.
+          if [ "${{ matrix.python-version }}" = "3.10" ]; then
+            pip install -r requirements-common.txt Pillow==12.3.0
+          else
+            pip install -r requirements.txt
+          fi
           pip install pytest-cov coverage ruff mypy
+          python -m pip check
+
+      - name: Installera Chromium för adminpanelens webbläsartester
+        if: matrix.python-version == '3.13'
+        run: |
+          python -m pip install playwright==1.65.2
+          python -m playwright install --with-deps --only-shell chromium
           python -m pip check
 
       - name: Typkontroll

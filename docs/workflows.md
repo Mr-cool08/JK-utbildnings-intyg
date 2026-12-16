@@ -25,7 +25,7 @@ Det här är de workflows som finns i `.github/workflows` i dag.
 - Kontrollerar paketberoenden, import av PostgreSQL-drivrutiner, en enkel YARA-regel och riktig PDF-skanning med Quicksand under bygget.
 - Bygger psycopgs C-variant i samma version som `requirements.txt` mot systemets `libpq`. Bygget kontrollerar att C-varianten fungerar efter att byggverktygen tagits bort på Alpine.
 - Har `DEV_MODE=false` som standard.
-- Har två byggsteg men båda använder samma Compose-fil i nuvarande repo.
+- Startar även appen med `DEV_MODE=true` i `docker-compose.debug.yml`, inväntar godkänd hälsokontroll och kontrollerar att den isolerade SQLite-filen har skapats.
 
 ## Dependency review
 

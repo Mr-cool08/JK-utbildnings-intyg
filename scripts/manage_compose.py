@@ -7,27 +7,61 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Iterable, Sequence
+from typing import Callable, Iterable, Iterator, Sequence
 
-# Configure logging with email notifications for ERROR and CRITICAL logs
+from dotenv import dotenv_values
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-try:
-    from functions.logging import bootstrap_logging
-    from config_loader import load_environment
-    load_environment()
-    logger = bootstrap_logging(__name__)
-except Exception:
-    # Fallback if functions module not available
-    logger = logging.getLogger(__name__)
-
+from config_loader import emails_admin_only, is_dev_mode, load_environment  # noqa: E402
+from scripts.compose_settings import admin_only_value
 
 
 class ActionError(RuntimeError):
     pass
+
+
+@contextmanager
+def _compose_environment(env_file: str | None) -> Iterator[None]:
+    if env_file is None:
+        load_environment()
+        values = {}
+    else:
+        try:
+            with Path(env_file).open(encoding="utf-8-sig") as source:
+                values = dotenv_values(stream=source)
+        except (OSError, UnicodeError) as exc:
+            raise ActionError(f"Kunde inte läsa miljöfilen {env_file}.") from exc
+
+    # Compose prioriterar processmiljön framför --env-file. Använd samma
+    # DEV_MODE i skriptet och dess underprocesser, även för stop och config.
+    mode = values.get("DEV_MODE", os.getenv("DEV_MODE")) or "false"
+    raw = values.get("EMAILS_ADMIN_ONLY", os.getenv("EMAILS_ADMIN_ONLY"))
+    try:
+        selected = {"DEV_MODE": mode, "EMAILS_ADMIN_ONLY": admin_only_value(raw)}
+    except ValueError as exc:
+        raise ActionError(str(exc)) from exc
+    for key in (
+        "ADMIN_EMAIL", "smtp_server", "smtp_user", "smtp_from", "smtp_password",
+        "smtp_port", "smtp_timeout", "DISABLE_EMAILS",
+    ):
+        if key in values:
+            selected[key] = values[key] or ""
+    previous = {key: os.environ.get(key) for key in selected}
+    os.environ.update(selected)
+    try:
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def repo_root() -> Path:
@@ -36,68 +70,17 @@ def repo_root() -> Path:
 
 
 def default_compose_file() -> str:
-    # Select a sensible default compose file if available.
-    root = repo_root()
-
-    # Prefer production compose if it exists, otherwise fall back to standard compose.
-    prod_file = root / "docker-compose.yml"
-    if prod_file.is_file():
-        return str(prod_file)
-
-    standard_file = root / "docker-compose.yml"
-    if standard_file.is_file():
-        return str(standard_file)
-
-    # Last resort: keep the production path as default.
-    return str(prod_file)
+    filename = "docker-compose.debug.yml" if is_dev_mode() else "docker-compose.yml"
+    return str(repo_root() / filename)
 
 
 def default_project_name() -> str:
     # Use a stable project name to avoid duplicate prefixed volumes.
+    if is_dev_mode():
+        return "jk-utbildnings-intyg-debug"
     name = repo_root().name.lower()
     name = re.sub(r"[^a-z0-9_-]+", "-", name).strip("-")
     return name or "jk-utbildnings-intyg"
-
-
-def _run_and_capture(cmd: list[str]) -> tuple[bool, str]:
-    """Run a command and return (success, stdout+stderr)."""
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        out = "".join([proc.stdout or "", proc.stderr or ""]).strip()
-        return (proc.returncode == 0, out)
-    except Exception as e:
-        return (False, str(e))
-
-
-def _gather_statuses(compose_args: Sequence[str]) -> str:
-    """Collect container and basic server statuses for notification."""
-    parts: list[str] = []
-
-    # Container status via docker compose ps
-    cmd = ["docker", "compose", *compose_args, "ps", "--all"]
-    ok, out = _run_and_capture(cmd)
-    parts.append("== Containers (docker compose ps) ==")
-    parts.append(out if out else "<no output or docker not available>")
-
-    # Server status: uname, uptime, df -h /, free -h (best-effort)
-    try:
-        import platform
-
-        parts.append("\n== Server Info ==")
-        parts.append(f"Platform: {platform.platform()}")
-
-        ok, out = _run_and_capture(["uptime"])  # may fail on Windows
-        parts.append("Uptime: " + (out if ok and out else "<unavailable>"))
-
-        ok, out = _run_and_capture(["df", "-h", "/"])  # may fail on Windows
-        parts.append("Disk: " + (out if ok and out else "<unavailable>"))
-
-        ok, out = _run_and_capture(["free", "-h"])  # may fail on some systems
-        parts.append("Memory: " + (out if ok and out else "<unavailable>"))
-    except Exception as e:
-        parts.append(f"Server status unavailable: {e}")
-
-    return "\n".join(parts)
 
 
 def _run_docker_system_df(
@@ -183,32 +166,33 @@ def install_requirements(
         runner([*pip_cmd, "install", "-r", str(requirements_file)], check=True, cwd=root)
 
 
+def _notifications_enabled() -> bool:
+    return not is_dev_mode() or emails_admin_only()
+
+
 def send_notification(action: str, details: str = "") -> None:
-    """Send email notification about compose action (if configured)."""
+    if not _notifications_enabled() or not os.getenv("ADMIN_EMAIL", "").strip():
+        return
+
+    titles = {
+        "stop": "Docker Compose-tjänsterna stoppades",
+        "pull": "Docker-bilderna uppdaterades",
+        "up": "Docker Compose-tjänsterna startades",
+        "build-up": "Docker Compose-tjänsterna byggdes och startades",
+        "cycle": "Omstart av Docker Compose-tjänsterna",
+        "git-pull": "Git-uppdateringen genomfördes",
+        "prune-volumes": "Oanvända Docker-volymer togs bort",
+    }
+    title = titles.get(action, "Docker Compose")
     try:
-        # Add repo root to path to import services
-        sys.path.insert(0, str(repo_root()))
-        from services import email as email_service
+        from functions.notifications.critical_events import send_unified_notification
 
-        action_labels = {
-            "stop": "Docker Compose tjänsterna stoppades",
-            "pull": "Docker bilder uppdaterades",
-            "up": "Docker Compose tjänsterna startades",
-            "build-up": "Docker Compose tjänsterna byggdes och startades",
-            "cycle": "Docker Compose tjänsterna startades om (cycle)",
-            "git-pull": "Git uppdatering genomfördes",
-            "prune-volumes": "Oanvända Docker-volymer togs bort",
-        }
-
-        event_type = "compose_action"
-        title = action_labels.get(action, f"Docker Compose åtgärd: {action}")
-
-        # Log critical event which will trigger email notification via logging handler
-        details_msg = f"Åtgärd: {title}\nDetaljer: {details}" if details else title
-        logger.critical("Docker Compose action: %s\n%s", event_type, details_msg)
-    except Exception:
-        # Silently fail if email module isn't available
-        pass
+        send_unified_notification(
+            "compose", title, details or title, log_level=logging.INFO,
+        )
+    except Exception as exc:
+        # Aviseringsfel ska inte få operatören att köra om en utförd åtgärd.
+        print(f"Compose-aviseringen misslyckades ({type(exc).__name__}).", file=sys.stderr)
 
 
 def build_compose_args(
@@ -430,12 +414,8 @@ def run_compose_action(
         return
 
     if action == "cycle":
-        # Notify that cycle is starting
         if notify:
-            try:
-                send_notification("cycle", "Startar fullständig omstart av alla tjänster")
-            except Exception:
-                pass
+            send_notification("cycle", "Startar fullständig omstart av alla tjänster.")
 
         print("Stoppar Docker Compose-tjänsterna...")
         try:
@@ -464,35 +444,13 @@ def run_compose_action(
             run_compose_command(compose_args, ["up", "-d"], runner)
 
             print("Klar.")
-            # Gather statuses and notify with details
-            if notify:
-                try:
-                    status = _gather_statuses(compose_args)
-                    send_notification(
-                        "cycle",
-                        "Fullständig omstart av alla tjänster genomförd\n\n" + status,
-                    )
-                except Exception:
-                    # ignore notification failure
-                    pass
-            return
         except Exception as exc:
-            # Gather available statuses and notify about failure, then re-raise
-            try:
-                if notify:
-                    try:
-                        status = _gather_statuses(compose_args)
-                    except Exception:
-                        status = "<could not gather statuses>"
-                    try:
-                        send_notification(
-                            "cycle",
-                            f"Fullständig omstart misslyckades: {exc}\n\n{status}",
-                        )
-                    except Exception:
-                        pass
-            finally:
-                raise ActionError("Fullständig omstart misslyckades.") from exc
+            if notify:
+                send_notification("cycle", "Omstarten misslyckades. Kontrollera driftloggen.")
+            raise ActionError("Fullständig omstart misslyckades.") from exc
+        if notify:
+            send_notification("cycle", "Fullständig omstart av alla tjänster genomförd.")
+        return
 
     if action == "prune-volumes":
         print("Tar bort oanvända Docker-volymer...")
@@ -577,16 +535,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "-f",
         "--compose-file",
-        default=default_compose_file(),
         help="Sökväg till docker compose-filen.",
     )
     parser.add_argument(
         "--env-file",
-        help="Valfri env-fil som skickas till docker compose.",
+        help="Miljöfil för Docker Compose. DEV_MODE styr standardprojekt och aviseringar.",
     )
     parser.add_argument(
         "--project-name",
-        default=default_project_name(),
         help="Valfritt projektnamn för docker compose.",
     )
     parser.add_argument(
@@ -614,18 +570,18 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     # Entry point for the script.
     args = parse_args()
-    compose_args = build_compose_args(
-        args.compose_file,
-        args.env_file,
-        args.project_name,
-    )
-    notify = not args.no_notify
-
     try:
-        if args.action:
-            run_compose_action(compose_args, args.action, notify=notify)
-        else:
-            return run_menu(compose_args, notify=notify)
+        with _compose_environment(args.env_file):
+            compose_args = build_compose_args(
+                args.compose_file or default_compose_file(),
+                args.env_file,
+                args.project_name or default_project_name(),
+            )
+            notify = not args.no_notify and _notifications_enabled()
+            if args.action:
+                run_compose_action(compose_args, args.action, notify=notify)
+            else:
+                return run_menu(compose_args, notify=notify)
     except ActionError as exc:
         print(str(exc), file=sys.stderr)
         return 1

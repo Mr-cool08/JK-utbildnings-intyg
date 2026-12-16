@@ -1,23 +1,101 @@
-<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->
-{% extends 'base.html' %}
-{% block title %}Admin — Guide{% endblock %}
-{% block content %}
-<h1>Guide för adminpanelen</h1>
-<p>Här visas innehållet från admin.md.</p>
-
-<nav class="admin-nav" aria-label="Administrationsnavigering">
-    <a class="btn" href="{{ url_for('admin') }}">Start</a>
-    <a class="btn" href="{{ url_for('admin_accounts') }}">Konton &amp; återställning</a>
-    <a class="btn" href="{{ url_for('admin_certificates') }}">Intyg &amp; verifiering</a>
-    <a class="btn" href="{{ url_for('admin_company_accounts') }}">Företagskonton</a>
-    <a class="btn" href="{{ url_for('admin_applications') }}">Ansökningar</a>
-    <a class="btn" href="{{ url_for('admin_invoicing') }}">Fakturering</a>
-    <a class="btn" href="{{ url_for('admin_advanced') }}">Avancerade verktyg</a>
-    <a class="btn" href="{{ url_for('admin_guide') }}">Guide</a>
-</nav>
-
-<section class="panel">
-    <div class="admin-guide-content">{{ guide_content }}</div>
-</section>
+{% extends 'admin_work_base.html' %}
+{% block title %}{{ guide.title }}{% endblock %}
+{% block head %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/admin-guide.css') }}">
 {% endblock %}
-<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->
+
+{% set destinations = {
+  'Översikt': 'admin',
+  'Konton': 'admin_accounts',
+  'Ansökningar': 'admin_applications',
+  'Företag': 'admin_company_accounts',
+  'Ladda upp intyg': 'admin_work.certificate_upload',
+  'Faktureringsunderlag': 'admin_invoicing',
+  'Utskick': 'admin_work.mail_history',
+  'Påminnelser': 'admin_work.reminders',
+  'Administratörer': 'admin_work.administrators',
+  'Historik': 'admin_work.audit',
+  'Avancerat': 'admin_advanced'
+} %}
+
+{% macro instruction(text) -%}
+  {%- for part in text.split('**') -%}
+    {%- if loop.index0 is even -%}
+      {{ part }}
+    {%- elif part in destinations -%}
+      <a href="{{ url_for(destinations[part]) }}">{{ part }}</a>
+    {%- else -%}
+      <strong>{{ part }}</strong>
+    {%- endif -%}
+  {%- endfor -%}
+{%- endmacro %}
+
+{% block content %}
+<div class="guide">
+  <h1>{{ guide.title }}</h1>
+  {% for paragraph in guide.intro %}<p>{{ instruction(paragraph) }}</p>{% endfor %}
+  {% if guide.topics %}
+    <div class="guide-search" role="search" aria-label="Sök i guiden" hidden>
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <circle cx="10" cy="10" r="7"/><path d="M15 15l6 6"/>
+      </svg>
+      <input type="search" id="guide-query" aria-label="Sök i guiden" autocomplete="off"
+             placeholder="Sök i frågor och svar, t.ex. aktiveringsmejl">
+    </div>
+    <div class="guide-layout">
+      <div class="guide-topics" hidden>
+        <label for="guide-topic">Ämne</label>
+        <select id="guide-topic">
+          <option value="">Alla ämnen</option>
+          {% for topic in guide.topics %}
+            <option value="{{ loop.index }}">{{ topic.title }}</option>
+          {% endfor %}
+        </select>
+        <div class="guide-buttons" role="group" aria-label="Ämnen">
+          <h2>Ämnen</h2>
+          <button type="button" value="">Alla ämnen</button>
+          {% for topic in guide.topics %}
+            <button type="button" value="{{ loop.index }}">{{ topic.title }}</button>
+          {% endfor %}
+        </div>
+      </div>
+      <div class="guide-results">
+        <div class="guide-heading" hidden>
+          <h2>Vanliga frågor</h2>
+          <span role="status"></span>
+        </div>
+        <div class="guide-empty" hidden>
+          <p>Prova ett kortare sökord eller välj ett annat ämne.</p>
+          <button type="button" class="secondary">Rensa sökning och filter</button>
+        </div>
+        {% for topic in guide.topics %}
+          <section class="guide-section" data-topic="{{ loop.index }}">
+            <h2>{{ topic.title }}</h2>
+            {% for question in topic.questions %}
+              <details>
+                <summary>{{ question.title }}</summary>
+                <div class="guide-answer">
+                  {% for block in question.answer %}
+                    {% if block is string %}
+                      <p>{{ instruction(block) }}</p>
+                    {% else %}
+                      <ol>
+                        {% for step in block %}<li>{{ instruction(step) }}</li>{% endfor %}
+                      </ol>
+                    {% endif %}
+                  {% endfor %}
+                </div>
+              </details>
+            {% endfor %}
+          </section>
+        {% endfor %}
+        <button type="button" class="guide-more secondary" hidden>Visa alla frågor</button>
+      </div>
+    </div>
+  {% endif %}
+</div>
+{% endblock %}
+{% block scripts %}
+  {% if guide.topics %}<script src="{{ url_for('static', filename='js/admin-guide.js') }}" defer></script>{% endif %}
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

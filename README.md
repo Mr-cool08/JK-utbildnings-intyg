@@ -20,7 +20,7 @@ Utbildningsintyg.se är en Flask-baserad tjänst för att hantera utbildningsint
 
 ## Snabbstart lokalt
 
-1. Skapa virtuell miljö:
+1. Skapa en virtuell miljö med Python 3.11 eller senare (Pillow 13 kräver minst 3.11).
 
 ```bash
 python -m venv .venv
@@ -42,69 +42,38 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-4. Kopiera `.example.env` till `.env` och sätt minst:
+4. Skriv följande i en lokal `.env`. Det räcker för debugläget.
 
 ```env
 DEV_MODE=true
-PORT=8080
 ```
 
-5. Starta appen:
+5. Kör `python app.py` och öppna [localhost:8000](http://localhost:8000). Om du har kopierat `.example.env` används i stället [localhost:8080](http://localhost:8080) eftersom `PORT=8080`.
 
-```bash
-python app.py
-```
+### Debugläge
 
-Om du använder värdena från `.example.env` kör appen normalt på `http://localhost:8080`. Om `PORT` saknas används `8000`.
+Öppna **Debugläge → Testkonton** på inloggningssidan. Panelen har länkar för privatpersoner, företag och administratörer. Börja gärna med Nora Ek för att se giltiga och utgångna intyg. Alla konton och exempel finns i [utvecklingsguiden](docs/UTVECKLING.md#testkonton).
 
-## DEV_MODE
+Varje ny debugdatabas får ett eget startlösenord som visas i panelen. Lösenordet gäller för alla aktiva testkonton i databasen och ändras inte vid omstart. Äldre debugdatabaser behåller sina inloggningsuppgifter utan att panelen visar ett nytt lösenord.
 
-`DEV_MODE` är den enda officiella växeln för utvecklingsläge.
-
-- `DEV_MODE=true` aktiverar lokal debug-loggning och utvecklarvänligt beteende.
-- `DEV_MODE=false` ska användas i produktion.
-- Med både `DEV_MODE=true` och `ENABLE_DEMO_MODE=true` skapas demokontot i
-  `DEMO_USER_PERSONNUMMER` om det saknas, och saknade demointyg fylls på vid appstart.
-  Ett befintligt konto med en e-postadress eller ett personnummer som krockar skrivs
-  inte över.
-
-Exempel:
-
-```env
-DEV_MODE=true
-PORT=8080
-```
+- `DEV_MODE=true` skapar en egen lokal SQLite-databas, sparar normalt utgående mejl lokalt och använder alltid loggnivån `DEBUG`. Ändringar finns kvar efter omstart.
+- `EMAILS_ADMIN_ONLY=true` skickar via SMTP enbart till adresserna i `ADMIN_EMAIL`, även i debugläge. Övriga mejl stoppas helt. `DISABLE_EMAILS=true` stoppar även adminmejl. Se [e-post och loggar](docs/UTVECKLING.md#e-post-och-loggar).
+- `DEV_MODE=false` är standard. Då används den ordinarie databasen och `LOG_LEVEL` styr loggningen (standard `INFO`). Du kan sätta `LOG_LEVEL=DEBUG` utan att aktivera testmiljön.
+- Använd endast debugläget i en avskild testmiljö. Använd aldrig riktiga personuppgifter där.
 
 ## Docker
 
-Projektet använder i dagsläget en gemensam `docker-compose.yml` för både lokal körning och serverdrift.
-
-Publik HTTPS och domänrouting hanteras via **Cloudflare Tunnel** i det [gemensamma infrastrukturprojektet](https://github.com/Mr-cool08/infrastruktur_JK). Appen ansluts till `jk_tunnel_net` med aliaset `utbildningsintyg`; tunneln når `http://utbildningsintyg:80`. Databasen stannar på eget internt nät. Se [migrering och återställning](docs/DEPLOYMENT.md#säker-migrering-till-cloudflare-tunnel).
-
-### Starta hela stacken
+För lokal utveckling med `DEV_MODE=true` i `.env`, kör följande och öppna [localhost](http://localhost).
 
 ```bash
-docker compose up --build
+docker compose -f docker-compose.debug.yml up --build
 ```
 
-Viktiga host-portar i Compose:
+Debugmiljön har en egen datavolym och ett eget nät. [Utvecklingsguiden](docs/UTVECKLING.md#docker-utveckling) beskriver hur du även startar VS Code.
 
-- Huvudapp: intern port 80. För lokal HTTP används utvecklingsprofilen i [driftguiden](docs/DEPLOYMENT.md#http-på-dev-servern-utan-port-443).
-- VS Code i webbläsaren: `http://localhost:8087` när `DEV_MODE=true`
-- PostgreSQL: ingen host-port, nås bara internt via `db_net` (använd `docker compose exec postgres` för administration)
+I produktion konfigurerar du `.env` enligt [driftguiden](docs/DEPLOYMENT.md), behåller `DEV_MODE=false` och kör `docker compose up --build`.
 
-### VS Code-container i DEV_MODE
-
-När `DEV_MODE=true` och `COMPOSE_PROFILES=${DEV_MODE:-false}` används startas även `code-server`.
-
-```env
-DEV_MODE=true
-COMPOSE_PROFILES=${DEV_MODE:-false}
-VSCODE_PASSWORD=byt-till-ett-starkt-losenord
-VSCODE_BIND_IP=127.0.0.1
-```
-
-Containern monterar hela projektet till `/workspace`. Sätt bara `VSCODE_BIND_IP=0.0.0.0` om åtkomsten skyddas på annat sätt.
+Publik HTTPS och domänrouting hanteras via **Cloudflare Tunnel** i det [gemensamma infrastrukturprojektet](https://github.com/Mr-cool08/infrastruktur_JK). Appen ansluts till `jk_tunnel_net` med aliaset `utbildningsintyg`. Tunneln når `http://utbildningsintyg:80`. PostgreSQL är endast tillgängligt via det interna nätet `db_net`.
 
 ### Backup
 
@@ -126,6 +95,11 @@ Fallback:
 ```bash
 pytest
 ```
+
+För båda kommandona behöver du Docker för den tillfälliga PostgreSQL 16-servern
+eller en [egen lokal testserver](docs/DEPLOYMENT.md#tester-vid-uppdatering)
+angiven i `TEST_ADMIN_POSTGRES_URL`. Med `pytest --collect-only` kan du lista
+testerna utan att starta någon container.
 
 Typkontroll:
 

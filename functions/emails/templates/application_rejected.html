@@ -1,0 +1,10 @@
+{% extends "layout.html" %}
+{% block content %}
+<p>Hej,</p>
+<p>Vi har tyvärr inte kunnat godkänna din ansökan om konto kopplat till {{ company }}.</p>
+<p><strong>Motivering:</strong></p>
+<p style='background-color:#fef2f2;border-left:4px solid #ef4444;padding:12px 14px;border-radius:6px;margin-top:6px;'>{{ reason }}</p>
+<p>Har du frågor är du välkommen att kontakta oss på {{ support_email }}.</p>
+<p>Vänliga hälsningar<br>utbildningsintyg.se</p>
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

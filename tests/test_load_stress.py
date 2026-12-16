@@ -8,6 +8,7 @@ import pytest
 
 import app
 import functions
+from admin_test_helpers import sign_in_private_session
 from course_categories import COURSE_CATEGORIES
 
 
@@ -29,11 +30,7 @@ def _run_concurrent_requests(total_requests: int, workers: int, request_fn):
 
 
 def _build_user_session(client, personnummer_hash: str, personnummer_raw: str) -> None:
-    with client.session_transaction() as session_data:
-        session_data["user_logged_in"] = True
-        session_data["personnummer"] = personnummer_hash
-        session_data["personnummer_raw"] = personnummer_raw
-        session_data["username"] = "Belastningstest Användare"
+    sign_in_private_session(client, personnummer_hash, personnummer=personnummer_raw)
 
 
 @pytest.mark.slow

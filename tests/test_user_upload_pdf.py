@@ -252,6 +252,69 @@ def test_user_filename_check_requires_login_and_csrf(user_db):
         assert client.post(check_url, json=["intyg.pdf"]).status_code == 400
 
 
+@pytest.mark.parametrize(
+    ("error_text", "expected_message"),
+    [
+        ("  Filnamnet innehåller ogiltiga tecken.  ", "Filnamnet innehåller ogiltiga tecken."),
+        (
+            "Syntetisk intern feldetalj",
+            "Filen kunde inte laddas upp. Kontrollera filformatet och försök igen.",
+        ),
+    ],
+)
+def test_user_filename_check_returns_only_public_errors(
+    user_db, monkeypatch, error_text, expected_message
+):
+    def reject_filename(*args):
+        raise ValueError(error_text)
+
+    monkeypatch.setattr(app.pdf, "ensure_pdf_upload_filenames_available", reject_filename)
+    with app.app.test_client() as client:
+        csrf_token = _login_user_and_get_csrf(client)
+        response = client.post(
+            "/dashboard/ladda-upp/kontrollera-filnamn",
+            json={"csrf_token": csrf_token, "filename": "intyg.pdf"},
+        )
+
+    assert response.status_code == 400
+    assert response.get_json() == {"fel": expected_message}
+
+
+@pytest.mark.parametrize(
+    "operation, error, status, message",
+    [
+        ("_resolve_certificate_expiry", ValueError, 400, "Ogiltigt utgångsdatum."),
+        (
+            "save_pdf_for_user", app.pdf.UploadAccountChanged, 409,
+            "Kontot har ändrats. Logga in och försök igen.",
+        ),
+        (
+            "save_pdf_for_user", ValueError, 400,
+            "Filen kunde inte laddas upp. Kontrollera filformatet och försök igen.",
+        ),
+    ],
+)
+def test_user_upload_hides_internal_errors(user_db, monkeypatch, operation, error, status, message):
+    def reject_upload(*args, **kwargs):
+        raise error("Syntetisk intern feldetalj")
+
+    monkeypatch.setattr(app, operation, reject_upload)
+    with app.app.test_client() as client:
+        csrf_token = _login_user_and_get_csrf(client)
+        response = client.post(
+            "/dashboard/ladda-upp",
+            headers={"X-Requested-With": "XMLHttpRequest"},
+            data={
+                "csrf_token": csrf_token,
+                "category": COURSE_CATEGORIES[0][0],
+                "certificate": (io.BytesIO(b"%PDF-1.4"), "intyg.pdf"),
+            },
+        )
+
+    assert response.status_code == status
+    assert response.get_json() == {"fel": message}
+
+
 def test_resolve_certificate_expiry_supports_combined_duration_inputs():
     today = date(2026, 1, 31)
 
@@ -603,6 +666,46 @@ def test_user_update_pdf_rejects_past_expiry_date(user_db):
 
     assert response.status_code == 400
     assert response.get_json()["fel"] == "Utgångsdatum kan inte vara tidigare än idag."
+
+
+def test_user_update_pdf_hides_unrecognized_validation_errors(user_db, monkeypatch):
+    personnummer_hash = functions.hash_value("9001011234")
+    pdf_id = functions.store_pdf_blob(
+        personnummer_hash, "intyg.pdf", b"%PDF-1.4", [COURSE_CATEGORIES[0][0]]
+    )
+
+    def reject_filename(*args):
+        raise ValueError("Syntetisk intern feldetalj")
+
+    monkeypatch.setattr(app.pdf, "build_editable_pdf_filename", reject_filename)
+    with app.app.test_client() as client:
+        csrf_token = _login_user_and_get_csrf(client)
+        response = client.post(
+            f"/dashboard/intyg/{pdf_id}/uppdatera",
+            json={"csrf_token": csrf_token, "filename": "nytt-intyg.pdf"},
+        )
+
+    assert response.status_code == 400
+    assert response.get_json() == {"fel": "Ogiltig begäran."}
+    assert functions.get_pdf_content(personnummer_hash, pdf_id)[0] == "intyg.pdf"
+
+
+def test_user_update_pdf_rejects_duplicate_filename(user_db):
+    personnummer_hash = functions.hash_value("9001011234")
+    categories = [COURSE_CATEGORIES[0][0]]
+    pdf_id = functions.store_pdf_blob(personnummer_hash, "intyg.pdf", b"%PDF-1.4", categories)
+    functions.store_pdf_blob(personnummer_hash, "annat.pdf", b"%PDF-1.4 annat", categories)
+
+    with app.app.test_client() as client:
+        csrf_token = _login_user_and_get_csrf(client)
+        response = client.post(
+            f"/dashboard/intyg/{pdf_id}/uppdatera",
+            json={"csrf_token": csrf_token, "filename": "annat.pdf"},
+        )
+
+    assert response.status_code == 409
+    assert response.get_json() == {"fel": "Det finns redan ett intyg med det här filnamnet."}
+    assert functions.get_pdf_content(personnummer_hash, pdf_id)[0] == "intyg.pdf"
 
 
 def test_user_update_pdf_requires_valid_csrf(user_db):

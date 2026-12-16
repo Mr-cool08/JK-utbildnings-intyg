@@ -11,7 +11,7 @@ RUN apk update \
 WORKDIR /app
 
 # Kopiera beroenden först (bättre cache)
-COPY requirements.txt .
+COPY requirements.txt requirements-common.txt ./
 # Bygg psycopgs C-variant så att libpq hittas utan byggverktyg på Alpine.
 # YARA byggs också från källkod när en wheel saknas.
 RUN apk add --no-cache --virtual .build-deps build-base libpq-dev \
@@ -31,19 +31,20 @@ RUN python -c "import io; from PIL import Image; from services.pdf_scanner impor
 # Skapa och äg kataloger
 RUN sed -i 's/\r$//' /app/entrypoint.sh \
     && chmod +x /app/entrypoint.sh \
-    && mkdir -p /app/uploads /app/logs /config \
-    && cp .env /config/.env || true \
-    && chown -R app:app /app /config /app/uploads /app/logs
+    && mkdir -p /app/uploads /app/logs /app/instance/debug /config \
+    && chown -R app:app /app /config
 
 # Miljö
 ENV DEV_MODE=false \
+    LOG_LEVEL=INFO \
     HTTP_PORT=80 \
     HTTPS_PORT=443 \
     PYTHONUNBUFFERED=1
 
-# Hälsokontroll (antag /health i din app – annars ändra)
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=5 \
-  CMD curl --max-time 2 -fsS http://127.0.0.1:${HTTP_PORT}/health || exit 1
+USER app:app
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=5 \
+  CMD ["sh", "-ec", "exec curl --max-time 2 -fsS \"http://127.0.0.1:${APP_PORT:-${HTTP_PORT}}/ready\""]
 
 # Exponera höga portar (mappa 80:8080, 443:8443 vid körning)
 EXPOSE 80 443

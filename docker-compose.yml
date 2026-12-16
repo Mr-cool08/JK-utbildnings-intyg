@@ -1,33 +1,14 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
 
 services:
-  # Startas uttryckligen på dev-servern; ingår inte i standardstarten.
-  dev_http:
-    image: traefik
-    profiles: [dev-http]
-    environment:
-      DEV_MODE: ${DEV_MODE:-false}
-    entrypoint: ["/bin/sh", "-ec"]
-    command:
-      - |
-        if [ "$${DEV_MODE}" != "true" ]; then
-          echo "HTTP-proxyn kräver DEV_MODE=true." >&2
-          exit 1
-        fi
-        exec traefik --entrypoints.web.address=:80 --providers.file.filename=/etc/traefik/dev-http.yml
-    ports:
-      - "${DEV_HTTP_BIND_IP:-127.0.0.1}:80:80"
-    volumes:
-      - ./deploy/traefik/dev-http.yml:/etc/traefik/dev-http.yml:ro
-    networks:
-      - dev_net
-    restart: unless-stopped
-
   app:
     build: .
+    command: ["./entrypoint.sh", "production"]
     env_file:
       - .env
     environment:
+      DEV_MODE: ${DEV_MODE:-false}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
       LOG_DIR: /app/logs
       DATABASE_URL: postgresql://${POSTGRES_USER:-}:${POSTGRES_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-}
       WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
@@ -45,15 +26,19 @@ services:
         aliases:
           - utbildningsintyg
       db_net:
-      dev_net:
     restart: unless-stopped
 
   expiry_reminder:
+    profiles: ["jobs"]
+    healthcheck:
+      disable: true
     build: .
     command: ["python", "-m", "scripts.send_expiry_reminders"]
     env_file:
       - .env
     environment:
+      DEV_MODE: ${DEV_MODE:-false}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
       LOG_DIR: /app/logs
       DATABASE_URL: postgresql://${POSTGRES_USER:-}:${POSTGRES_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-}
     volumes:
@@ -66,32 +51,6 @@ services:
     networks:
       - db_net
       - worker_net
-    restart: "no"
-
-  vscode:
-    image: codercom/code-server:latest
-    profiles:
-      - "true"
-      - "TRUE"
-      - "True"
-      - "1"
-      - "yes"
-      - "YES"
-      - "on"
-      - "ON"
-    env_file:
-      - .env
-    environment:
-      DEV_MODE: ${DEV_MODE:-false}
-      PASSWORD: ${VSCODE_PASSWORD:-}
-      TZ: ${TZ:-Europe/Stockholm}
-    working_dir: /workspace
-    ports:
-      - "${VSCODE_BIND_IP:-127.0.0.1}:8087:8080"
-    volumes:
-      - .:/workspace
-    networks:
-      - dev_net
     restart: "no"
 
   postgres:
@@ -127,6 +86,9 @@ services:
 
   postgres_backup:
     image: postgres:16
+    # Höj versionen när skriptet ändras så att Compose startar om den inlästa Bash-loopen.
+    labels:
+      se.utbildningsintyg.backup-script-version: "2"
     depends_on:
       postgres:
         condition: service_healthy
@@ -150,8 +112,6 @@ volumes:
   env_data:
   app_logs:
     name: jk-utbildnings-intyg_app_logs
-  demo_logs:
-    name: jk-utbildnings-intyg_demo_logs
   status_logs:
     name: jk-utbildnings-intyg_status_logs
   pgdata:
@@ -163,8 +123,7 @@ networks:
   tunnel:
     external: true
     name: jk_tunnel_net
-  # Separata Compose-interna nät för utveckling och utgående jobb.
-  dev_net: {}
+  # Separat nät för utgående jobb.
   worker_net: {}
   db_net:
     internal: true

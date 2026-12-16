@@ -14,11 +14,22 @@ from pathlib import Path
 from typing import Iterable, Mapping, Sequence, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from werkzeug.serving import WSGIRequestHandler
+
+from config_loader import emails_admin_only, is_dev_mode
+
 MASK_PLACEHOLDER = "***"
+_APP_FILE_HANDLER = "utbildningsintyg.log"
 _MAX_EMAIL_MATCH_LENGTH = 256
 _EMAIL_PATTERN = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 
 _TZ_WARNING_STATE = threading.local()
+
+
+class AccessLogRequestHandler(WSGIRequestHandler):
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        # Länkar med hemliga värden hör inte hemma i den lokala åtkomstloggen.
+        self.log("info", '"%s %s" %s %s', self.command or "-", self.request_version, code, size)
 
 
 class AppTimezoneFormatter(logging.Formatter):
@@ -98,30 +109,15 @@ def _last_sunday_of_month(year: int, month: int) -> int:
 
 
 def configure_module_logger(name: str) -> logging.Logger:
-    # Return a module logger configured to avoid duplicate log output.
-    logger = logging.getLogger(name)
-    if getattr(logger, "_jk_configured", False):
-        return logger
-
+    # Moduler som importeras före appstart ska också följa aktuell nivå och
+    # använda konsol- och filhanterarna som installeras vid start.
     root_logger = logging.getLogger()
-    handlers: Iterable[logging.Handler]
-    if root_logger.handlers:
-        handlers = root_logger.handlers
-    else:
+    if not root_logger.handlers:
         handler = logging.StreamHandler()
         handler.setFormatter(AppTimezoneFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
         root_logger.addHandler(handler)
-        handlers = (handler,)
-
-    for handler in handlers:
-        logger.addHandler(handler)
-
-    if logger.level == logging.NOTSET:
-        logger.setLevel(root_logger.level or logging.INFO)
-
-    logger.propagate = False
-    setattr(logger, "_jk_configured", True)
-    return logger
+        root_logger.setLevel(_resolve_log_level())
+    return logging.getLogger(name)
 
 
 _SENSITIVE_KEYS = {
@@ -141,6 +137,7 @@ _SENSITIVE_KEYS = {
     "apikey",
     "key",
 }
+_SENSITIVE_HEADERS = _SENSITIVE_KEYS | {"referer", "referrer", "location", "x-csrf-token"}
 
 
 def _looks_like_email(value: str) -> bool:
@@ -202,19 +199,21 @@ def mask_headers(headers: Mapping[str, str]) -> dict[str, str]:
     # Mask sensitive headers for logging.
     masked: dict[str, str] = {}
     for key, value in headers.items():
-        if key.lower() in _SENSITIVE_KEYS:
+        if key.lower() in _SENSITIVE_HEADERS:
             masked[key] = "***"
         else:
             masked[key] = value
     return masked
 
 
-def _resolve_log_level(level_env_vars: Sequence[str]) -> str:
-    # Resolve log level from the first configured environment variable.
+def _resolve_log_level(level_env_vars: Sequence[str] = ("LOG_LEVEL",)) -> str:
+    # Ändra inte miljövariabeln. Dess värde ska gälla igen när debugläget stängs av.
+    if is_dev_mode():
+        return "DEBUG"
     for env_var in level_env_vars:
-        value = os.getenv(env_var)
-        if value:
-            return value.strip().upper()
+        value = os.getenv(env_var, "").strip().upper()
+        if value in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            return value
     return "INFO"
 
 
@@ -233,13 +232,22 @@ def configure_root_logging(level_env_vars: Sequence[str] = ("LOG_LEVEL",)) -> No
     # Configure root logging with console + rotating file handler.
     log_level = _resolve_log_level(level_env_vars)
     log_dir = os.getenv("LOG_DIR", "logs")
-    default_log_file = os.path.join(log_dir, "app.log")
+    default_log_file = os.path.join(log_dir, "debug.log" if is_dev_mode() else "app.log")
     log_file = _resolve_log_file_path(os.getenv("LOG_FILE", default_log_file), default_log_file)
     max_bytes = int(os.getenv("LOG_MAX_BYTES", str(5 * 1024 * 1024)))
     backup_count = int(os.getenv("LOG_BACKUP_COUNT", "5"))
 
     root = logging.getLogger()
     os.makedirs(os.path.dirname(log_file) or ".", exist_ok=True)
+    # Koppla bort den gamla loggfilen när läget växlar i samma process.
+    for existing in list(root.handlers):
+        if (
+            isinstance(existing, RotatingFileHandler)
+            and existing.name == _APP_FILE_HANDLER
+            and existing.baseFilename != os.path.abspath(log_file)
+        ):
+            root.removeHandler(existing)
+            existing.close()
     formatter = AppTimezoneFormatter("%(asctime)s %(levelname)s %(module)s %(funcName)s: %(message)s")
     has_console_handler = any(
         isinstance(handler, logging.StreamHandler)
@@ -262,7 +270,9 @@ def configure_root_logging(level_env_vars: Sequence[str] = ("LOG_LEVEL",)) -> No
             log_file,
             maxBytes=max_bytes,
             backupCount=backup_count,
+            encoding="utf-8",
         )
+        file_handler.name = _APP_FILE_HANDLER
         file_handler.setFormatter(formatter)
         root.addHandler(file_handler)
 
@@ -271,10 +281,14 @@ def configure_root_logging(level_env_vars: Sequence[str] = ("LOG_LEVEL",)) -> No
     # Attach email handler for ERROR and CRITICAL level logs
     try:
         from functions.notifications.critical_events import EmailErrorHandler
-        has_email_handler = any(
-            isinstance(handler, EmailErrorHandler) for handler in root.handlers
-        )
-        if not has_email_handler:
+        email_handlers = [
+            handler for handler in root.handlers if isinstance(handler, EmailErrorHandler)
+        ]
+        if is_dev_mode() and not emails_admin_only():
+            for handler in email_handlers:
+                root.removeHandler(handler)
+                handler.close()
+        elif not email_handlers:
             email_handler = EmailErrorHandler()
             email_handler.setFormatter(formatter)
             root.addHandler(email_handler)

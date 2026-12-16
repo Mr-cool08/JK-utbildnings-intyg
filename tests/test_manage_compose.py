@@ -4,8 +4,13 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
+import sys
 from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
 
 
 def _load_module():
@@ -15,7 +20,183 @@ def _load_module():
     if spec.loader is None:
         raise AssertionError("Kunde inte ladda manage_compose-modulen.")
     spec.loader.exec_module(module)
+    module.send_notification = Mock()
     return module
+
+
+@pytest.mark.parametrize("dev_mode", ["true", "false"])
+def test_compose_notification_uses_selected_recipients_before_exit(tmp_path, monkeypatch, dev_mode):
+    from functions.notifications import critical_events
+    from scripts import manage_compose
+
+    selected = tmp_path / "compose.env"
+    selected.write_text(
+        f"DEV_MODE={dev_mode}\nEMAILS_ADMIN_ONLY=true\nADMIN_EMAIL=a@example.test,b@example.test\n"
+        "smtp_server=mail.example.test\nDISABLE_EMAILS=false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ADMIN_EMAIL", "previous@example.test")
+    monkeypatch.setenv("smtp_server", "previous.example.test")
+    delivery = Mock(return_value=True)
+    monkeypatch.setattr(critical_events.email_service, "send_email", delivery)
+    monkeypatch.setattr(critical_events, "collect_log_attachments", pytest.fail)
+    monkeypatch.setattr(critical_events, "Thread", pytest.fail)
+    with manage_compose._compose_environment(str(selected)):
+        assert os.getenv("smtp_server") == "mail.example.test"
+        manage_compose.send_notification("up")
+        assert [call.args[0] for call in delivery.call_args_list] == [
+            "a@example.test", "b@example.test",
+        ]
+        for call in delivery.call_args_list:
+            assert "startades" in call.args[1] and "startades" in call.args[2]
+            assert not call.kwargs
+
+    assert os.getenv("ADMIN_EMAIL") == "previous@example.test"
+    assert os.getenv("EMAILS_ADMIN_ONLY") == "false"
+    assert os.getenv("smtp_server") == "previous.example.test"
+
+
+def test_compose_notification_failure_is_reported_without_details(monkeypatch, capsys):
+    from functions.notifications import critical_events
+    from scripts import manage_compose
+
+    monkeypatch.setenv("ADMIN_EMAIL", "admin@example.test")
+    monkeypatch.setenv("DEV_MODE", "false")
+    monkeypatch.setattr(
+        critical_events, "send_unified_notification", Mock(side_effect=RuntimeError("intern text")),
+    )
+    manage_compose.send_notification("stop")
+    message = capsys.readouterr().err
+    assert "aviseringen misslyckades" in message
+    assert "intern text" not in message
+
+
+@pytest.fixture
+def compose_cli(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_runner(cmd, *, check):
+        assert check
+        calls.append((cmd, os.environ.get("DEV_MODE")))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    # Skriptets standardargument binder subprocess.run vid import.
+    monkeypatch.setattr(subprocess, "run", fake_runner)
+    module = _load_module()
+    module.repo_root = lambda: tmp_path
+    return module, calls
+
+
+@pytest.mark.parametrize(
+    ("mode", "no_notify", "admin_only"),
+    [
+        ("true", False, False), ("false", False, False), ("false", True, False),
+        ("true", False, True), ("true", True, True),
+    ],
+)
+def test_stop_uses_selected_env_file_for_project_and_notifications(
+    tmp_path, monkeypatch, compose_cli, mode, no_notify, admin_only,
+):
+    module, calls = compose_cli
+    previous = "false" if mode == "true" else "true"
+    default_env = tmp_path / ".env"
+    default_env.write_text(f"DEV_MODE={previous}\n", encoding="utf-8")
+    monkeypatch.setenv("CONFIG_PATH", str(default_env))
+    monkeypatch.setenv("DEV_MODE", previous)
+    selected = tmp_path / "vald.env"
+    selected.write_text(
+        f'DEV_MODE="{mode}" # vald miljö\nEMAILS_ADMIN_ONLY={str(admin_only).lower()}\n',
+        encoding="utf-8",
+    )
+    args = ["manage_compose", "--env-file", str(selected), "--action", "stop"]
+    if no_notify:
+        args.append("--no-notify")
+    monkeypatch.setattr(sys, "argv", args)
+
+    assert module.main() == 0
+    debug = mode == "true"
+    filename = "docker-compose.debug.yml" if debug else "docker-compose.yml"
+    project = "jk-utbildnings-intyg-debug" if debug else tmp_path.name.lower()
+    expected = [
+        "docker", "compose", "-f", str(tmp_path / filename), "--env-file", str(selected),
+        "--project-name", project, "stop",
+    ]
+    assert calls == [(expected, mode)]
+    assert os.environ["DEV_MODE"] == previous
+    if (debug and not admin_only) or no_notify:
+        module.send_notification.assert_not_called()
+    else:
+        module.send_notification.assert_called_once_with("stop")
+
+
+@pytest.mark.parametrize("selected", [True, False])
+def test_admin_only_normalized_before_compose(tmp_path, monkeypatch, selected):
+    module = _load_module()
+    monkeypatch.setattr(module, "load_environment", lambda: None)
+    previous = "false" if selected else "  TrUe "
+    monkeypatch.setenv("EMAILS_ADMIN_ONLY", previous)
+    path = tmp_path / "debug.env"
+    path.write_text('EMAILS_ADMIN_ONLY="  TrUe "\n', encoding="utf-8")
+    with module._compose_environment(str(path) if selected else None):
+        assert os.getenv("EMAILS_ADMIN_ONLY") == "true"
+    assert os.getenv("EMAILS_ADMIN_ONLY") == previous
+
+
+def test_invalid_admin_only_aborts_before_compose(tmp_path, monkeypatch, compose_cli, capsys):
+    module, calls = compose_cli
+    path = tmp_path / "debug.env"
+    path.write_text("EMAILS_ADMIN_ONLY=felskrivet\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["manage_compose", "--env-file", str(path), "--action", "up"])
+    assert module.main() == 1
+    assert "EMAILS_ADMIN_ONLY" in capsys.readouterr().err
+    assert not calls
+
+
+def test_stop_loads_default_environment_when_no_file_is_selected(monkeypatch, compose_cli):
+    module, calls = compose_cli
+    monkeypatch.delenv("DEV_MODE", raising=False)
+    module.load_environment = lambda: monkeypatch.setenv("DEV_MODE", "true")
+    monkeypatch.setattr(sys, "argv", ["manage_compose", "--action", "stop"])
+
+    assert module.main() == 0
+    expected = [
+        "docker", "compose", "-f", str(module.repo_root() / "docker-compose.debug.yml"),
+        "--project-name", "jk-utbildnings-intyg-debug", "stop",
+    ]
+    assert calls == [(expected, "true")]
+    module.send_notification.assert_not_called()
+
+
+def test_stop_preserves_explicit_compose_file_and_project(tmp_path, monkeypatch, compose_cli):
+    module, calls = compose_cli
+    selected = tmp_path / "debug.env"
+    selected.write_text("DEV_MODE=true\n", encoding="utf-8")
+    monkeypatch.delenv("DEV_MODE", raising=False)
+    flags = ["-f", "egen.yml", "--env-file", str(selected), "--project-name", "eget"]
+    monkeypatch.setattr(sys, "argv", ["manage_compose", *flags, "--action", "stop"])
+
+    assert module.main() == 0
+    assert calls == [(["docker", "compose", *flags, "stop"], "true")]
+    assert "DEV_MODE" not in os.environ
+    module.send_notification.assert_not_called()
+
+
+@pytest.mark.parametrize("contents", [None, b"DEV_MODE=\xff\n"], ids=["saknas", "olasbar"])
+def test_stop_aborts_when_selected_env_file_cannot_be_read(
+    tmp_path, monkeypatch, compose_cli, capsys, contents,
+):
+    module, calls = compose_cli
+    selected = tmp_path / "debug.env"
+    if contents is not None:
+        selected.write_bytes(contents)
+    monkeypatch.setenv("DEV_MODE", "false")
+    args = ["manage_compose", "--env-file", str(selected), "--action", "stop"]
+    monkeypatch.setattr(sys, "argv", args)
+
+    assert module.main() == 1
+    assert "Kunde inte läsa miljöfilen" in capsys.readouterr().err
+    assert calls == []
+    module.send_notification.assert_not_called()
 
 
 def test_build_compose_args_includes_expected_flags():
@@ -32,16 +213,19 @@ def test_build_compose_args_includes_expected_flags():
     ]
 
 
-def test_default_compose_file_uses_repo_root():
+def test_default_compose_file_uses_repo_root(monkeypatch):
+    monkeypatch.setenv("DEV_MODE", "false")
     module = _load_module()
     root = Path(module.__file__).resolve().parents[1]
-    prod_file = root / "docker-compose.yml"
-    expected = prod_file if prod_file.is_file() else root / "docker-compose.yml"
+    assert module.default_compose_file() == str(root / "docker-compose.yml")
 
-    assert module.default_compose_file() == str(expected)
+    monkeypatch.setenv("DEV_MODE", "true")
+    assert module.default_compose_file() == str(root / "docker-compose.debug.yml")
+    assert module.default_project_name() == "jk-utbildnings-intyg-debug"
 
 
-def test_default_compose_file_falls_back_to_standard_file(tmp_path):
+def test_default_compose_file_falls_back_to_standard_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEV_MODE", "false")
     module = _load_module()
     module.repo_root = lambda: tmp_path
 

@@ -1,0 +1,30 @@
+{% extends "admin_work_base.html" %}
+{% block title %}Administratörer{% endblock %}
+{% block content %}
+<header class="admin-heading">
+  <h1>Administratörer</h1>
+  <a class="button" href="{{ url_for('admin_work.create') }}">Skapa konto</a>
+</header>
+<p>{{ count }} konton · senast använd avser senast lyckad inloggning.</p>
+<section class="panel table-region" aria-label="Administratörer" tabindex="0">
+<table>
+  <thead><tr><th scope="col">Namn</th><th scope="col">Status</th><th scope="col">Skapat</th><th scope="col">Senast använd</th></tr></thead>
+  <tbody>
+    {% for row in rows %}
+    <tr>
+      <th scope="row"><a href="{{ url_for('admin_work.administrator_detail', account_id=row.id) }}">{{ row.display_name }}</a><small>{{ row.username }}</small></th>
+      <td><span class="status {{ 'status-active' if row.active else '' }}">{{ 'Aktivt' if row.active else 'Inaktivt' }}</span></td>
+      <td>{{ admin_local_time(row.created_at) }}</td>
+      <td>{{ admin_local_time(row.last_used_at) }}</td>
+    </tr>
+    {% else %}<tr><td colspan="4">Inga konton på sidan.</td></tr>{% endfor %}
+  </tbody>
+</table>
+</section>
+<nav class="pagination" aria-label="Sidor med administratörer">
+  {% if page > 1 %}<a href="{{ url_for('admin_work.administrators', sida=page - 1) }}">Föregående</a>{% endif %}
+  <span>Sida {{ page }}</span>
+  {% if page * 25 < count %}<a href="{{ url_for('admin_work.administrators', sida=page + 1) }}">Nästa</a>{% endif %}
+</nav>
+{% endblock %}
+<!-- Copyright (c) Liam Suorsa and Mika Suorsa -->

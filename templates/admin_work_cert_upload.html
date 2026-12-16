@@ -1,0 +1,87 @@
+{% extends 'admin_work_cert_base.html' %}
+{% block title %}Ladda upp intyg{% endblock %}
+
+{% from 'admin_work_cert_fields.html' import upload_fields, upload_row with context %}
+
+{% block certificate_content %}
+    {% set saved_count = upload_rows|selectattr('status', 'equalto', 'saved')|list|length %}
+    {% set complete = upload_rows and saved_count == upload_rows|length %}
+    <header class="work-cert-head">
+        <div>
+            <a href="{{ url_for('admin_accounts') }}">Tillbaka till privatkonton</a>
+            <h1>Ladda upp intyg</h1>
+        </div>
+    </header>
+
+    {% if not recipient %}
+        <section class="work-cert-panel" aria-labelledby="cert-recipient-heading">
+            <h2 id="cert-recipient-heading">Välj mottagare</h2>
+            {% if errors.get('recipient') or errors.get('__all__') %}
+                <p class="work-cert-error" role="alert">{{ errors.get('recipient') or errors.get('__all__') }}</p>
+            {% endif %}
+            <form class="work-cert-form" method="post" action="{{ url_for('admin_work.certificate_upload') }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="action" value="search">
+                <label class="work-cert-field" for="cert-recipient-search">
+                    Namn, e-post eller internt ID
+                    <input type="search" id="cert-recipient-search" name="recipient_q" value="{{ recipient_q or '' }}" maxlength="120" autocomplete="off" required>
+                </label>
+                <div class="work-cert-actions">
+                    <button class="btn" type="submit">Sök mottagare</button>
+                </div>
+            </form>
+            {% if recipients %}
+                <ul class="work-cert-recipients">
+                    {% for account in recipients %}
+                        <li>
+                            <div>
+                                <strong>{{ account.username }}</strong>
+                                <p class="work-cert-status">ID {{ account.id }} · {{ account.email }} · {{ 'Väntar på aktivering' if account.kind == 'pending' else 'Aktivt konto' }}</p>
+                            </div>
+                            <a class="btn btn-secondary" href="{{ account.url }}" aria-label="Välj {{ account.username }} som mottagare">Välj mottagare</a>
+                        </li>
+                    {% endfor %}
+                </ul>
+            {% elif recipient_q %}
+                <p>Inga privatkonton matchar sökningen.</p>
+            {% endif %}
+        </section>
+    {% else %}
+        <section class="work-cert-panel work-cert-list-head" aria-labelledby="cert-target-heading">
+            <div>
+                <h2 id="cert-target-heading">Vald mottagare</h2>
+                <p><strong>{{ recipient.username }}</strong> · ID {{ recipient.id }} · {{ recipient.email }} · {{ 'Väntar på aktivering' if recipient.kind == 'pending' else 'Aktivt konto' }}</p>
+            </div>
+            <a href="{{ url_for('admin_work.certificate_upload') }}">Välj annan mottagare</a>
+        </section>
+
+        {% if complete %}
+            <section class="work-cert-panel" aria-labelledby="cert-upload-complete">
+                <h2 id="cert-upload-complete">Resultat per fil</h2>
+                <p>{{ saved_count }} av {{ upload_rows|length }} filer sparades.</p>
+                <div class="work-cert-files">
+                    {% for row in upload_rows %}{{ upload_row(row.index, row) }}{% endfor %}
+                </div>
+                <p><a class="btn btn-secondary" href="{{ recipient.url }}">Ladda upp fler intyg</a></p>
+            </section>
+        {% else %}
+            <form class="work-cert-form" method="post" action="{{ url_for('admin_work.certificate_upload') }}" enctype="multipart/form-data"
+                  data-cert-watch data-cert-pending="Laddar upp och kontrollerar intygen …" data-cert-upload data-cert-max-rows="{{ max_rows }}" data-cert-max-mb="{{ max_upload_mb|default(50) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="upload_token" value="{{ upload_token }}">
+                <input type="hidden" name="owner_kind" value="{{ owner_kind }}">
+                {% if owner_id %}<input type="hidden" name="owner_id" value="{{ owner_id }}">{% endif %}
+                {% if errors.get('__all__') or errors.get('batch') or errors.get('recipient') %}
+                    <p class="work-cert-error" role="alert">{{ errors.get('__all__') or errors.get('batch') or errors.get('recipient') }}</p>
+                {% endif %}
+
+                {{ upload_fields() }}
+                <div class="work-cert-actions">
+                    <button class="btn" type="submit">{{ 'Försök igen med återstående filer' if upload_rows else 'Ladda upp intyg' }}</button>
+                    <span class="work-cert-status" data-cert-pending-status role="status"></span>
+                </div>
+            </form>
+        {% endif %}
+    {% endif %}
+{% endblock %}
+<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->

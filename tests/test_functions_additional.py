@@ -11,6 +11,8 @@ from sqlalchemy.exc import OperationalError
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 
+from admin_test_helpers import activate_private_test_account  # noqa: E402
+
 import functions  # noqa: E402
 import functions.database as database_module  # noqa: E402
 
@@ -19,39 +21,20 @@ import functions.database as database_module  # noqa: E402
     "module_name",
     [
         "functions.applications",
+        "functions.database",
+        "functions.emails.service",
+        "functions.notifications.critical_events",
+        "functions.organization_links",
         "functions.password_resets",
+        "functions.supervisors",
         "functions.users",
     ],
 )
-def test_module_logger_uses_dev_mode_for_debug(monkeypatch, module_name):
+def test_module_logger_inherits_current_root_level(caplog, module_name):
     module = importlib.import_module(module_name)
-    original_level = module.logger.level
-    original_dev_mode = os.getenv("DEV_MODE")
-    original_log_level = os.getenv("LOG_LEVEL")
-
-    try:
-        module.logger.setLevel(logging.INFO)
-
-        monkeypatch.setenv("DEV_MODE", "false")
-        monkeypatch.setenv("LOG_LEVEL", "DEBUG")
-        reloaded = importlib.reload(module)
-        assert reloaded.logger.level == logging.INFO
-
-        reloaded.logger.setLevel(logging.INFO)
-        monkeypatch.setenv("DEV_MODE", "true")
-        reloaded = importlib.reload(reloaded)
-        assert reloaded.logger.level == logging.DEBUG
-    finally:
-        if original_dev_mode is None:
-            monkeypatch.delenv("DEV_MODE", raising=False)
-        else:
-            monkeypatch.setenv("DEV_MODE", original_dev_mode)
-        if original_log_level is None:
-            monkeypatch.delenv("LOG_LEVEL", raising=False)
-        else:
-            monkeypatch.setenv("LOG_LEVEL", original_log_level)
-        module.logger.setLevel(original_level)
-        importlib.reload(module)
+    for level in (logging.WARNING, logging.DEBUG, logging.ERROR):
+        caplog.set_level(level)
+        assert module.logger.getEffectiveLevel() == level
 
 
 def test_normalize_personnummer():
@@ -76,7 +59,7 @@ def test_admin_and_user_create_flow(empty_db, monkeypatch):
     assert pending_row.username == username
 
     pnr_hash = functions.hash_value(functions.normalize_personnummer(personnummer))
-    assert functions.user_create_user("secret", pnr_hash)
+    assert activate_private_test_account("secret", pnr_hash)
     assert functions.check_user_exists(email)
 
     with empty_db.connect() as conn:
@@ -106,8 +89,8 @@ def test_dev_mode_creates_sqlite(tmp_path, monkeypatch):
     monkeypatch.delenv("POSTGRES_USER", raising=False)
     monkeypatch.delenv("POSTGRES_DB", raising=False)
     monkeypatch.setenv("DEV_MODE", "true")
-    db_file = tmp_path / "lokal.db"
-    monkeypatch.setenv("LOCAL_TEST_DB_PATH", str(db_file))
+    monkeypatch.setattr(functions.database, "APP_ROOT", str(tmp_path))
+    db_file = tmp_path / "instance" / "debug" / "utbildningsintyg.sqlite3"
 
     functions.reset_engine()
     engine = functions.get_engine()
@@ -180,7 +163,7 @@ def test_create_database_retries_on_operational_error(monkeypatch):
             raise OperationalError("SELECT 1", {}, Exception("dns"))
 
     monkeypatch.setattr(database_module.metadata, "create_all", fake_create_all)
-    monkeypatch.setattr(database_module, "run_migrations", lambda _engine: None)
+    monkeypatch.setattr(database_module, "_apply_migrations", lambda _conn: None)
 
     class _FakeConn:
         dialect = sqlite.dialect()

@@ -1,0 +1,15 @@
+{% extends 'admin_work_base.html' %}
+{% block head %}
+    {{ super() }}
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/admin_work_cert.css') }}">
+{% endblock %}
+{% block content %}
+    <div class="work-cert">
+        {% block certificate_content %}{% endblock %}
+    </div>
+{% endblock %}
+{% block scripts %}
+    {{ super() }}
+    <script defer src="{{ url_for('static', filename='js/admin_work_cert.js') }}"></script>
+{% endblock %}
+<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->

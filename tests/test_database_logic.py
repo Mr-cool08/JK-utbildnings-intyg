@@ -1,13 +1,24 @@
 import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine, insert, inspect as sqlalchemy_inspect, select, text
+from sqlalchemy import create_engine, event, insert, inspect as sqlalchemy_inspect, select, text
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 import functions
 import functions.database as database_module
+
+
+@pytest.fixture
+def sqlite_engine():
+    engine = create_engine("sqlite:///:memory:", future=True)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
 
 
 def _postgres_engine(host="postgres"):
@@ -32,20 +43,44 @@ def _dns_error():
     )
 
 
-def test_run_migrations_creates_schema_migrations_table(monkeypatch):
-    engine = create_engine("sqlite:///:memory:", future=True)
+def test_run_migrations_creates_schema_migrations_table(sqlite_engine, monkeypatch):
     monkeypatch.setattr(database_module, "MIGRATIONS", [])
 
-    database_module.run_migrations(engine)
+    database_module.run_migrations(sqlite_engine)
 
-    inspector = sqlalchemy_inspect(engine)
+    inspector = sqlalchemy_inspect(sqlite_engine)
     assert database_module.schema_migrations_table.name in inspector.get_table_names()
 
 
-def test_run_migrations_skips_applied_versions(monkeypatch):
-    engine = create_engine("sqlite:///:memory:", future=True)
+def test_non_debug_sqlite_serializes_schema_updates(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEV_MODE", "false")
+    url = f"sqlite:///{tmp_path / 'normal.sqlite3'}"
+    first = create_engine(url)
+    other = create_engine(url, connect_args={"timeout": 0})
+    applied = []
 
-    with engine.begin() as conn:
+    def migration(_conn):
+        # En andra anslutning får inte börja skriva efter att versionerna lästs.
+        with other.connect() as competitor:
+            with pytest.raises(OperationalError, match="locked"):
+                competitor.exec_driver_sql("BEGIN IMMEDIATE")
+        applied.append("test")
+
+    monkeypatch.setattr(database_module, "MIGRATIONS", [("test", migration)])
+    try:
+        database_module.run_migrations(first)
+        database_module.run_migrations(other)
+        assert applied == ["test"]
+        with other.connect() as conn:
+            versions = conn.scalars(select(database_module.schema_migrations_table.c.version))
+            assert versions.all() == ["test"]
+    finally:
+        first.dispose()
+        other.dispose()
+
+
+def test_run_migrations_skips_applied_versions(sqlite_engine, monkeypatch):
+    with sqlite_engine.begin() as conn:
         database_module.schema_migrations_table.create(bind=conn)
         conn.execute(
             insert(database_module.schema_migrations_table).values(version="0001_dummy")
@@ -65,9 +100,9 @@ def test_run_migrations_skips_applied_versions(monkeypatch):
         [("0001_dummy", _migration_0001), ("0002_dummy", _migration_0002)],
     )
 
-    database_module.run_migrations(engine)
+    database_module.run_migrations(sqlite_engine)
 
-    with engine.connect() as conn:
+    with sqlite_engine.connect() as conn:
         versions = conn.execute(
             select(database_module.schema_migrations_table.c.version)
         ).scalars().all()
@@ -76,10 +111,8 @@ def test_run_migrations_skips_applied_versions(monkeypatch):
     assert set(versions) == {"0001_dummy", "0002_dummy"}
 
 
-def test_migration_0017_reassigns_colliding_schema_migration_ids():
-    engine = create_engine("sqlite:///:memory:", future=True)
-
-    with engine.begin() as conn:
+def test_migration_0017_reassigns_colliding_schema_migration_ids(sqlite_engine):
+    with sqlite_engine.begin() as conn:
         database_module.schema_migrations_table.create(bind=conn)
         conn.execute(
             insert(database_module.schema_migrations_table),
@@ -92,10 +125,10 @@ def test_migration_0017_reassigns_colliding_schema_migration_ids():
             ],
         )
 
-    with engine.begin() as conn:
+    with sqlite_engine.begin() as conn:
         database_module._migration_0017_fix_schema_migrations_duplicate_ids(conn)
 
-    with engine.connect() as conn:
+    with sqlite_engine.connect() as conn:
         rows = conn.execute(
             select(
                 database_module.schema_migrations_table.c.version,
@@ -112,10 +145,8 @@ def test_migration_0017_reassigns_colliding_schema_migration_ids():
     }
 
 
-def test_migration_0017_handles_duplicate_version_prefixes_from_older_databases():
-    engine = create_engine("sqlite:///:memory:", future=True)
-
-    with engine.begin() as conn:
+def test_migration_0017_handles_duplicate_version_prefixes_from_older_databases(sqlite_engine):
+    with sqlite_engine.begin() as conn:
         database_module.schema_migrations_table.create(bind=conn)
         conn.execute(
             insert(database_module.schema_migrations_table),
@@ -137,10 +168,10 @@ def test_migration_0017_handles_duplicate_version_prefixes_from_older_databases(
             ],
         )
 
-    with engine.begin() as conn:
+    with sqlite_engine.begin() as conn:
         database_module._migration_0017_fix_schema_migrations_duplicate_ids(conn)
 
-    with engine.connect() as conn:
+    with sqlite_engine.connect() as conn:
         rows = conn.execute(
             select(
                 database_module.schema_migrations_table.c.version,
@@ -214,7 +245,7 @@ def test_create_database_backfills_columns_and_aux_tables(monkeypatch):
 
     monkeypatch.setattr(database_module, "get_engine", lambda: _FakeEngine())
     monkeypatch.setattr(database_module.metadata, "create_all", lambda _engine: None)
-    monkeypatch.setattr(database_module, "run_migrations", lambda _engine: None)
+    monkeypatch.setattr(database_module, "_apply_migrations", lambda _conn: None)
     monkeypatch.setattr(
         database_module,
         "inspect",
@@ -241,6 +272,7 @@ def test_create_database_backfills_columns_and_aux_tables(monkeypatch):
 
     database_module.create_database()
 
+    assert executed_sql[0] == "BEGIN IMMEDIATE"
     assert any("ADD COLUMN categories" in sql for sql in executed_sql)
     assert any("ADD COLUMN note" in sql for sql in executed_sql)
     assert any("ADD COLUMN expires_on" in sql for sql in executed_sql)
@@ -279,8 +311,10 @@ def test_create_database_uses_postgres_timestamp_type_for_missing_sent_at(monkey
             return _FakeConn()
 
     monkeypatch.setattr(database_module, "get_engine", lambda: _FakeEngine())
+    monkeypatch.setattr(database_module, "_ensure_postgres_reference_keys", lambda _conn: None)
+    monkeypatch.setattr(database_module, "_sync_postgres_primary_key_sequences", lambda _conn: None)
     monkeypatch.setattr(database_module.metadata, "create_all", lambda _engine: None)
-    monkeypatch.setattr(database_module, "run_migrations", lambda _engine: None)
+    monkeypatch.setattr(database_module, "_apply_migrations", lambda _conn: None)
     monkeypatch.setattr(
         database_module,
         "inspect",
@@ -308,58 +342,30 @@ def test_create_database_uses_postgres_timestamp_type_for_missing_sent_at(monkey
     ) in executed_sql
 
 
-def test_sync_postgres_primary_key_sequences_realigns_known_sequences():
-    executed_statements = []
-
-    class _Result:
-        def __init__(self, value):
-            self.value = value
-
-        def scalar_one_or_none(self):
-            return self.value
-
-        def one_or_none(self):
-            return self.value
-
-    class _FakeConn:
-        dialect = postgresql.dialect()
-
-        def execute(self, statement, *_args, **_kwargs):
-            compiled = statement.compile(dialect=postgresql.dialect())
-            sql = str(compiled)
-            params = compiled.params
-            executed_statements.append((sql, params))
-
-            if "pg_advisory_xact_lock" in sql:
-                return _Result(None)
-            if "pg_get_serial_sequence" in sql and "user_pdfs" in params.values():
-                return _Result("public.user_pdfs_id_seq")
-            if "max(user_pdfs.id)" in sql:
-                return _Result(17)
-            if "SELECT last_value, is_called FROM public.user_pdfs_id_seq" in sql:
-                return _Result((21, True))
-            if "pg_get_serial_sequence" in sql:
-                return _Result(None)
-            return _Result(None)
-
-    database_module._sync_postgres_primary_key_sequences(_FakeConn())
-
-    assert any("pg_advisory_xact_lock" in sql for sql, _params in executed_statements)
-    assert any(
-        "pg_get_serial_sequence" in sql and "user_pdfs" in params.values()
-        for sql, params in executed_statements
-    )
-    assert any(
-        "setval" in sql
-        and "public.user_pdfs_id_seq" in params.values()
-        and 21 in params.values()
-        and True in params.values()
-        for sql, params in executed_statements
-    )
+@pytest.mark.parametrize(
+    ("last_value", "called", "expected"), [(1, False, 18), (17, False, 18), (21, True, 22)]
+)
+def test_sync_postgres_primary_key_sequences_realigns_known_sequences(
+    admin_postgres, last_value, called, expected,
+):
+    pdfs = database_module.user_pdfs_table
+    with admin_postgres.begin() as conn:
+        conn.execute(
+            pdfs.insert().values(id=17, personnummer="person", filename="intyg.pdf", content=b"pdf")
+        )
+        conn.execute(
+            text("SELECT setval('user_pdfs_id_seq', :value, :called)"),
+            {"value": last_value, "called": called},
+        )
+        database_module._sync_postgres_primary_key_sequences(conn)
+        result = conn.execute(
+            pdfs.insert().values(personnummer="person", filename="nytt.pdf", content=b"pdf")
+        )
+        assert result.inserted_primary_key == (expected,)
 
 
 def test_create_database_syncs_postgres_primary_key_sequences(monkeypatch):
-    sync_calls = []
+    steps = []
 
     class _FakeConn:
         dialect = postgresql.dialect()
@@ -370,8 +376,9 @@ def test_create_database_syncs_postgres_primary_key_sequences(monkeypatch):
         def __exit__(self, exc_type, exc, tb):
             return False
 
-        def execute(self, *_args, **_kwargs):
-            return None
+        def execute(self, statement):
+            assert "pg_advisory_xact_lock" in str(statement)
+            steps.append(("lock", self))
 
     class _FakeEngine:
         url = SimpleNamespace(get_backend_name=lambda: "postgresql")
@@ -380,8 +387,15 @@ def test_create_database_syncs_postgres_primary_key_sequences(monkeypatch):
             return _FakeConn()
 
     monkeypatch.setattr(database_module, "get_engine", lambda: _FakeEngine())
-    monkeypatch.setattr(database_module.metadata, "create_all", lambda _engine: None)
-    monkeypatch.setattr(database_module, "run_migrations", lambda _engine: None)
+    monkeypatch.setattr(
+        database_module, "_ensure_postgres_reference_keys", lambda conn: steps.append(("keys", conn))
+    )
+    monkeypatch.setattr(
+        database_module.metadata, "create_all", lambda conn: steps.append(("create", conn))
+    )
+    monkeypatch.setattr(
+        database_module, "_apply_migrations", lambda conn: steps.append(("migrate", conn))
+    )
     monkeypatch.setattr(
         database_module,
         "inspect",
@@ -404,82 +418,509 @@ def test_create_database_syncs_postgres_primary_key_sequences(monkeypatch):
     monkeypatch.setattr(
         database_module,
         "_sync_postgres_primary_key_sequences",
-        lambda conn: sync_calls.append(conn.dialect.name),
+        lambda conn: steps.append(("sync", conn)),
     )
 
     database_module.create_database()
 
-    assert sync_calls == ["postgresql"]
+    assert [step for step, _ in steps] == ["lock", "keys", "create", "migrate", "sync"]
+    assert len({conn for _, conn in steps}) == 1
 
 
-def test_create_database_falls_back_to_sqlite_in_dev_mode(monkeypatch, tmp_path):
-    monkeypatch.setenv("DATABASE_INIT_MAX_ATTEMPTS", "2")
-    monkeypatch.setenv("DEV_MODE", "true")
-    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@postgres:5432/testdb")
-    monkeypatch.setenv("LOCAL_TEST_DB_PATH", str(tmp_path / "dev-fallback.db"))
-    monkeypatch.setattr(database_module.time, "sleep", lambda _seconds: None)
-    monkeypatch.setattr(
-        database_module,
-        "_switch_postgres_host_after_dns_error",
-        lambda _engine, _exc: False,
+def _seed_0025(conn):
+    migrations = database_module.schema_migrations_table
+    migrations.create(conn)
+    conn.execute(
+        migrations.insert(),
+        [{"version": name} for name, _ in database_module.MIGRATIONS if name[:4] <= "0025"],
     )
-    monkeypatch.setattr(database_module, "run_migrations", lambda _engine: None)
-
-    class _FakeConn:
-        dialect = sqlite.dialect()
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            return False
-
-        def execute(self, *_args, **_kwargs):
-            return None
-
-    class _FakeEngine:
-        def __init__(self, backend_name):
-            self.url = SimpleNamespace(get_backend_name=lambda: backend_name)
-
-        def begin(self):
-            return _FakeConn()
-
-    def _current_engine():
-        db_url = os.getenv("DATABASE_URL", "")
-        backend_name = "sqlite" if db_url.startswith("sqlite") else "postgresql"
-        return _FakeEngine(backend_name)
-
-    attempted_backends = []
-
-    def _fake_create_all(engine):
-        backend_name = engine.url.get_backend_name()
-        attempted_backends.append(backend_name)
-        if backend_name == "postgresql":
-            raise OperationalError("SELECT 1", {}, Exception("connection refused"))
-
-    reset_calls = []
-    monkeypatch.setattr(database_module, "get_engine", _current_engine)
-    monkeypatch.setattr(database_module.metadata, "create_all", _fake_create_all)
-    monkeypatch.setattr(database_module, "reset_engine", lambda: reset_calls.append(True))
-    monkeypatch.setattr(
-        database_module,
-        "inspect",
-        lambda _conn: SimpleNamespace(
-            get_columns=lambda _table: [{"name": "categories"}, {"name": "note"}],
-            get_table_names=lambda: [
-                functions.password_resets_table.name,
-                functions.supervisor_password_resets_table.name,
-                functions.admin_audit_log_table.name,
-            ],
+    database_module.user_pdfs_table.create(conn)
+    conn.exec_driver_sql("ALTER TABLE user_pdfs DROP COLUMN reminder_key")
+    conn.execute(
+        text(
+            "INSERT INTO user_pdfs (id, personnummer, filename, content) "
+            "VALUES (81, 'person', 'intyg.pdf', :content)"
         ),
+        {"content": b"intyg"},
     )
+
+
+@pytest.mark.parametrize("upgrade", [False, True], ids=["empty", "0025"])
+def test_parallel_postgres_initialization(empty_postgres, upgrade):
+    if upgrade:
+        with empty_postgres.begin() as conn:
+            _seed_0025(conn)
+
+    workers = 4
+    ready = Barrier(workers, timeout=20)
+
+    def synchronize(_conn):
+        ready.wait()
+
+    event.listen(empty_postgres, "begin", synchronize)
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            starts = [pool.submit(database_module.create_database) for _ in range(workers)]
+            for start in starts:
+                start.result(timeout=60)
+    finally:
+        event.remove(empty_postgres, "begin", synchronize)
+
+    with empty_postgres.begin() as conn:
+        versions = conn.scalars(select(database_module.schema_migrations_table.c.version))
+        assert sorted(versions) == [name for name, _ in database_module.MIGRATIONS]
+        assert conn.scalars(select(database_module.admin_write_guard_table.c.id)).all() == [1]
+        pdf = database_module.user_pdfs_table
+        if upgrade:
+            previous = conn.execute(select(pdf).where(pdf.c.id == 81)).one()
+            assert previous.content == b"intyg"
+            assert previous.reminder_key
+        result = conn.execute(
+            pdf.insert().values(personnummer="person", filename="nytt.pdf", content=b"nytt")
+        )
+        assert result.inserted_primary_key[0] == (82 if upgrade else 1)
+
+
+def test_postgres_upgrade_restores_reference_keys(empty_postgres):
+    tables = (
+        database_module.companies_table,
+        database_module.company_users_table,
+        database_module.pending_users_table,
+        database_module.supervisor_connections_table,
+        database_module.users_table,
+        database_module.user_pdfs_table,
+    )
+    with empty_postgres.begin() as conn:
+        _seed_0025(conn)
+        for table in tables:
+            table.create(conn, checkfirst=True)
+            conn.exec_driver_sql(f"ALTER TABLE {table.name} DROP CONSTRAINT {table.name}_pkey")
+
+    database_module.create_database()
+    database_module.create_database()
+
+    pdfs = database_module.user_pdfs_table
+    receipts = database_module.admin_upload_receipts_table
+    with empty_postgres.begin() as conn:
+        inspector = sqlalchemy_inspect(conn)
+        for table in tables:
+            assert inspector.get_pk_constraint(table.name)["constrained_columns"] == ["id"]
+        assert conn.execute(select(pdfs.c.id, pdfs.c.content)).one() == (81, b"intyg")
+        result = conn.execute(
+            pdfs.insert().values(personnummer="person", filename="nytt.pdf", content=b"nytt")
+        )
+        assert result.inserted_primary_key == (82,)
+        conn.execute(receipts.insert().values(upload_id="kvitto", digest="test", pdf_id=81))
+        conn.execute(pdfs.delete().where(pdfs.c.id == 81))
+        assert conn.execute(select(receipts.c.pdf_id)).scalar_one() is None
+
+
+def test_postgres_migrations_preserve_existing_composite_key(admin_postgres):
+    with admin_postgres.begin() as conn:
+        conn.exec_driver_sql("DROP TABLE admin_upload_receipts")
+        conn.exec_driver_sql(
+            "DELETE FROM schema_migrations WHERE version = '0028_admin_upload_receipts'"
+        )
+        conn.exec_driver_sql("ALTER TABLE user_pdfs DROP CONSTRAINT user_pdfs_pkey")
+        conn.exec_driver_sql("ALTER TABLE user_pdfs ADD PRIMARY KEY (personnummer, id)")
+        conn.exec_driver_sql("CREATE UNIQUE INDEX positive_ids ON user_pdfs (id) WHERE id > 0")
+
+    database_module.run_migrations(admin_postgres)
+    database_module.run_migrations(admin_postgres)
+
+    inspector = sqlalchemy_inspect(admin_postgres)
+    assert inspector.get_pk_constraint("user_pdfs")["constrained_columns"] == ["personnummer", "id"]
+    assert inspector.has_table("admin_upload_receipts")
+    assert len(inspector.get_unique_constraints("user_pdfs")) == 1
+
+
+def test_postgres_makes_unique_pdf_ids_non_nullable(empty_postgres):
+    with empty_postgres.begin() as conn:
+        _seed_0025(conn)
+        conn.exec_driver_sql(
+            "ALTER TABLE user_pdfs DROP CONSTRAINT user_pdfs_pkey, "
+            "ALTER COLUMN id DROP NOT NULL, ADD CONSTRAINT legacy_pdf_id UNIQUE (id)"
+        )
 
     database_module.create_database()
 
-    assert attempted_backends == ["postgresql", "postgresql", "sqlite"]
-    assert reset_calls == [True]
-    assert os.environ["DATABASE_URL"].startswith("sqlite:///")
-    assert "dev-fallback.db" in os.environ["DATABASE_URL"]
+    with empty_postgres.connect() as conn:
+        inspector = sqlalchemy_inspect(conn)
+        columns = {col["name"]: col for col in inspector.get_columns("user_pdfs")}
+        assert not columns["id"]["nullable"]
+        assert [key["name"] for key in inspector.get_unique_constraints("user_pdfs")] == [
+            "legacy_pdf_id"
+        ]
+        pdfs = database_module.user_pdfs_table
+        assert conn.execute(select(pdfs.c.id, pdfs.c.content)).one() == (81, b"intyg")
+
+
+@pytest.mark.parametrize("generator", ["missing", "owned", "identity"])
+def test_postgres_pdf_ids_survive_restarts(empty_postgres, generator):
+    with empty_postgres.begin() as conn:
+        _seed_0025(conn)
+        conn.exec_driver_sql("ALTER TABLE user_pdfs ALTER COLUMN id DROP DEFAULT")
+        if generator == "owned":
+            conn.exec_driver_sql('ALTER SEQUENCE user_pdfs_id_seq RENAME TO "Äldre Intyg"')
+        else:
+            conn.exec_driver_sql("DROP SEQUENCE user_pdfs_id_seq")
+        if generator == "identity":
+            conn.exec_driver_sql(
+                "ALTER TABLE user_pdfs ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY"
+            )
+        elif generator == "missing":
+            conn.exec_driver_sql("ALTER TABLE user_pdfs DROP CONSTRAINT user_pdfs_pkey")
+
+    pdfs = database_module.user_pdfs_table
+    for expected in (82, 83):
+        database_module.create_database()
+        with empty_postgres.begin() as conn:
+            result = conn.execute(
+                pdfs.insert().values(
+                    personnummer="person", filename=f"{expected}.pdf", content=b"ny"
+                )
+            )
+            assert result.inserted_primary_key == (expected,)
+            assert conn.scalar(select(pdfs.c.content).where(pdfs.c.id == 81)) == b"intyg"
+            if generator == "identity":
+                identity = conn.scalar(text(
+                    "SELECT identity_generation FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = 'user_pdfs' "
+                    "AND column_name = 'id'"
+                ))
+                assert identity == "ALWAYS"
+
+
+_LEGACY_CONSTRAINTS = "0039_postgres_legacy_constraints"
+
+
+def _rerun_legacy_constraints(conn):
+    migrations = database_module.schema_migrations_table
+    removed = conn.execute(migrations.delete().where(migrations.c.version == _LEGACY_CONSTRAINTS))
+    assert removed.rowcount == 1
+
+
+def test_postgres_restores_legacy_defaults_and_keys_without_rewriting_rows(admin_postgres):
+    with admin_postgres.begin() as conn:
+        _rerun_legacy_constraints(conn)
+        company = conn.exec_driver_sql(
+            "INSERT INTO companies (name, orgnr, invoice_reference) "
+            "VALUES ('Befintligt', '001', 'Referens') RETURNING *"
+        ).one()
+        pdf = conn.exec_driver_sql(
+            "INSERT INTO user_pdfs (personnummer, filename, content) "
+            "VALUES ('person', 'intyg.pdf', 'intyg') RETURNING *"
+        ).one()
+        conn.exec_driver_sql(
+            "ALTER TABLE companies ALTER COLUMN created_at DROP DEFAULT, "
+            "ALTER COLUMN updated_at DROP DEFAULT"
+        )
+        conn.exec_driver_sql("DROP INDEX ix_companies_orgnr")
+        conn.exec_driver_sql("CREATE UNIQUE INDEX partial_orgnr ON companies (orgnr) WHERE id < 0")
+        conn.exec_driver_sql(
+            "ALTER TABLE users ALTER COLUMN orgnr_normalized DROP DEFAULT, "
+            "DROP CONSTRAINT users_personnummer_key"
+        )
+        conn.exec_driver_sql("ALTER TABLE user_pdfs ALTER COLUMN uploaded_at DROP DEFAULT")
+        conn.exec_driver_sql(
+            "ALTER TABLE admin_audit_log DROP CONSTRAINT admin_audit_log_pkey, "
+            "ALTER COLUMN id DROP DEFAULT, ALTER COLUMN created_at DROP DEFAULT"
+        )
+        conn.exec_driver_sql(
+            "ALTER TABLE company_users DROP CONSTRAINT uq_company_users_email_role"
+        )
+
+    database_module.create_database()
+    database_module.create_database()
+
+    with admin_postgres.begin() as conn:
+        assert conn.exec_driver_sql("SELECT * FROM companies").one() == company
+        assert conn.exec_driver_sql("SELECT * FROM user_pdfs").one() == pdf
+        created_at, updated_at = conn.exec_driver_sql(
+            "INSERT INTO companies (name, orgnr) VALUES ('Nytt', '002') "
+            "ON CONFLICT (orgnr) DO NOTHING RETURNING created_at, updated_at"
+        ).one()
+        assert created_at is not None and updated_at is not None
+        assert conn.exec_driver_sql(
+            "INSERT INTO users (username, email, password, personnummer) "
+            "VALUES ('Test', 'test@example.test', 'syntetiskt', 'person') "
+            "ON CONFLICT (personnummer) DO NOTHING RETURNING orgnr_normalized"
+        ).scalar_one() == ""
+        assert conn.exec_driver_sql(
+            "INSERT INTO user_pdfs (personnummer, filename, content) "
+            "VALUES ('person', 'nytt.pdf', 'nytt') RETURNING uploaded_at"
+        ).scalar_one() is not None
+        assert conn.exec_driver_sql(
+            "INSERT INTO company_users (name, email, role) VALUES "
+            "('A', 'a@example.test', 'foretagskonto'), ('B', 'a@example.test', 'foretagskonto') "
+            "ON CONFLICT (email, role) DO NOTHING"
+        ).rowcount == 1
+        key = sqlalchemy_inspect(conn).get_pk_constraint("admin_audit_log")
+        assert key["constrained_columns"] == ["id"]
+        assert conn.exec_driver_sql(
+            "INSERT INTO admin_audit_log (admin, action, details) "
+            "VALUES ('Admin', 'Test', 'Kontroll') RETURNING id"
+        ).scalar_one() > 0
+
+
+def test_postgres_preserves_existing_legacy_defaults_and_unique_keys(admin_postgres):
+    with admin_postgres.begin() as conn:
+        _rerun_legacy_constraints(conn)
+        conn.exec_driver_sql(
+            "ALTER TABLE companies ALTER COLUMN created_at SET DEFAULT clock_timestamp()"
+        )
+        conn.exec_driver_sql("ALTER INDEX ix_companies_orgnr RENAME TO legacy_orgnr")
+
+    database_module.create_database()
+
+    inspector = sqlalchemy_inspect(admin_postgres)
+    defaults = {col["name"]: col["default"] for col in inspector.get_columns("companies")}
+    assert defaults["created_at"] == "clock_timestamp()"
+    assert [index["name"] for index in inspector.get_indexes("companies") if index["unique"]] == [
+        "legacy_orgnr"
+    ]
+
+
+def test_postgres_duplicate_orgnr_rolls_back_without_exposing_values(admin_postgres):
+    with admin_postgres.begin() as conn:
+        _rerun_legacy_constraints(conn)
+        conn.exec_driver_sql("DROP INDEX ix_companies_orgnr")
+        conn.exec_driver_sql(
+            "INSERT INTO companies (name, orgnr) VALUES "
+            "('Testbolag A', '1234567890'), ('Testbolag B', '1234567890')"
+        )
+        before = conn.exec_driver_sql("SELECT * FROM companies ORDER BY id").all()
+        conn.exec_driver_sql(
+            "ALTER TABLE companies ALTER COLUMN created_at DROP DEFAULT, "
+            "ALTER COLUMN id DROP DEFAULT"
+        )
+
+    with pytest.raises(RuntimeError, match="companies") as error:
+        database_module.create_database()
+
+    assert "1234567890" not in str(error.value)
+    assert "Testbolag" not in str(error.value)
+    with admin_postgres.connect() as conn:
+        assert conn.exec_driver_sql("SELECT * FROM companies ORDER BY id").all() == before
+        inspector = sqlalchemy_inspect(conn)
+        defaults = {col["name"]: col["default"] for col in inspector.get_columns("companies")}
+        assert defaults["id"] is None
+        assert defaults["created_at"] is None
+        versions = conn.scalars(select(database_module.schema_migrations_table.c.version))
+        assert _LEGACY_CONSTRAINTS not in versions
+
+
+@pytest.mark.parametrize(
+    ("startup", "last_value"),
+    [("create", 1), ("migrate", 1), ("migrate", 101), ("migrate", None)],
+)
+def test_postgres_migration_sequence_before_first_write(admin_postgres, startup, last_value):
+    migrations = database_module.schema_migrations_table
+    version = "0038_company_email_lookups"
+    with admin_postgres.begin() as conn:
+        conn.execute(migrations.delete().where(migrations.c.version == version))
+        conn.exec_driver_sql("DROP TABLE company_email_lookups")
+        previous = conn.execute(select(migrations).order_by(migrations.c.id)).all()
+        assert _LEGACY_CONSTRAINTS in {row.version for row in previous}
+        expected = max(previous[-1].id + 1, last_value or 1)
+        if last_value is None:
+            conn.exec_driver_sql("DROP SEQUENCE schema_migrations_id_seq CASCADE")
+        else:
+            conn.execute(
+                text("SELECT setval('schema_migrations_id_seq', :value, false)"),
+                {"value": last_value},
+            )
+
+    if startup == "create":
+        database_module.create_database()
+    else:
+        database_module.run_migrations(admin_postgres)
+
+    with admin_postgres.connect() as conn:
+        rows = conn.execute(select(migrations).order_by(migrations.c.id)).all()
+        assert rows[:-1] == previous
+        assert (rows[-1].id, rows[-1].version) == (expected, version)
+        assert sqlalchemy_inspect(conn).has_table("company_email_lookups")
+
+
+def test_postgres_migration_0017_resyncs_after_renumbering(empty_postgres):
+    migrations = database_module.schema_migrations_table
+    versions = [name for name, _ in database_module.MIGRATIONS]
+    with empty_postgres.begin() as conn:
+        migrations.create(conn)
+        conn.execute(
+            migrations.insert(),
+            [{"id": i, "version": name} for i, name in enumerate(versions[:16])],
+        )
+        conn.exec_driver_sql("SELECT setval('schema_migrations_id_seq', 15, true)")
+
+    database_module.create_database()
+
+    with empty_postgres.connect() as conn:
+        rows = conn.execute(select(migrations.c.id, migrations.c.version).order_by(migrations.c.id))
+        assert rows.all() == list(enumerate(versions, 1))
+
+
+def _seed_pending_activation(conn):
+    conn.exec_driver_sql(
+        "INSERT INTO pending_users (id, username, email, personnummer) "
+        "VALUES (27, 'Person', 'person@example.test', 'person')"
+    )
+    conn.exec_driver_sql(
+        "INSERT INTO internal_activations "
+        "(id, pending_user_id, state, attempts, expires_at, next_attempt_at, history_version) "
+        "VALUES ('historik', 27, 'koat', 2, now(), now(), 9)"
+    )
+
+
+_DROP_ACTIVATION_KEY = (
+    "ALTER TABLE internal_activations DROP CONSTRAINT internal_activations_pending_user_id_fkey"
+)
+_ACTIVATION_HISTORY = (
+    "SELECT pending_user_id, state, attempts, history_version FROM internal_activations"
+)
+
+
+@pytest.mark.parametrize("damage", ["cascade", "not_valid"])
+def test_postgres_repairs_pending_activation_key_on_current_schema(admin_postgres, damage):
+    with admin_postgres.begin() as conn:
+        _seed_pending_activation(conn)
+        if damage == "cascade":
+            conn.exec_driver_sql(
+                "ALTER TABLE pending_users DROP CONSTRAINT pending_users_pkey CASCADE"
+            )
+        else:
+            conn.exec_driver_sql(_DROP_ACTIVATION_KEY)
+            conn.exec_driver_sql(
+                "ALTER TABLE internal_activations ADD CONSTRAINT legacy_pending "
+                "FOREIGN KEY (pending_user_id) REFERENCES pending_users(id) "
+                "ON DELETE SET NULL NOT VALID"
+            )
+
+    database_module.create_database()
+    database_module.create_database()
+
+    with admin_postgres.begin() as conn:
+        validated = conn.exec_driver_sql(
+            "SELECT convalidated FROM pg_constraint WHERE contype = 'f' "
+            "AND conrelid = 'internal_activations'::regclass "
+            "AND confrelid = 'pending_users'::regclass"
+        ).scalar_one()
+        assert validated
+        assert conn.exec_driver_sql(_ACTIVATION_HISTORY).one() == (27, "koat", 2, 9)
+        conn.exec_driver_sql("DELETE FROM pending_users WHERE id = 27")
+        assert conn.exec_driver_sql(_ACTIVATION_HISTORY).one() == (None, "koat", 2, 9)
+
+
+@pytest.mark.parametrize("damage", ["orphan", "wrong_action"])
+def test_postgres_preserves_invalid_activation_history(admin_postgres, damage):
+    with admin_postgres.begin() as conn:
+        _seed_pending_activation(conn)
+        conn.exec_driver_sql(_DROP_ACTIVATION_KEY)
+        if damage == "orphan":
+            conn.exec_driver_sql("DELETE FROM pending_users WHERE id = 27")
+        else:
+            conn.exec_driver_sql(
+                "ALTER TABLE internal_activations ADD FOREIGN KEY (pending_user_id) "
+                "REFERENCES pending_users(id) ON DELETE CASCADE"
+            )
+        conn.exec_driver_sql("SELECT setval('schema_migrations_id_seq', 1, false)")
+        before = conn.exec_driver_sql("SELECT * FROM internal_activations").one()
+
+    with pytest.raises(RuntimeError, match="internal_activations"):
+        database_module.create_database()
+
+    with admin_postgres.connect() as conn:
+        assert conn.exec_driver_sql("SELECT * FROM internal_activations").one() == before
+        state = conn.exec_driver_sql("SELECT last_value, is_called FROM schema_migrations_id_seq")
+        assert state.one() == (1, False)
+
+
+@pytest.mark.parametrize(
+    ("invalid_id", "unique"), [(81, False), (None, False), (None, True)],
+    ids=["duplicate", "null", "nullable_unique"],
+)
+def test_postgres_upgrade_preserves_pdfs_with_invalid_ids(empty_postgres, invalid_id, unique):
+    with empty_postgres.begin() as conn:
+        _seed_0025(conn)
+        database_module.companies_table.create(conn)
+        conn.exec_driver_sql("ALTER TABLE companies DROP CONSTRAINT companies_pkey")
+        conn.exec_driver_sql("ALTER TABLE user_pdfs DROP CONSTRAINT user_pdfs_pkey")
+        conn.exec_driver_sql("ALTER TABLE user_pdfs ALTER COLUMN id DROP NOT NULL")
+        if unique:
+            conn.exec_driver_sql("ALTER TABLE user_pdfs ADD UNIQUE (id)")
+        conn.execute(
+            text(
+                "INSERT INTO user_pdfs (id, personnummer, filename, content) "
+                "VALUES (:id, 'annan', 'annat.pdf', :content)"
+            ),
+            {"id": invalid_id, "content": b"annat"},
+        )
+
+    with pytest.raises(RuntimeError, match=r"user_pdfs\.id"):
+        database_module.create_database()
+
+    pdfs = database_module.user_pdfs_table
+    with empty_postgres.connect() as conn:
+        rows = conn.execute(select(pdfs.c.id, pdfs.c.content).order_by(pdfs.c.filename))
+        assert rows.all() == [(invalid_id, b"annat"), (81, b"intyg")]
+        inspector = sqlalchemy_inspect(conn)
+        assert not inspector.has_table("admin_upload_receipts")
+        assert not inspector.get_pk_constraint("companies")["constrained_columns"]
+
+
+def test_failed_postgres_migration_rolls_back_initialization(empty_postgres, monkeypatch):
+    def fail(_conn):
+        raise RuntimeError("Avbruten migrering")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(database_module, "MIGRATIONS", [("test", fail)])
+        with pytest.raises(RuntimeError, match="Avbruten migrering"):
+            database_module.create_database()
+    assert sqlalchemy_inspect(empty_postgres).get_table_names() == []
+    database_module.create_database()
+    assert sqlalchemy_inspect(empty_postgres).has_table("user_pdfs")
+
+
+def test_debug_database_ignores_configured_postgres(monkeypatch, tmp_path):
+    database_url = "postgresql://user:pass@postgres:5432/testdb"
+    monkeypatch.setattr(database_module, "APP_ROOT", str(tmp_path))
+    monkeypatch.setenv("DEV_MODE", "true")
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    functions.reset_engine()
+    try:
+        engine = functions.get_engine()
+        assert database_module.is_debug_database(engine)
+        assert engine.url.get_backend_name() == "sqlite"
+        assert os.environ["DATABASE_URL"] == database_url
+    finally:
+        functions.reset_engine()
+
+
+def test_debug_database_and_cached_engine_are_isolated(monkeypatch, tmp_path):
+    monkeypatch.setattr(database_module, "APP_ROOT", str(tmp_path))
+    regular = tmp_path / "regular.sqlite3"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{regular}")
+    functions.reset_engine()
+    try:
+        ordinary_engine = functions.get_engine()
+        monkeypatch.setenv("DEV_MODE", "true")
+        functions.create_database()
+        debug_engine = functions.get_engine()
+        assert ordinary_engine is not debug_engine
+        assert database_module.is_debug_database(debug_engine)
+        assert not regular.exists()
+        monkeypatch.setenv("DEV_MODE", "false")
+        assert functions.get_engine().url == ordinary_engine.url
+        assert not database_module.is_debug_database(debug_engine)
+        monkeypatch.setenv("DATABASE_URL", str(debug_engine.url))
+        with pytest.raises(RuntimeError, match="Debugdatabasen"):
+            functions._build_engine()
+        monkeypatch.setenv("DEV_MODE", "true")
+        with pytest.raises(RuntimeError, match="Debugdatabasen"):
+            functions._build_engine()
+    finally:
+        functions.reset_engine()
 
 
 def test_create_database_does_not_fallback_to_sqlite_without_dev_mode(monkeypatch):
@@ -494,18 +935,17 @@ def test_create_database_does_not_fallback_to_sqlite_without_dev_mode(monkeypatc
         lambda _engine, _exc: False,
     )
 
+    attempts = []
+
     class _FakeEngine:
         url = SimpleNamespace(get_backend_name=lambda: "postgresql")
 
-    attempts = []
-
-    def _always_fail(_engine):
-        attempts.append(1)
-        raise OperationalError("SELECT 1", {}, Exception("connection refused"))
+        def begin(self):
+            attempts.append(1)
+            raise OperationalError("SELECT 1", {}, Exception("connection refused"))
 
     reset_calls = []
     monkeypatch.setattr(database_module, "get_engine", lambda: _FakeEngine())
-    monkeypatch.setattr(database_module.metadata, "create_all", _always_fail)
     monkeypatch.setattr(database_module, "reset_engine", lambda: reset_calls.append(True))
 
     with pytest.raises(OperationalError):
@@ -516,10 +956,8 @@ def test_create_database_does_not_fallback_to_sqlite_without_dev_mode(monkeypatc
     assert os.environ["DATABASE_URL"] == database_url
 
 
-def test_migration_0010_sqlite_adds_indexes_and_duplicate_protection():
-    engine = create_engine("sqlite:///:memory:", future=True)
-
-    with engine.begin() as conn:
+def test_migration_0010_sqlite_adds_indexes_and_duplicate_protection(sqlite_engine):
+    with sqlite_engine.begin() as conn:
         conn.execute(
             text(
                 """
@@ -639,7 +1077,7 @@ def test_migration_0010_sqlite_adds_indexes_and_duplicate_protection():
         )
         database_module._migration_0010_add_orgnr_to_users_and_org_requests(conn)
 
-    inspector = sqlalchemy_inspect(engine)
+    inspector = sqlalchemy_inspect(sqlite_engine)
     pending_columns = {
         column["name"]: column for column in inspector.get_columns("pending_users")
     }
@@ -654,7 +1092,7 @@ def test_migration_0010_sqlite_adds_indexes_and_duplicate_protection():
     assert any(index["column_names"] == ["orgnr_normalized"] for index in pending_indexes)
     assert any(index["column_names"] == ["orgnr_normalized"] for index in user_indexes)
 
-    with engine.begin() as conn:
+    with sqlite_engine.begin() as conn:
         pending_row = conn.execute(text("SELECT orgnr_normalized FROM pending_users")).first()
         user_row = conn.execute(text("SELECT orgnr_normalized FROM users")).first()
         supervisor_rows = conn.execute(
@@ -787,10 +1225,8 @@ def test_migration_0010_postgres_adds_missing_constraints_and_indexes(monkeypatc
     ) in executed_sql_texts
 
 
-def test_migration_0020_sqlite_restores_orgnr_defaults():
-    engine = create_engine("sqlite:///:memory:", future=True)
-
-    with engine.begin() as conn:
+def test_migration_0020_sqlite_restores_orgnr_defaults(sqlite_engine):
+    with sqlite_engine.begin() as conn:
         conn.execute(
             text(
                 """
@@ -1034,8 +1470,7 @@ def test_migration_0022_postgres_repairs_supervisor_connection_created_at(
     ) in executed_sql_texts
 
 
-def test_migration_0023_consolidates_legacy_course_categories_idempotently():
-    engine = create_engine("sqlite:///:memory:", future=True)
+def test_migration_0023_consolidates_legacy_course_categories_idempotently(sqlite_engine):
 
     source_categories = [
         "heta-arbeten",
@@ -1064,7 +1499,7 @@ def test_migration_0023_consolidates_legacy_course_categories_idempotently():
         "arbetsmiljo-sakerhet",
     ]
 
-    with engine.begin() as conn:
+    with sqlite_engine.begin() as conn:
         conn.execute(
             text(
                 "CREATE TABLE user_pdfs ("
@@ -1097,21 +1532,19 @@ def test_migration_0023_consolidates_legacy_course_categories_idempotently():
     assert second_result == expected_categories
 
 
-def test_migration_0023_is_registered_and_handles_missing_storage():
+def test_migration_0023_is_registered_and_handles_missing_storage(sqlite_engine):
     migration_fn = dict(database_module.MIGRATIONS)["0023_migrate_legacy_course_categories"]
     assert migration_fn is database_module._migration_0023_migrate_legacy_course_categories
 
-    engine = create_engine("sqlite:///:memory:", future=True)
-    with engine.begin() as conn:
+    with sqlite_engine.begin() as conn:
         database_module._migration_0023_migrate_legacy_course_categories(conn)
         conn.execute(text("CREATE TABLE user_pdfs (id INTEGER PRIMARY KEY)"))
         database_module._migration_0023_migrate_legacy_course_categories(conn)
 
 
-def test_migration_0024_marks_existing_pdf_filenames_as_legacy():
+def test_migration_0024_marks_existing_pdf_filenames_as_legacy(sqlite_engine):
     migration_fn = dict(database_module.MIGRATIONS)["0024_mark_original_pdf_filenames"]
-    engine = create_engine("sqlite:///:memory:", future=True)
-    with engine.begin() as conn:
+    with sqlite_engine.begin() as conn:
         migration_fn(conn)
         conn.execute(text("CREATE TABLE user_pdfs (id INTEGER PRIMARY KEY, filename TEXT)"))
         conn.execute(text("INSERT INTO user_pdfs (filename) VALUES ('1717171717_intyg.pdf')"))
@@ -1189,10 +1622,8 @@ def test_migration_0014_postgres_repairs_org_request_defaults(monkeypatch):
     ) in executed_sql_texts
 
 
-def test_migration_0011_keeps_existing_certificates_non_expiring():
-    engine = create_engine("sqlite:///:memory:", future=True)
-
-    with engine.begin() as conn:
+def test_migration_0011_keeps_existing_certificates_non_expiring(sqlite_engine):
+    with sqlite_engine.begin() as conn:
         conn.execute(
             text(
                 """
@@ -1224,10 +1655,8 @@ def test_migration_0011_keeps_existing_certificates_non_expiring():
     assert row.expires_on is None
 
 
-def test_migration_0012_keeps_existing_certificates_without_reminder_marker():
-    engine = create_engine("sqlite:///:memory:", future=True)
-
-    with engine.begin() as conn:
+def test_migration_0012_keeps_existing_certificates_without_reminder_marker(sqlite_engine):
+    with sqlite_engine.begin() as conn:
         conn.execute(
             text(
                 """
@@ -1273,10 +1702,8 @@ def test_migration_0012_keeps_existing_certificates_without_reminder_marker():
     assert row.last_expiry_reminder_month is None
 
 
-def test_migration_0013_keeps_existing_certificates_without_sent_timestamp():
-    engine = create_engine("sqlite:///:memory:", future=True)
-
-    with engine.begin() as conn:
+def test_migration_0013_keeps_existing_certificates_without_sent_timestamp(sqlite_engine):
+    with sqlite_engine.begin() as conn:
         conn.execute(
             text(
                 """
@@ -1356,10 +1783,8 @@ def test_migration_0013_uses_postgres_timestamp_with_time_zone(monkeypatch):
     ) in executed_sql_texts
 
 
-def test_migration_0015_backfills_sqlite_uploaded_at():
-    engine = create_engine("sqlite:///:memory:", future=True)
-
-    with engine.begin() as conn:
+def test_migration_0015_backfills_sqlite_uploaded_at(sqlite_engine):
+    with sqlite_engine.begin() as conn:
         conn.execute(
             text(
                 """
