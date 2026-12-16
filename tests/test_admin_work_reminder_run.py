@@ -4,7 +4,7 @@ from functools import partial
 from pathlib import Path
 
 import pytest
-from sqlalchemy import MetaData, Table, delete, inspect, select, update
+from sqlalchemy import MetaData, Table, delete, event, inspect, select, update
 
 from admin_test_helpers import FormInputs, sign_in_admin
 from app import app
@@ -279,6 +279,56 @@ def _insert_portal_login(conn, company_id, reference, *, pending=False):
     table = pending_supervisors_table if pending else supervisors_table
     fields = {} if pending else {"password": "test"}
     conn.execute(table.insert().values(email=reference, name="Testkontakt", **fields))
+
+
+def test_preview_batches_direct_portal_links_without_granting_pending_access(
+    empty_db, configured_reminders,
+):
+    pdf_id = _insert_certificate(empty_db)
+    person = hash_value("9001011234")
+    with empty_db.begin() as conn:
+        conn.execute(update(users_table).values(personnummer=person))
+        conn.execute(update(user_pdfs_table).values(personnummer=person))
+
+    def add_company(orgnr):
+        email = f"foretag{orgnr}@example.com"
+        with empty_db.begin() as conn:
+            company_id = conn.scalar(companies_table.insert().values(
+                name="Testbolaget", orgnr=orgnr,
+            ).returning(companies_table.c.id))
+            _insert_portal_login(conn, company_id, email)
+            conn.execute(supervisor_connections_table.insert().values(
+                supervisor_email=email, user_personnummer=person,
+            ))
+
+    def measure():
+        statements = []
+
+        def capture(_conn, _cursor, statement, *_args):
+            statements.append(statement)
+
+        event.listen(empty_db, "before_cursor_execute", capture)
+        try:
+            preview = _preview()
+        finally:
+            event.remove(empty_db, "before_cursor_execute", capture)
+        return len(statements), [
+            item.id for row in preview.recipients if row.recipient_type == "supervisor"
+            for item in row.certificates
+        ]
+
+    add_company("5569668337")
+    count, certificates = measure()
+    assert certificates == [pdf_id]
+    add_company("5560160680")
+    add_company("5560125790")
+    assert measure() == (count, [pdf_id] * 3)
+    with empty_db.begin() as conn:
+        conn.execute(pending_users_table.insert().values(
+            username="Annan person", email="annan@example.com", personnummer=person,
+        ))
+    assert measure()[1] == []
+    assert not configured_reminders
 
 
 @pytest.mark.parametrize("manual", [False, True], ids=["scheduled", "manual"])

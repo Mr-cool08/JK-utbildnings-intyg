@@ -917,6 +917,13 @@ def list_supervisor_connections(
         ]
 
 
+def supervisor_link_has_active_person() -> ColumnElement[bool]:
+    person = supervisor_connections_table.c.user_personnummer
+    active = select(users_table.c.id).where(users_table.c.personnummer == person)
+    pending = select(pending_users_table.c.id).where(pending_users_table.c.personnummer == person)
+    return and_(active.exists(), ~pending.exists())
+
+
 def supervisor_people_with_access(
     supervisor_email_hash: str, identities: Sequence[str], orgnr: str | None = None,
 ) -> set[str]:
@@ -941,11 +948,7 @@ def supervisor_people_with_access(
         )
         # None används av äldre interna anrop. Portalen skickar även en tom sessionsbindning.
         if orgnr is not None:
-            active = select(users_table.c.id).where(users_table.c.personnummer == links.user_personnummer)
-            pending = select(pending_users_table.c.id).where(
-                pending_users_table.c.personnummer == links.user_personnummer,
-            )
-            query = query.where(active.exists(), ~pending.exists())
+            query = query.where(supervisor_link_has_active_person())
         return set(conn.scalars(query))
 
 

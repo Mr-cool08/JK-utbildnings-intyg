@@ -729,6 +729,23 @@ def test_private_portal_can_reject_requests_without_verified_company(empty_db, l
         assert conn.execute(pending).first() is None
         assert conn.execute(linked).first() is None
 
+    # En ny förfrågan från samma avsändare får inte avböjas av ett gammalt formulär.
+    with empty_db.begin() as conn:
+        replacement_id = conn.execute(
+            requests.insert().values(supervisor_email=reference, user_personnummer=identity)
+        ).inserted_primary_key[0]
+        replacement = select(requests).where(requests.c.id == replacement_id)
+        new_row = conn.execute(replacement).one()
+    legacy_path = f"/dashboard/kopplingsforfragan/{reference}/avsla"
+    private.post(legacy_path, data={"csrf_token": _csrf_token(private)})
+    with empty_db.connect() as conn:
+        assert conn.execute(replacement).one() == new_row
+    current_path = f"/dashboard/kopplingsforfragan/id/{replacement_id}/avsla"
+    private.post(current_path, data=_dashboard_form(private, current_path))
+    with empty_db.connect() as conn:
+        assert conn.execute(replacement).first() is None
+        assert conn.execute(linked).first() is None
+
 
 @pytest.mark.parametrize("change_orgnr", (False, True), ids=("new-credential", "new-orgnr"))
 def test_private_portal_requires_fresh_approval_after_company_ids_are_reused(empty_db, change_orgnr):

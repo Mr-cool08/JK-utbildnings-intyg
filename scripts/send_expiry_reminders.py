@@ -19,7 +19,7 @@ from course_categories import labels_for_slugs
 from functions import company_users_table, companies_table, supervisor_connections_table
 from functions import create_database, get_engine, user_pdfs_table, users_table
 from functions.emails import service as email_service
-from functions.hashing import _is_valid_hash, email_lookup_values
+from functions.hashing import _is_valid_hash, email_lookup_values, validate_orgnr
 from functions.logging import bootstrap_logging, mask_email, mask_email_reference
 from functions.reminder_tracking import (
     MAX_DELIVERY_ATTEMPTS,
@@ -35,6 +35,7 @@ from functions.supervisors import (
     company_credential_rows,
     company_email_reference_matches,
     get_company_portal_logins,
+    supervisor_link_has_active_person,
     supervisor_people_with_access,
 )
 
@@ -790,6 +791,7 @@ def _fetch_connection_rows(personnummer_hashes: set[str]) -> list:
     query = select(
         supervisor_connections_table.c.supervisor_email,
         supervisor_connections_table.c.user_personnummer,
+        supervisor_link_has_active_person().label("active_person"),
     ).where(supervisor_connections_table.c.user_personnummer.in_(tuple(personnummer_hashes)))
     with get_engine().connect() as conn:
         return list(conn.execute(query))
@@ -954,6 +956,7 @@ def _portal_owners(
     company_rows: list,
     recipients: dict[str, CompanyReminderRecipient | None],
     owners_by_supervisor: dict[str, set[str]],
+    direct_owners: dict[str, set[str]] | None,
 ) -> dict[int, set[str]]:
     # Kontrollera varje inloggning en gång per urval, även vid omkontrollen före utskick.
     if not company_rows:
@@ -990,6 +993,19 @@ def _portal_owners(
                 allowed[login_id] = set()
         elif portal.login_id != login_id or not row.company_orgnr:
             allowed[login_id] = set()
+        elif (
+            direct_owners is not None
+            and portal.email_reference == portal.email == row.email
+            and "@" in row.email
+            and owners[login_id] <= owners_by_supervisor.get(row.email, set())
+        ):
+            # _fetch_company_rows har redan uteslutit dubbla ägare av adress och hash.
+            # Använd bara exakta kopplingar till portalens aktiva inloggning här.
+            try:
+                canonical = validate_orgnr(row.company_orgnr) == row.company_orgnr
+            except ValueError:
+                canonical = False
+            allowed[login_id] = direct_owners.get(row.email, set()) if canonical else set()
         else:
             allowed[login_id] = supervisor_people_with_access(
                 portal.email_reference, tuple(owners[login_id]), row.company_orgnr,
@@ -1076,10 +1092,13 @@ def _build_reminder_selection(
 
     connections_by_owner: dict[str, set[str]] = defaultdict(set)
     owners_by_supervisor: dict[str, set[str]] = defaultdict(set)
+    direct_owners: dict[str, set[str]] = defaultdict(set)
     if recheck is None or recheck.recipient_type == "supervisor":
         for row in _fetch_connection_rows(set(expiring_rows_by_owner)):
             connections_by_owner[row.user_personnummer].add(row.supervisor_email)
             owners_by_supervisor[row.supervisor_email].add(row.user_personnummer)
+            if recheck is None and row.active_person and _is_valid_hash(row.user_personnummer):
+                direct_owners[row.supervisor_email].add(row.user_personnummer)
 
     supervisor_references = set(owners_by_supervisor)
     company_rows = _fetch_company_rows(supervisor_references, recheck=recheck)
@@ -1091,7 +1110,11 @@ def _build_reminder_selection(
         reference: _resolve_company_recipient(reference, indexed_company_rows)
         for reference in supervisor_references
     }
-    portal_owners = _portal_owners(company_rows, company_recipients, owners_by_supervisor)
+    # Vid omkontroll och vid äldre alias görs alltid den fullständiga portalprövningen.
+    portal_owners = _portal_owners(
+        company_rows, company_recipients, owners_by_supervisor,
+        direct_owners if recheck is None else None,
+    )
     references_by_owner = {
         owner: _owner_company_references(references, company_recipients)
         for owner, references in connections_by_owner.items()

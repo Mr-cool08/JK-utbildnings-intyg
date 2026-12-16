@@ -11,7 +11,7 @@ from sqlalchemy import insert, select, update
 from admin_test_helpers import sign_in_admin
 from app import app
 from admin_test_helpers import activate_private_test_account
-from functions import applications, database, outbound_mail, users
+from functions import applications, database, outbound_mail
 from functions.hashing import hash_value
 from functions.internal_activation import (
     internal_activations_table,

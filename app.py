@@ -2445,26 +2445,21 @@ def _handle_user_link_request_action(selection: int | str, *, approve: bool):
     current = _resolve_private_session()
     if current is None:
         return redirect("/login")
-    by_id = isinstance(selection, int)
-    if not validate_csrf_token(allow_if_absent=not by_id):
+    # Äldre adresslänkar kan inte skilja en ersättningsförfrågan från den ursprungliga.
+    if not isinstance(selection, int) or not validate_csrf_token():
         flash(CSRF_EXPIRED_MESSAGE, "error")
         return redirect("/dashboard")
     personnummer_hash = current[0]
     if approve:
-        if not isinstance(selection, int):
-            flash(CSRF_EXPIRED_MESSAGE, "error")
-            return redirect("/dashboard")
         verify_approval = _company_link_approval_verifier(personnummer_hash, selection)
         success = verify_approval is not None and functions.user_accept_link_request(
             personnummer_hash, selection, verify_approval=verify_approval,
         )
-    elif isinstance(selection, int):
+    else:
         verify = _company_link_selection_verifier(personnummer_hash, "request", selection)
         success = verify is not None and functions.user_reject_link_request(
             personnummer_hash, selection, verify_selection=verify,
         )
-    else:
-        success = functions.user_reject_link_request(personnummer_hash, selection)
     if success:
         flash("Kopplingen är nu aktiv." if approve else "Kopplingsförfrågan har avböjts.", "success")
     else:
