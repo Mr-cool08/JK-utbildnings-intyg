@@ -335,12 +335,17 @@ def _admin_delete_user_account_by_hash(
         elif pending_row and pending_row.username:
             username = pending_row.username
 
-        summary: dict[str, int] = {}
+        summary: dict[str, int] = {"company_link_proposals": 0}
         if user_row:
             account_email_changes.cancel(conn, kind="active", account_id=user_row.id)
-            conn.execute(delete(admin_company_link_proposals_table).where(
-                admin_company_link_proposals_table.c.person_id == user_row.id,
-            ))
+            summary["company_link_proposals"] = (
+                conn.execute(
+                    delete(admin_company_link_proposals_table).where(
+                        admin_company_link_proposals_table.c.person_id == user_row.id
+                    )
+                ).rowcount
+                or 0
+            )
         if pending_row:
             account_email_changes.cancel(conn, kind="pending", account_id=pending_row.id)
         summary["pdfs"] = (

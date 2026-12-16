@@ -609,6 +609,7 @@ def test_chosen_deletion_notice_uses_the_stored_address_after_commit(
         status, person, version=preview["deletion_version"], admin=15, notify=notify
     )
     assert result.notice_status == ("accepted" if notify else "not_requested")
+    assert result.summary["company_link_proposals"] == 0
     expected = [(EMAIL, "Ditt konto har raderats")] if notify else []
     assert [row[:2] for row in in_flight] == expected
     assert people.person_detail(status, person) is None

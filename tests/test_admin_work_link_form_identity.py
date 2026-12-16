@@ -21,6 +21,7 @@ from functions.database import (
 )
 from functions.outbound_mail import mail_deliveries_table
 from functions.supervisors import supervisor_has_access
+from services import admin_work_people
 from services.admin_work_companies import link_history
 
 
@@ -300,6 +301,22 @@ def test_proposal_paging_keeps_private_and_admin_views_scoped(request, db_fixtur
     _post_fields(filtered, action="withdraw_proposal", proposal_id=str(oldest_id))
     assert "Annan testperson " not in filtered.get_data(as_text=True)
     assert "Äldre kopplingsförslag" not in filtered.get_data(as_text=True)
+
+
+@pytest.mark.parametrize("db_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgresql"])
+def test_deletion_counts_all_and_only_the_selected_persons_proposals(request, db_fixture):
+    engine = request.getfixturevalue(db_fixture)
+    _create_company_page(engine)
+    person_id, _ = _seed_proposal_pages(engine)
+    preview = admin_work_people.person_detail("active", person_id)
+    summary = admin_work_people.delete_person(
+        "active", person_id, version=preview["deletion_version"], admin=1,
+    )
+    assert summary["company_link_proposals"] == 51
+    with engine.connect() as conn:
+        remaining = conn.scalars(select(admin_company_link_proposals_table.c.person_id)).all()
+    assert len(remaining) == 50
+    assert person_id not in remaining
 
 
 def test_stale_grant_does_not_follow_reused_highest_private_account_id(
