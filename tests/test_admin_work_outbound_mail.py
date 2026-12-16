@@ -6,7 +6,7 @@ from smtplib import SMTPServerDisconnected
 from threading import Event, local
 
 import pytest
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, event, func, select, update
 
 from sqlalchemy.exc import OperationalError
 
@@ -25,6 +25,7 @@ from functions.database import (
     users_table,
 )
 from functions.emails import service as email_service
+from functions.internal_activation import queue_activation
 from functions.users import admin_update_user_account_by_hash
 from functions.hashing import hash_value
 from services import admin_work_companies
@@ -868,6 +869,50 @@ def test_admin_organization_link_mail_requires_the_matching_approval_event(empty
     assert new_preview["retryable"] is False
     assert new_preview["attempts"] == 1
     assert calls == [("test@example.test", "Testföretaget")]
+
+
+@pytest.mark.parametrize("db_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgresql"])
+def test_history_batches_account_and_application_queries(request, db_fixture):
+    db = request.getfixturevalue(db_fixture)
+    _private_reset(db)
+    with db.begin() as conn:
+        for index in range(10):
+            address = f"kund{index}@example.test"
+            account_id = conn.scalar(pending_users_table.insert().values(
+                username="Kund", personnummer=hash_value(str(index)), email=address,
+            ).returning(pending_users_table.c.id))
+            outbound_mail.queue_account_mail(
+                conn, "private_activation", account_id, request_key=f"test-{index}",
+            )
+            if index == 0:
+                queue_activation(conn, account_id)
+            elif index == 1:
+                conn.execute(delete(pending_users_table).where(pending_users_table.c.id == account_id))
+            application_id = conn.scalar(application_requests_table.insert().values(
+                account_type="foretagskonto", name="Kontakt", email=address,
+                orgnr_normalized=f"556000000{index}", company_name="Testföretaget",
+            ).returning(application_requests_table.c.id))
+            outbound_mail.queue_application_received_mail(conn, application_id)
+
+    queries = []
+
+    def record_query(_conn, _cursor, statement, *_args):
+        queries.append(statement)
+
+    event.listen(db, "before_cursor_execute", record_query)
+    try:
+        rows, total = outbound_mail.list_mail_history()
+    finally:
+        event.remove(db, "before_cursor_execute", record_query)
+
+    # Antal, sida, ansökningar och de två berörda kontotabellerna.
+    assert len(queries) <= 5
+    assert total == len(rows) == 21
+    assert sum(row["status"] == "obsolete" for row in rows) == 2
+    for row in rows:
+        current = _selected(row["id"])
+        for field in ("recipient", "status", "retryable", "error"):
+            assert row[field] == current[field]
 
 
 def test_abandoned_running_mail_is_reported_as_uncertain(empty_db):

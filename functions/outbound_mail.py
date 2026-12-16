@@ -41,7 +41,9 @@ from functions.emails import service as email_service
 from functions.hashing import (
     email_lookup_values, hash_value, normalize_email_reference,
 )
-from functions.internal_activation import has_internal_activation, sign_private_activation
+from functions.internal_activation import (
+    has_internal_activation, internal_activations_table, sign_private_activation,
+)
 from functions.organization_links import organization_supervisor_portal
 from functions.password_resets import create_account_reset_token
 from functions.supervisors import get_company_portal_logins, pending_supervisor_activation_token
@@ -459,16 +461,56 @@ def _validate_approved_link(conn: Connection, request: Row, company: Row | None)
         raise UnavailableTarget("object_changed")
 
 
-def _resolve_target(conn: Connection, row: Row) -> Target:
+def _application_query() -> Select:
+    app = application_requests_table.c
+    return select(
+        app.id, app.email, app.status, app.account_type, app.company_name,
+        app.decision_reason, app.orgnr_normalized,
+    )
+
+
+@dataclass(frozen=True)
+class _HistoryTargets:
+    applications: dict[int, Row]
+    accounts: dict[tuple[Table, int], Row]
+
+
+def _history_targets(conn: Connection, rows: Sequence[Row]) -> _HistoryTargets:
+    # Läs bara underlaget för aktuell sida. Återförsök och leverans läser alltid på nytt.
+    application_ids = {row.object_id for row in rows if row.kind.startswith("application_")}
+    applications = {}
+    if application_ids:
+        query = _application_query().where(application_requests_table.c.id.in_(application_ids))
+        applications = {app.id: app for app in conn.execute(query)}
+    account_ids: dict[Table, set[int]] = {}
+    for row in rows:
+        table = ACCOUNT_KINDS.get(row.kind)
+        if table is not None and row.account_id is not None:
+            account_ids.setdefault(table, set()).add(row.account_id)
+    accounts = {}
+    for table, ids in account_ids.items():
+        query = _account_query(table).where(table.c.id.in_(ids))
+        if table is pending_users_table:
+            # Interna aktiveringsjobb hanteras uteslutande i den separata kön.
+            internal = internal_activations_table.c
+            internal_job = select(internal.id).where(internal.pending_user_id == table.c.id)
+            query = query.where(~internal_job.exists())
+        for account in conn.execute(query):
+            accounts[table, account.id] = account
+    return _HistoryTargets(applications, accounts)
+
+
+def _resolve_target(
+    conn: Connection, row: Row, *, history: _HistoryTargets | None = None,
+) -> Target:
     application = None
     if row.kind.startswith("application_"):
-        app = application_requests_table.c
-        application = conn.execute(
-            select(
-                app.id, app.email, app.status, app.account_type, app.company_name,
-                app.decision_reason, app.orgnr_normalized,
-            ).where(app.id == row.object_id)
-        ).one_or_none()
+        if history is None:
+            application = conn.execute(
+                _application_query().where(application_requests_table.c.id == row.object_id)
+            ).one_or_none()
+        else:
+            application = history.applications.get(row.object_id)
         if application is None:
             raise UnavailableTarget("object_changed")
         if row.kind == "application_received":
@@ -534,11 +576,14 @@ def _resolve_target(conn: Connection, row: Row) -> Target:
     table = ACCOUNT_KINDS.get(row.kind)
     if table is None:
         raise UnavailableTarget("object_changed")
-    account = conn.execute(_account_query(table).where(table.c.id == row.account_id)).one_or_none()
+    if history is None:
+        account = conn.execute(_account_query(table).where(table.c.id == row.account_id)).one_or_none()
+    else:
+        account = history.accounts.get((table, row.account_id))
     if account is None or _binding(account, table) != row.account_binding:
         raise UnavailableTarget("object_changed")
     identity = account.personnummer if table is pending_users_table else None
-    if identity and has_internal_activation(conn, identity):
+    if history is None and identity and has_internal_activation(conn, identity):
         raise UnavailableTarget("object_changed")
     email = _resolve_account_email(
         account.email, application.email if application is not None else None
@@ -836,12 +881,13 @@ def _history_item(
     row: Row,
     *,
     confirmation_key: bytes | None = None,
+    history: _HistoryTargets | None = None,
 ) -> dict[str, Any]:
     outcome = _stored_result(row, datetime.now(timezone.utc))
     recipient = None
     version = None
     try:
-        target = _resolve_target(conn, row)
+        target = _resolve_target(conn, row, history=history)
         recipient = mask_recipient(target.email)
         if confirmation_key:
             version = _recipient_version(target, confirmation_key)
@@ -903,8 +949,9 @@ def person_mail_history(
         )
         .order_by(delivery.id.desc())
         .limit(PAGE_SIZE)
-    )
-    return [_history_item(conn, row) for row in rows]
+    ).all()
+    history = _history_targets(conn, rows)
+    return [_history_item(conn, row, history=history) for row in rows]
 
 
 def list_mail_history(
@@ -933,8 +980,9 @@ def list_mail_history(
             query.order_by(delivery.id.desc())
             .offset((max(page, 1) - 1) * PAGE_SIZE)
             .limit(PAGE_SIZE)
-        )
-        return [_history_item(conn, row) for row in rows], total
+        ).all()
+        history = _history_targets(conn, rows)
+        return [_history_item(conn, row, history=history) for row in rows], total
 
 
 def mail_retry_candidates(ids: Sequence[int], *, confirmation_key: bytes) -> list[dict[str, Any]]:

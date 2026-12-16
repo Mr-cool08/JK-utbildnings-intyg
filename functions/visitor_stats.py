@@ -89,7 +89,8 @@ def _save_statistics(day: date, *, accounts: set[str] | None = None) -> bool:
             return batch.saved
         with _waiting_lock:
             del _waiting[key]
-        # Alla i gruppen kan försöka igen om transaktionen misslyckas.
+        # Vid fel får ingen dagsmarkering. Nästa sidvisning kan då räknas.
+        # En väntare får inte räkna om gruppen när andra redan lämnat den.
         batch.saved = False
         with engine.begin() as conn:
             _write_batch(conn, day, batch)

@@ -70,6 +70,7 @@ def test_render_retains_dev_mode_without_flask_debug(monkeypatch, debug_db):
     monkeypatch.setenv("RENDER", "true")
     monkeypatch.setenv("LOG_LEVEL", "ERROR")
     root = logging.getLogger()
+    original_level = root.level
     try:
         flask_app = app.create_app()
         assert flask_app.config["SESSION_COOKIE_SECURE"] is True
@@ -79,7 +80,7 @@ def test_render_retains_dev_mode_without_flask_debug(monkeypatch, debug_db):
         assert root.getEffectiveLevel() == logging.DEBUG
         assert flask_app.jinja_env.globals["debug_logins"]
     finally:
-        root.setLevel(logging.INFO)
+        root.setLevel(original_level)
 
 
 @pytest.mark.parametrize("backend", ["postgresql", "sqlite"])
