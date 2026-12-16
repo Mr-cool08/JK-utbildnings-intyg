@@ -426,7 +426,7 @@ def reminders_run():
             "körde utgångspåminnelser",
             "Administratören bekräftade påminnelseurvalet.",
             object_type="utgångspåminnelse",
-            result="delvis_sparad" if result.had_failures else "sparad",
+            result="delvis_sparad" if result.partial else "sparad",
         )
     except SQLAlchemyError as exc:
         logger.warning("Manuell påminnelsekörning kunde inte loggas (%s).", type(exc).__name__)

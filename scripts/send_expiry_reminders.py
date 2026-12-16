@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 import hmac
 import json
 import os
+from time import monotonic
 from typing import TypedDict
 
 from sqlalchemy import or_, select, update
@@ -1448,8 +1449,13 @@ def _execute_reminder_selection(
     *,
     run_id: int,
     now: datetime,
+    started: float,
     manual: bool,
 ) -> ReminderJobResult:
+    # Urvalet har en fast tidpunkt. Spärren för varje utskick räknas från dess utfall.
+    def delivery_time() -> datetime:
+        return now + timedelta(seconds=monotonic() - started)
+
     period = _current_reminder_month(selection.today)
     guard_since = (
         now - timedelta(minutes=selection.duplicate_guard_minutes)
@@ -1488,15 +1494,15 @@ def _execute_reminder_selection(
             for item in certificates
         }
         if not claim_deliveries(
-            period, expected_certificates, recipient.recipient_type, recipient.recipient_id, run_id, now,
-            guard_since=guard_since,
+            period, expected_certificates, recipient.recipient_type, recipient.recipient_id,
+            run_id, delivery_time(), guard_since=guard_since,
         ):
             skipped_concurrent += 1
             continue
         if not _recipient_is_current(recipient, certificates, selection, now=now):
             skipped_changed += 1
             error_codes.add("urval_andrat")
-            finish_deliveries(run_id, status="released", now=now)
+            finish_deliveries(run_id, status="released", now=delivery_time())
             continue
 
         try:
@@ -1527,7 +1533,7 @@ def _execute_reminder_selection(
                 suppressed += 1
                 error_codes.add("utskick_avstangda")
 
-        finish_deliveries(run_id, status=status, now=now)
+        finish_deliveries(run_id, status=status, now=delivery_time())
 
     # Reload claims because another process can complete other recipients of
     # these same certificates while our run is active.
@@ -1542,7 +1548,7 @@ def _execute_reminder_selection(
         if recipient.state(item.key, final_states) != "accepted"
     }
     updated = _update_last_reminder_month(
-        [key for key in keys if key not in incomplete_keys], period, now,
+        [key for key in keys if key not in incomplete_keys], period, delivery_time(),
     )
     if not manual:
         _send_admin_issue_report(
@@ -1577,6 +1583,7 @@ def run_expiry_reminder_job(
         logger.info("Utgångspåminnelser är avstängda. Avslutar utan utskick.")
         return ReminderJobResult(0, 0, 0, 0, 0, 0, 0, 0)
 
+    started = monotonic()
     now = now or datetime.now(timezone.utc)
     run_id = None if manual else start_expiry_reminder_run(now, manual=False, actor_id=None)
     error_code = "ogiltig_konfiguration"
@@ -1602,7 +1609,9 @@ def run_expiry_reminder_job(
             ):
                 raise ReminderSelectionChanged("Urvalet har ändrats. Förhandsgranska det igen.")
             run_id = start_expiry_reminder_run(now, manual=True, actor_id=actor_id)
-        result = _execute_reminder_selection(selection, run_id=run_id, now=now, manual=manual)
+        result = _execute_reminder_selection(
+            selection, run_id=run_id, now=now, started=started, manual=manual,
+        )
     except Exception:
         if run_id is not None:
             finish_expiry_reminder_run(run_id, status="failed", result={"error_codes": [error_code]})

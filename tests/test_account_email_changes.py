@@ -85,7 +85,11 @@ def test_private_reset_expires_while_waiting_for_lock(request, db_fixture, passw
     db = request.getfixturevalue(db_fixture)
     _account(db, password=password)
     token = create_password_reset_token(_NUMBER, _OLD)
-    issued = resets.get_password_reset(token)["created_at"].replace(tzinfo=timezone.utc)
+    issued = resets.get_password_reset(token)["created_at"]
+    if issued.tzinfo is None:
+        issued = issued.replace(tzinfo=timezone.utc)
+    else:
+        issued = issued.astimezone(timezone.utc)
     current = issued + timedelta(hours=47)
     lock = resets.lock_private_account_writes
 

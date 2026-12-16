@@ -123,7 +123,11 @@ adminpanelen före en manuell körning.
 docker compose -f docker-compose.yml run --rm expiry_reminder
 ```
 
+Dublettskyddet över månadsskiftet räknas från när sändningsförsöket
+avslutades. Det omfattar både accepterade och osäkra utskick.
 Granska körhistoriken vid returkod 1. Även status `partial` ger den koden.
+En manuell körning markeras även i granskningsloggen som delvis genomförd
+om ändrad behörighet har gjort att ett utskick hoppats över.
 Kontrollera mottagare och leveransstatus innan du försöker igen. En avstängd
 körning kan avslutas med kod 0 utan att mejl har skickats.
 

@@ -729,6 +729,39 @@ def _reminder_http_client(monkeypatch):
     return client
 
 
+@pytest.mark.parametrize(("revoke_access", "run_status", "audit_result"), [
+    (False, "complete", "sparad"),
+    (True, "partial", "delvis_sparad"),
+])
+def test_reminder_audit_matches_run_when_company_access_changes(
+    empty_db, configured_reminders, monkeypatch, revoke_access, run_status, audit_result,
+):
+    _insert_certificate(empty_db, with_company=True)
+    client = _reminder_http_client(monkeypatch)
+    fields = FormInputs(client.get("/admin/paminnelser")).values
+    private = reminders.email_service.send_certificate_expiry_summary_email
+
+    def send_private(*args, **kwargs):
+        private(*args, **kwargs)
+        if revoke_access:
+            with empty_db.begin() as conn:
+                conn.execute(delete(supervisor_connections_table))
+
+    monkeypatch.setattr(reminders.email_service, "send_certificate_expiry_summary_email", send_private)
+    response = client.post("/admin/paminnelser/kor", data={
+        "csrf_token": fields["csrf_token"], "confirmation": fields["confirmation"],
+    })
+    assert response.status_code == 200
+    run = latest_expiry_reminder_run()
+    assert run["status"] == run_status
+    assert run["result"]["failed_emails"] == 0
+    assert run["result"]["skipped_changed"] == int(revoke_access)
+    assert run["result"]["sent_supervisor_emails"] == int(not revoke_access)
+    with empty_db.connect() as conn:
+        audit = conn.execute(select(admin_audit_log_table)).one()
+    assert audit.result == audit_result
+
+
 def test_reminder_months_change_preview_and_delivery_without_sending_on_save(
     empty_db, configured_reminders, monkeypatch,
 ):
@@ -1043,6 +1076,48 @@ def test_document_key_migration_only_rebinds_unambiguous_legacy_receipts(
     assert (active.pdf_id, active.certificate_key, active.status, active.attempts) == (
         older, live_keys[older], "accepted", 1,
     )
+
+
+@pytest.mark.parametrize("manual", [False, True], ids=["scheduled-uncertain", "manual-accepted"])
+def test_slow_delivery_starts_duplicate_guard_at_completion(
+    empty_db, configured_reminders, monkeypatch, manual,
+):
+    _insert_certificate(empty_db)
+    midnight = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    started = midnight - timedelta(minutes=90)
+    completed = midnight - timedelta(minutes=10)
+    elapsed = 0.0
+    monkeypatch.setattr(reminders, "monotonic", lambda: elapsed)
+    send = reminders.email_service.send_certificate_expiry_summary_email
+
+    def slow_send(*args, **kwargs):
+        nonlocal elapsed
+        send(*args, **kwargs)
+        elapsed += (completed - started).total_seconds()
+        if not manual:
+            raise reminders.email_service.EmailDeliveryError("smtp_osakert", "Okänt utfall")
+
+    monkeypatch.setattr(reminders.email_service, "send_certificate_expiry_summary_email", slow_send)
+    options = {}
+    if manual:
+        preview = reminders.preview_expiry_reminder_job(
+            confirmation_key=KEY, today=started.date(), now=started,
+        )
+        options = {"confirmation_key": KEY, "expected_confirmation": preview.confirmation}
+    reminders.run_expiry_reminder_job(today=started.date(), now=started, **options)
+
+    with empty_db.connect() as conn:
+        receipt = conn.execute(select(reminder_deliveries_table)).one()
+        marker = conn.scalar(select(user_pdfs_table.c.last_expiry_reminder_sent_at))
+    assert receipt.status == ("accepted" if manual else "uncertain")
+    assert receipt.changed_at.replace(tzinfo=timezone.utc) == completed
+    if manual:
+        assert marker.replace(tzinfo=timezone.utc) == completed
+    else:
+        assert marker is None
+
+    reminders.run_expiry_reminder_job(today=midnight.date(), now=midnight)
+    assert configured_reminders == [("private", "person1@example.com")]
 
 
 # Copyright (c) Liam Suorsa and Mika Suorsa
