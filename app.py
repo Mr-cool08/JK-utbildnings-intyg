@@ -68,7 +68,9 @@ from functions.requests import safe_user_error as _safe_user_error
 from functions.supervisors import (
     CompanyLinkApprovalIdentity,
     SupervisorCredential,
+    SupervisorShareDenied,
     get_supervisor_credential,
+    supervisor_share_guard,
 )
 
 
@@ -1405,7 +1407,14 @@ def _share_supervisor_pdf_items(
             supervisor_name,
             owner_name=owner_name,
             category_labels=attachment_category_labels,
+            delivery_guard=supervisor_share_guard(
+                email_hash, supervisor_orgnr, g.supervisor_credential, owner_names,
+                dict(zip(unique_items, attachments, strict=True)),
+            ),
         )
+    except SupervisorShareDenied:
+        logger.warning("Företagets behörighet eller intyg ändrades vid överlämning.")
+        return "Åtgärden kunde inte utföras.", 404
     except RuntimeError:
         logger.error(
             "Misslyckades med att dela intyg %s av handledare %s",

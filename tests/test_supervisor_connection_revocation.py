@@ -1,5 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from secrets import token_urlsafe
 from threading import Event
+from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import select, update
@@ -10,10 +13,12 @@ from functions.database import (
     company_users_table,
     organization_link_requests_table,
     pending_users_table,
+    user_pdfs_table,
     users_table,
 )
 from functions.database import supervisor_connections_table as connections
 from functions.database import supervisors_table
+from functions.emails import service as email_service
 from functions.hashing import email_lookup_values, hash_password
 from functions.pdf_storage import store_pdf_blob
 from functions.private_account_lock import lock_private_account_writes
@@ -25,6 +30,8 @@ from functions.supervisors import (
 from test_e2e_flows import _dashboard_form
 from test_organization_link_decision_locking import (
     ORGNR,
+    _POSTGRES_LOCK_HOLD_SECONDS,
+    _POSTGRES_WAIT_SECONDS,
     _company_with_active_login,
     _decision_during_deletion,
 )
@@ -333,6 +340,103 @@ def test_supervisor_revocation_refuses_changed_credentials(empty_db):
     )
     with empty_db.connect() as conn:
         assert set(conn.scalars(select(connections.c.id))) == {plain_id, hashed_id}
+
+
+@pytest.fixture
+def share_smtp(monkeypatch):
+    smtp = Mock(spec=email_service.SMTP)
+    smtp.send_message.return_value = {}
+    monkeypatch.setattr(email_service, "open_smtp_connection", lambda *_args: nullcontext(smtp))
+    monkeypatch.setenv("smtp_server", "smtp.example.test")
+    monkeypatch.setenv("smtp_user", "avsandare@example.test")
+    monkeypatch.setenv("smtp_password", token_urlsafe(24))
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    return smtp
+
+
+def _company_share(engine):
+    _company_with_active_login()
+    with engine.begin() as conn:
+        _insert_private_identity(conn, "active")
+        _insert_link(conn, PERSON, ADDRESS)
+        conn.execute(users_table.insert().values(
+            personnummer=OTHER_PERSON, username="Andra testpersonen",
+            email="andra@example.test", password=hash_password(token_urlsafe(24)),
+        ))
+        other_link = _insert_link(conn, OTHER_PERSON, ADDRESS)
+    client = _supervisor_client(ADDRESS, "Testkontakt", ORGNR, csrf_token=CSRF_TOKEN)
+    items = [
+        {"person_hash": person, "pdf_id": store_pdf_blob(person, CERTIFICATE, b"%PDF-1.4 test")}
+        for person in (PERSON, OTHER_PERSON)
+    ]
+
+    def share():
+        return client.post("/foretagskonto/dela", json={
+            "items": items, "recipient_email": "mottagare@example.test", "csrf_token": CSRF_TOKEN,
+        })
+
+    return share, other_link
+
+
+@pytest.mark.parametrize("change", ["revoked", "password", "certificate"])
+def test_postgres_share_rechecks_all_owners_after_smtp_login(admin_postgres, share_smtp, change):
+    share, other_link = _company_share(admin_postgres)
+
+    def change_access():
+        if change == "revoked":
+            assert user_remove_supervisor_connection_by_id(OTHER_PERSON, other_link)
+            return
+        if change == "password":
+            statement = (
+                update(supervisors_table)
+                .where(supervisors_table.c.email == ADDRESS)
+                .values(password=hash_password(token_urlsafe(24)))
+            )
+        else:
+            statement = user_pdfs_table.delete().where(
+                user_pdfs_table.c.personnummer == OTHER_PERSON,
+            )
+        with admin_postgres.begin() as conn:
+            assert conn.execute(statement).rowcount == 1
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def change_during_login(*_args):
+            pool.submit(change_access).result(timeout=_POSTGRES_WAIT_SECONDS)
+
+        share_smtp.login.side_effect = change_during_login
+        response = share()
+
+    share_smtp.login.assert_called_once()
+    share_smtp.send_message.assert_not_called()
+    assert response.status_code == 404
+    if change == "revoked":
+        with admin_postgres.connect() as conn:
+            assert conn.scalars(select(connections.c.user_personnummer)).all() == [PERSON]
+
+
+def test_postgres_share_serializes_private_revocation_with_smtp_handoff(admin_postgres, share_smtp):
+    share, other_link = _company_share(admin_postgres)
+    sending = Event()
+    finish = Event()
+
+    def handoff(message, **_kwargs):
+        assert len(list(message.iter_attachments())) == 2
+        sending.set()
+        assert finish.wait(timeout=_POSTGRES_LOCK_HOLD_SECONDS)
+        return {}
+
+    def send():
+        assert share().status_code == 200
+
+    share_smtp.send_message.side_effect = handoff
+    # Kontrollera i PostgreSQL att återkallelsen väntar tills SMTP har svarat.
+    assert _decision_during_deletion(
+        admin_postgres, send,
+        lambda: user_remove_supervisor_connection_by_id(OTHER_PERSON, other_link),
+        sending, finish,
+    )
+    assert share().status_code == 404
+    share_smtp.send_message.assert_called_once()
 
 
 def test_postgres_private_revocation_uses_same_lock_as_other_writes_for_person(admin_postgres):

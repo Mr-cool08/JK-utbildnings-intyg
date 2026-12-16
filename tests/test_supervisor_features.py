@@ -821,7 +821,7 @@ def test_org_request_becomes_visible_after_company_account_is_created(empty_db):
     assert request_row.status == "pending"
 
 
-def test_supervisor_share_pdf(monkeypatch, supervisor_setup):
+def _capture_supervisor_share(monkeypatch):
     captured = {}
 
     def fake_send(
@@ -830,15 +830,23 @@ def test_supervisor_share_pdf(monkeypatch, supervisor_setup):
         sender,
         owner_name=None,
         category_labels=None,
+        *,
+        delivery_guard,
     ):
-        captured["recipient"] = recipient
-        captured["attachments"] = attachments
-        captured["sender"] = sender
-        captured["owner"] = owner_name
-        captured["category_labels"] = category_labels
+        with delivery_guard:
+            captured["recipient"] = recipient
+            captured["attachments"] = attachments
+            captured["sender"] = sender
+            captured["owner"] = owner_name
+            captured["category_labels"] = category_labels
+        return True
 
     monkeypatch.setattr(app.email_service, "send_pdf_share_email", fake_send)
+    return captured
 
+
+def test_supervisor_share_pdf(monkeypatch, supervisor_setup):
+    captured = _capture_supervisor_share(monkeypatch)
     client = _supervisor_client(
         supervisor_setup["email_hash"], supervisor_setup["name"]
     )
@@ -872,22 +880,7 @@ def test_supervisor_share_multiple_pdfs_deduplicates_ids(
         b"%PDF-1.4 second",
         [COURSE_CATEGORIES[1][0]],
     )
-    captured = {}
-
-    def fake_send(
-        recipient,
-        attachments,
-        sender,
-        owner_name=None,
-        category_labels=None,
-    ):
-        captured["recipient"] = recipient
-        captured["attachments"] = attachments
-        captured["sender"] = sender
-        captured["owner"] = owner_name
-        captured["category_labels"] = category_labels
-
-    monkeypatch.setattr(app.email_service, "send_pdf_share_email", fake_send)
+    captured = _capture_supervisor_share(monkeypatch)
     csrf_token = "batch-share-token"
     client = _supervisor_client(
         supervisor_setup["email_hash"],
@@ -1061,22 +1054,7 @@ def test_supervisor_share_selection_across_users(
     second_connected_user,
 ):
     first_pdf_id = functions.get_user_pdfs(supervisor_setup["personnummer_hash"])[0]["id"]
-    captured = {}
-
-    def fake_send(
-        recipient,
-        attachments,
-        sender,
-        owner_name=None,
-        category_labels=None,
-    ):
-        captured["recipient"] = recipient
-        captured["attachments"] = attachments
-        captured["sender"] = sender
-        captured["owner"] = owner_name
-        captured["category_labels"] = category_labels
-
-    monkeypatch.setattr(app.email_service, "send_pdf_share_email", fake_send)
+    captured = _capture_supervisor_share(monkeypatch)
     csrf_token = "selection-token"
     client = _supervisor_client(
         supervisor_setup["email_hash"],
@@ -1125,20 +1103,7 @@ def test_supervisor_share_selection_deduplicates_items(
     supervisor_setup,
 ):
     pdf_id = functions.get_user_pdfs(supervisor_setup["personnummer_hash"])[0]["id"]
-    captured = {}
-
-    def fake_send(
-        recipient,
-        attachments,
-        sender,
-        owner_name=None,
-        category_labels=None,
-    ):
-        captured["attachments"] = attachments
-        captured["owner"] = owner_name
-        captured["category_labels"] = category_labels
-
-    monkeypatch.setattr(app.email_service, "send_pdf_share_email", fake_send)
+    captured = _capture_supervisor_share(monkeypatch)
     csrf_token = "selection-token"
     client = _supervisor_client(
         supervisor_setup["email_hash"],

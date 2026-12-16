@@ -4,6 +4,7 @@ from __future__ import annotations
 import secrets
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -12,7 +13,7 @@ from typing import Any, Dict, List, NamedTuple, Optional
 
 from sqlalchemy import (
     Column, ForeignKey, Integer, LargeBinary, MetaData, Select, String, Table,
-    and_, cast, delete, func, insert, or_, select, union, update,
+    and_, cast, delete, func, insert, or_, select, tuple_, union, update,
 )
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -31,6 +32,7 @@ from functions.database import (
     supervisor_link_requests_table,
     supervisor_password_resets_table,
     supervisors_table,
+    user_pdfs_table,
     users_table,
     get_engine,
 )
@@ -956,6 +958,92 @@ def supervisor_has_access(
     return personnummer_hash in supervisor_people_with_access(
         supervisor_email_hash, (personnummer_hash,), orgnr,
     )
+
+
+class SupervisorShareDenied(RuntimeError):
+    """Delningen kan inte längre godkännas för hela urvalet."""
+
+
+@contextmanager
+def supervisor_share_guard(
+    reference: str,
+    orgnr: str,
+    credential: SupervisorCredential,
+    owners: Mapping[str, str],
+    attachments: Mapping[tuple[str, int], tuple[str, bytes]],
+) -> Iterator[None]:
+    """Kontrollera hela urvalet och håll behörigheten stabil under överlämningen."""
+    people = {person for person, _ in attachments}
+    if not people or people != set(owners) or not all(map(_is_valid_hash, people)):
+        raise SupervisorShareDenied
+    with get_engine().connect() as conn:
+        if conn.dialect.name == "sqlite":
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+
+        # Samma låsordning som för ändringar av kopplingar i admin och portalen.
+        try:
+            company_id = _portal_company_id(conn, orgnr, lock=True)
+        except ValueError as exc:
+            raise SupervisorShareDenied from exc
+        if orgnr and company_id is None:
+            raise SupervisorShareDenied
+        lock_private_account_writes(conn, *people)
+        user = users_table.c
+        pending = pending_users_table.c
+        active = conn.execute(
+            select(user.personnummer, user.username)
+            .where(
+                user.personnummer.in_(people),
+                ~select(pending.id).where(pending.personnummer == user.personnummer).exists(),
+            )
+            .order_by(user.id).with_for_update(read=True)
+        )
+        if {row.personnummer: row.username or "Standardkontot" for row in active} != owners:
+            raise SupervisorShareDenied
+
+        if company_id is not None:
+            member = company_users_table.c
+            conn.execute(
+                select(member.id)
+                .where(member.company_id == company_id, member.role == "foretagskonto")
+                .order_by(member.id).with_for_update(read=True)
+            ).all()
+        try:
+            aliases = portal_access_references(conn, reference, company_id=company_id, lock=True)
+        except ValueError as exc:
+            raise SupervisorShareDenied from exc
+        account = supervisors_table.c
+        current = conn.execute(
+            select(account.id, account.name, account.password)
+            .where(account.email == reference).with_for_update(read=True)
+        ).one_or_none()
+        if not aliases or current is None or SupervisorCredential(*current) != credential:
+            raise SupervisorShareDenied
+
+        link = supervisor_connections_table.c
+        connected = conn.scalars(
+            select(link.user_personnummer)
+            .where(link.supervisor_email.in_(aliases), link.user_personnummer.in_(people))
+            .order_by(link.id).with_for_update(read=True)
+        )
+        if set(connected) != people:
+            raise SupervisorShareDenied
+
+        # Även en raderad eller ersatt fil ska stoppa hela utskicket. Läs bara
+        # innehåll som fortfarande hör till rätt ägare och ryms i urvalets storlek.
+        pdf = user_pdfs_table.c
+        expected = [
+            (person, pdf_id, len(content))
+            for (person, pdf_id), (_, content) in attachments.items()
+        ]
+        files = conn.execute(
+            select(pdf.personnummer, pdf.id, pdf.filename, pdf.content)
+            .where(tuple_(pdf.personnummer, pdf.id, func.length(pdf.content)).in_(expected))
+            .order_by(pdf.id).with_for_update(read=True)
+        )
+        if {(row.personnummer, row.id): (row.filename, row.content) for row in files} != attachments:
+            raise SupervisorShareDenied
+        yield
 
 
 def remove_connection_rows(conn: Connection, *conditions: ColumnElement[bool]) -> bool:

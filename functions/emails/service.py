@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import ssl
 import time
-from contextlib import ExitStack
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email import policy
@@ -129,7 +129,8 @@ def _recipient_delivery_error(refused: Mapping[str, tuple[int, bytes]]) -> Email
 
 
 def send_email_message(
-    msg: EmailMessage, normalized_recipient: str, settings: SMTPSettings
+    msg: EmailMessage, normalized_recipient: str, settings: SMTPSettings,
+    *, delivery_guard: AbstractContextManager[None] | None = None,
 ) -> None:
     """Send ``msg`` to ``normalized_recipient`` using ``settings``."""
 
@@ -148,11 +149,13 @@ def send_email_message(
         logger.debug("SMTP inloggning lyckades för %s", masked_user)
 
         try:
-            refused = smtp.send_message(
-                msg,
-                from_addr=settings.from_address,
-                to_addrs=[normalized_recipient],
-            )
+            # Håll eventuella behörighetslås bara under själva SMTP-överlämningen.
+            with delivery_guard if delivery_guard is not None else nullcontext():
+                refused = smtp.send_message(
+                    msg,
+                    from_addr=settings.from_address,
+                    to_addrs=[normalized_recipient],
+                )
         except (SMTPRecipientsRefused, SMTPResponseException):
             # The server gave a definite negative response.
             raise
@@ -301,6 +304,8 @@ def send_email(
     html_body: str,
     attachments: Sequence[tuple[str, bytes]] | None = None,
     attachment_content_ids: Sequence[str] | None = None,
+    *,
+    delivery_guard: AbstractContextManager[None] | None = None,
 ) -> bool:
     """Returnera True för accepterad leverans eller ett lokalt sparat testmejl."""
 
@@ -352,11 +357,16 @@ def send_email(
         outbox = debug_directory() / "post"
         outbox.mkdir(parents=True, exist_ok=True)
         filename = f"{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex}.eml"
-        (outbox / filename).write_bytes(msg.as_bytes())
+        payload = msg.as_bytes()
+        with delivery_guard if delivery_guard is not None else nullcontext():
+            (outbox / filename).write_bytes(payload)
         logger.info("Testmejl sparat i den lokala brevlådan.")
         return True
 
-    send_email_message(msg, normalized_email, settings)
+    if delivery_guard is None:
+        send_email_message(msg, normalized_email, settings)
+    else:
+        send_email_message(msg, normalized_email, settings, delivery_guard=delivery_guard)
     logger.info("E-post accepterad av SMTP för %s", recipient_mask)
     return True
 
@@ -532,6 +542,8 @@ def send_pdf_share_email(
     sender_name: str,
     owner_name: str | None = None,
     category_labels: Sequence[Sequence[str]] | None = None,
+    *,
+    delivery_guard: AbstractContextManager[None] | None = None,
 ) -> bool:
     """Send shared certificate emails with ``attachments``."""
 
@@ -577,6 +589,7 @@ def send_pdf_share_email(
         body_html,
         attachments=attachments,
         attachment_content_ids=attachment_content_ids,
+        delivery_guard=delivery_guard,
     )
 
 
