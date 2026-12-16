@@ -1,6 +1,7 @@
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.exc import SQLAlchemyError
 
 import app
@@ -79,6 +80,41 @@ def test_user_account_registration_ignores_orgnr_and_requires_email_verification
     assert total == 1
     assert rows[0]["status"] == "accepted"
     assert rows[0]["attempts"] == 1
+
+
+@pytest.mark.allow_public_rate_limited
+def test_rolled_back_registration_link_cannot_activate_a_later_account(empty_db, monkeypatch):
+    links = []
+
+    def reject_commit(_conn):
+        raise SQLAlchemyError("Avbruten registrering")
+
+    def accept(_email, link):
+        links.append(link)
+        if len(links) == 1:
+            event.listen(empty_db, "commit", reject_commit, once=True)
+        return True
+
+    monkeypatch.setattr(app.email_service, "send_creation_email", accept)
+    with _client() as client:
+        with client.session_transaction() as session:
+            session["csrf_token"] = "test-token"
+        data = {
+            "csrf_token": "test-token", "name": "Testperson", "personnummer": "9001011234",
+            "email": "testperson@example.test", "terms_confirmed": "1",
+        }
+        try:
+            failed = client.post("/ansok/standardkonto", data=data)
+        finally:
+            if event.contains(empty_db, "commit", reject_commit):
+                event.remove(empty_db, "commit", reject_commit)
+        assert "Det gick inte att skapa kontot" in failed.get_data(as_text=True)
+        assert len(links) == 1
+        assert client.get(links[0]).status_code == 404
+        assert client.post("/ansok/standardkonto", data=data).status_code == 302
+        assert len(links) == 2 and links[0] != links[1]
+        assert client.get(links[0]).status_code == 404
+        assert client.get(links[1]).status_code == 200
 
 
 @pytest.mark.allow_public_rate_limited

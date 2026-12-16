@@ -16,7 +16,8 @@ jobs:
       TEST_ADMIN_POSTGRES_URL: postgresql+psycopg://postgres@127.0.0.1:5432/postgres
     services:
       postgres:
-        image: postgres:16
+        # Samma officiella PostgreSQL-bild, oberoende av Docker Hubs inloggning i CI.
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:

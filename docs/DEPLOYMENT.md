@@ -384,12 +384,25 @@ aktiveringsjobbet sist. Kontrollera även jobbets logg eftersom det saknar egen
 hälsokontroll. Skriptet uppdaterar cron på Linux om `crontab` finns och
 rensar sedan stoppade containrar i samma Compose-projekt. Datavolymer bevaras.
 
+Om det första stoppet av integrationen misslyckas försöker skriptet stoppa
+båda tjänsterna igen och avbryter appbytet. Det gäller även vid återgång.
+Kontrollera status för både API och aktiveringsjobb innan du återstartar dem.
+
 Om grundstarten misslyckas kan uppdateraren återstarta de tidigare körande
 integrationscontainrarna. Det kräver att samma app- och databascontainrar
 är friska före och efter försöket och att de stoppade integrationscontainrarna
 fortfarande har samma ID. Uppdateringen rapporteras ändå som misslyckad.
 Vid ändrat eller okänt läge ska integrationen vara pausad. Kontrollera
 containerstatus, schemaversion och loggar innan du återupptar jobbet.
+
+### Avbruten registrering av privatkonto
+
+Vid publik självregistrering skickas aktiveringsmejlet innan databasen
+slutför registreringen. Det gör att ett leveransfel kan ångra registreringen.
+Om databasen i stället avbryter transaktionen efter att mejlservern har
+accepterat brevet kan mottagaren få en obrukbar länk. Kontrollera om kontot
+finns eller väntar på aktivering. Om det saknas kan personen registrera sig
+igen. Bara den nya registreringens länk gäller. Be aldrig om aktiveringslänken.
 
 ## Debugläge med Docker
 

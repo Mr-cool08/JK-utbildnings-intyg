@@ -446,11 +446,24 @@ def _stop_integration(root: Path, env: dict[str, str]) -> None:
         _run(_compose_command("stop", *INTEGRATION_SERVICES, env=env), cwd=root, env=env)
 
 
-def _stop_after_start_error(root: Path, env: dict[str, str]) -> None:
+def _stop_after_error(root: Path, env: dict[str, str]) -> None:
     try:
         _stop_integration(root, env)
     except (OSError, subprocess.CalledProcessError, KeyboardInterrupt):
         print("Stoppet kunde inte bekräftas. Kontrollera integrationen direkt.", file=sys.stderr)
+
+
+def _stop_before_app_change(root: Path, env: dict[str, str]) -> None:
+    try:
+        _stop_integration(root, env)
+    except (OSError, subprocess.CalledProcessError, KeyboardInterrupt):
+        # Compose kan ha stoppat bara en tjänst. Starta aldrig utskick vid ett osäkert stopp.
+        print(
+            "Appbytet avbryts. Försöker stoppa integrationen igen. "
+            "Kontrollera båda tjänsterna före manuell återstart.", file=sys.stderr,
+        )
+        _stop_after_error(root, env)
+        raise
 
 
 def _integration_state(root: Path, env: dict[str, str]) -> dict[str, tuple[str, str, str]]:
@@ -499,7 +512,7 @@ def _resume_integration(
             "Kunde inte återstarta integrationen säkert. Kontrollera containerstatus "
             "och loggar före manuell återstart.", file=sys.stderr,
         )
-        _stop_after_start_error(root, env)
+        _stop_after_error(root, env)
 
 
 def _rollback_app(root: Path, env: dict[str, str], project: str, image_id: str) -> None:
@@ -510,7 +523,7 @@ def _rollback_app(root: Path, env: dict[str, str], project: str, image_id: str) 
     )
     if image.stdout.strip() != f"sha256:{image_id}":
         raise RuntimeError("Den sparade appbilden stämmer inte med angivet ID.")
-    _stop_integration(root, env)
+    _stop_before_app_change(root, env)
     _run(
         _compose_command("-f", "-", *UP_OPTIONS, "--no-deps", "app", env=env),
         input=json.dumps({"services": {"app": {"image": tag}}}), text=True,
@@ -529,7 +542,7 @@ def _deploy(root: Path, env: dict[str, str], config: dict[str, Any]) -> None:
     _run(_compose_command("build", "--no-cache", *images, env=env), cwd=root, env=env)
     integration = env.get("JKUPDATE_INTEGRATION") == "true"
     previous = _integration_state(root, env) if integration else {}
-    _stop_integration(root, env)
+    _stop_before_app_change(root, env)
     try:
         _run(up, cwd=root, env=env)
     except (OSError, subprocess.CalledProcessError, KeyboardInterrupt):
@@ -544,7 +557,7 @@ def _deploy(root: Path, env: dict[str, str], config: dict[str, Any]) -> None:
                     cwd=root, env=env,
                 )
         except (OSError, subprocess.CalledProcessError, KeyboardInterrupt):
-            _stop_after_start_error(root, env)
+            _stop_after_error(root, env)
             raise
     if not debug:
         _ensure_expiry_reminder_cron(root)

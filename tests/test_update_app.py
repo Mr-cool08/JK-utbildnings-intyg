@@ -647,6 +647,51 @@ def test_update_failure_does_not_start_workers_or_prune(monkeypatch, failed_step
         assert commands[-1][-3:] == ["stop", *ua.INTEGRATION_SERVICES]
 
 
+@pytest.mark.parametrize("rollback", [False, True])
+@pytest.mark.parametrize("retry_fails", [False, True])
+def test_failed_initial_stop_retries_without_starting_services(
+    monkeypatch, capsys, rollback, retry_fails,
+):
+    calls = []
+    _patch_main_runtime(monkeypatch, calls, cron_marker="cron")
+    fake_run = ua._run
+    image = "b" * 64
+    original = subprocess.CalledProcessError(13, "stop")
+    stop = ua._compose_command(
+        "-f", "docker-compose.integration.yml", "stop", *ua.INTEGRATION_SERVICES,
+    )
+    attempts = 0
+
+    def fail_stop(cmd, **kwargs):
+        nonlocal attempts
+        result = fake_run(cmd, **kwargs)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            result.stdout = f"sha256:{image}"
+        if "--no-trunc" in cmd:
+            result.stdout = (
+                "app|web|running|healthy\npostgres|db|running|healthy\n"
+                "intyg-api|api|running|healthy\nintyg-aktiveringsmejl|worker|exited|\n"
+            )
+        if cmd == stop:
+            attempts += 1
+            if attempts == 1:
+                raise original
+            if retry_fails:
+                raise OSError("Stoppfel")
+        return result
+
+    monkeypatch.setattr(ua, "_run", fail_stop)
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        ua.main(integration=True, rollback=image if rollback else None)
+    assert error.value is original
+    commands = [cmd for cmd, _ in calls]
+    assert commands[commands.index(stop):] == [stop, stop]
+    assert not any({"up", "start", "cron", "prune"} & set(cmd) for cmd in commands)
+    warning = capsys.readouterr().err
+    assert "Appbytet avbryts" in warning
+    assert ("Stoppet kunde inte bekräftas" in warning) is retry_fails
+
+
 @pytest.mark.parametrize(
     ("before", "after", "restart"),
     [
