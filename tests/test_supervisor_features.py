@@ -299,6 +299,21 @@ def test_get_supervisor_login_details_for_orgnr(supervisor_setup):
     assert details["email_hash"] == supervisor_setup["email_hash"]
 
 
+def test_supervisor_session_uses_current_name_after_rename(empty_db, supervisor_setup):
+    client = _supervisor_client(
+        supervisor_setup["email_hash"], supervisor_setup["name"], supervisor_setup["orgnr"]
+    )
+    with empty_db.begin() as conn:
+        supervisors = functions.supervisors_table
+        conn.execute(supervisors.update().where(
+            supervisors.c.email == supervisor_setup["email_hash"],
+        ).values(name="Uppdaterat namn"))
+    response = client.get("/foretagskonto")
+    assert response.status_code == 200
+    assert "Hej Uppdaterat namn!" in response.text
+    assert f"Hej {supervisor_setup['name']}!" not in response.text
+
+
 def test_supervisor_dashboard_lists_users(supervisor_setup):
     client = _supervisor_client(
         supervisor_setup["email_hash"], supervisor_setup["name"]

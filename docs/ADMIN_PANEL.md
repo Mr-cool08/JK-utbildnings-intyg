@@ -12,8 +12,9 @@ använder sina befintliga gränssnitt.
   i **Historik**.
 - **Ansökningar, Konton och Företag** samlar uppgifter, beslut och beroenden i
   detaljvyer. Varje lista har ett eget sökfält. Under **Konton** kan du söka
-  på namn, e-post eller internt ID. Under **Företag** och **Ansökningar**
-  kan du söka på organisationsnummer. Administrativa åtkomständringar
+  på namn, fullständig e-postadress eller internt ID. Ange hela adressen för
+  att även hitta äldre konton med hashad e-post. Under **Företag** och
+  **Ansökningar** kan du söka på organisationsnummer. Administrativa åtkomständringar
   bekräftas och revisionsloggas.
 - **Ladda upp intyg** tar emot flera filer till ett befintligt konto.
   Resultatet visas per fil. Godkända filer sparas direkt och ett nytt

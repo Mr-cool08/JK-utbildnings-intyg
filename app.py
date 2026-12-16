@@ -761,21 +761,21 @@ def _resolve_supervisor_session() -> tuple[str, str] | None:
         _clear_supervisor_session()
         return None
     orgnr = session.get("supervisor_orgnr")
-    organization_valid = True
+    name = credential.name
     if orgnr:
         try:
             login = functions.get_supervisor_login_details_for_orgnr(orgnr)
         except ValueError:
             login = None
-        organization_valid = login is not None and secrets.compare_digest(
+        if login is None or not secrets.compare_digest(
             login["email_hash"].encode(), email_hash.encode(),
-        )
-    if not organization_valid:
-        _clear_supervisor_session()
-        return None
+        ):
+            _clear_supervisor_session()
+            return None
+        name = login.get("name") or name
     g.supervisor_credential = credential
     visitor_stats.mark_active("company", credential.id)
-    return email_hash, session.get("supervisor_name") or credential.name or "Företagskonto"
+    return email_hash, name or "Företagskonto"
 
 
 def _require_supervisor() -> tuple[str, str]:
@@ -1090,9 +1090,6 @@ def supervisor_login():
         session["supervisor_orgnr"] = normalized_orgnr
         session["supervisor_proof"] = _supervisor_session_proof(credential)
         visitor_stats.mark_active("company", credential.id)
-        supervisor_name = details.get("name") or credential.name
-        if supervisor_name:
-            session["supervisor_name"] = supervisor_name
         logger.info(
             "Supervisor %s loggade in för organisationsnummer %s",
             mask_email_reference(email_hash),

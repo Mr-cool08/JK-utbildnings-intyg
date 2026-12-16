@@ -1506,7 +1506,11 @@ def _connection_target(
         raise CompanyError("Företagets inloggning har ändrats. Ladda om sidan.", 409)
     portal_refs = portal_access_references(conn, current.email_reference, company_id=company_id)
     if not portal_refs:
-        raise CompanyError("Företagets portalinloggning behöver utredas.", 409)
+        raise CompanyError(
+            "Företagets portalinloggning behöver utredas. "
+            "Kontrollera om adressen används av en annan företagsinloggning.",
+            409,
+        )
 
     active = _verify_relation_login(conn, login, relation_refs, accounts)
     if not any(row.email == current.email_reference for row in active):

@@ -89,6 +89,33 @@ def _company_login(conn, company_id, reference, *, role="foretagskonto"):
     )
 
 
+@pytest.mark.parametrize("db_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgresql"])
+@pytest.mark.parametrize("hashed", [False, True], ids=["clear", "hashed"])
+def test_legacy_portal_membership_checks_ownership(request, db_fixture, hashed):
+    engine = request.getfixturevalue(db_fixture)
+    address = "inloggning@example.net"
+    reference = hash_value(address) if hashed else address
+    first, second = "5569668337", "5566778899"
+    with engine.begin() as conn:
+        _company(conn, first, "Första", "\r\n" + address.upper() + "\t")
+        conn.execute(insert(database.supervisors_table).values(
+            name="Äldre testinloggning", email=reference, password=token_urlsafe(24),
+        ))
+
+    login = get_supervisor_login_details_for_orgnr(first)
+    assert login and login["email_hash"] == reference
+    assert login["email"] == address
+    with engine.begin() as conn:
+        other = _company(conn, second, "Andra", "inloggning\r\n@example.net")
+    assert get_supervisor_login_details_for_orgnr(second) is None
+    assert get_supervisor_login_details_for_orgnr(first) == login
+    with engine.begin() as conn:
+        members = database.company_users_table
+        conn.execute(update(members).where(members.c.company_id == other).values(email=reference))
+    assert get_supervisor_login_details_for_orgnr(first) is None
+    assert get_supervisor_login_details_for_orgnr(second) is None
+
+
 @pytest.mark.parametrize(
     ("membership_hashed", "credential_hashed", "connection_hashed", "expected_access"),
     [

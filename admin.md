@@ -69,6 +69,8 @@ Kontoinnehavaren behöver både godkänna bytet och bekräfta den nya adressen.
 
 **Raderingen går inte att ångra.** Kontot, intygen, företagskopplingarna och förfrågningarna försvinner. Även företagen förlorar åtkomst till intygen.
 
+Bekräftelsen gäller hela kontot och alla kopplingar som finns när du raderar det. Om vyn har stått öppen, läs in den igen och kontrollera vilka företag som berörs. En koppling kan ha ersatts utan att antalet har ändrats.
+
 1. Öppna personen under **Konton** och välj **Visa vad som raderas**.
 2. Kontrollera identiteten och välj om du vill skicka raderingsbesked när en giltig, entydig adress finns.
 3. Bekräfta och välj **Radera privatkonto**. Följ upp ett begärt besked i **Historik** via **Visa beskedets utfall**.

@@ -256,7 +256,7 @@ def company_email_hash_pairs(conn: Connection, query: Select) -> Iterator[tuple[
     with conn.execute(_with_email_lookups(query).execution_options(yield_per=100)) as rows:
         for value, stored_key, stored_hash in rows:
             try:
-                address = normalize_email(value)
+                address = normalize_email((value or "").strip())
             except ValueError:
                 continue
             key = _email_lookup_key(address)
@@ -291,7 +291,7 @@ def prepare_company_email_lookups() -> int:
         values = []
         for row in rows:
             try:
-                address = normalize_email(row.email)
+                address = normalize_email((row.email or "").strip())
             except ValueError:
                 continue
             key = _email_lookup_key(address)
@@ -719,12 +719,17 @@ def _portal_access_scope(
     active, pending = credentials
 
     member = company_users_table.c
-    company_ids = conn.scalars(
-        select(member.company_id).where(
-            member.role == "foretagskonto",
-            func.lower(func.trim(member.email)).in_(normalized_family),
-        )
-    ).all()
+    # Portalens äldre medlemsrader kan ha yttre blanktecken som SQL-trim missar.
+    # Kontrollera även dessa i Python så att en andra ägare aldrig förbises.
+    field, exceptional = _company_email_sql_scope(conn, member.email)
+    candidates = select(member.company_id, member.email).where(
+        member.role == "foretagskonto",
+        or_(exceptional, func.lower(func.trim(field)).in_(normalized_family)),
+    )
+    company_ids = [
+        key for key, email in conn.execute(candidates)
+        if email and email.strip().lower() in normalized_family
+    ]
     portals = get_company_portal_logins(conn, tuple({key for key in company_ids if key is not None}))
     owners = {
         key: portal.login_id
