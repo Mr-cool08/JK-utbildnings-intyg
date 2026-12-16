@@ -52,6 +52,33 @@ def test_run_migrations_creates_schema_migrations_table(sqlite_engine, monkeypat
     assert database_module.schema_migrations_table.name in inspector.get_table_names()
 
 
+def test_non_debug_sqlite_serializes_schema_updates(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEV_MODE", "false")
+    url = f"sqlite:///{tmp_path / 'normal.sqlite3'}"
+    first = create_engine(url)
+    other = create_engine(url, connect_args={"timeout": 0})
+    applied = []
+
+    def migration(_conn):
+        # En andra anslutning får inte börja skriva efter att versionerna lästs.
+        with other.connect() as competitor:
+            with pytest.raises(OperationalError, match="locked"):
+                competitor.exec_driver_sql("BEGIN IMMEDIATE")
+        applied.append("test")
+
+    monkeypatch.setattr(database_module, "MIGRATIONS", [("test", migration)])
+    try:
+        database_module.run_migrations(first)
+        database_module.run_migrations(other)
+        assert applied == ["test"]
+        with other.connect() as conn:
+            versions = conn.scalars(select(database_module.schema_migrations_table.c.version))
+            assert versions.all() == ["test"]
+    finally:
+        first.dispose()
+        other.dispose()
+
+
 def test_run_migrations_skips_applied_versions(sqlite_engine, monkeypatch):
     with sqlite_engine.begin() as conn:
         database_module.schema_migrations_table.create(bind=conn)
@@ -245,6 +272,7 @@ def test_create_database_backfills_columns_and_aux_tables(monkeypatch):
 
     database_module.create_database()
 
+    assert executed_sql[0] == "BEGIN IMMEDIATE"
     assert any("ADD COLUMN categories" in sql for sql in executed_sql)
     assert any("ADD COLUMN note" in sql for sql in executed_sql)
     assert any("ADD COLUMN expires_on" in sql for sql in executed_sql)

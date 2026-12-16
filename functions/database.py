@@ -2076,8 +2076,9 @@ def _schema_transaction(engine: Engine) -> Iterator[Connection]:
             lock_key = func.hashtext("jk_utbildnings_intyg:pk_sequence_sync")
             conn.execute(select(func.pg_advisory_xact_lock(lock_key)))
             _ensure_postgres_reference_keys(conn)
-        elif dev_mode:
-            conn.exec_driver_sql("BEGIN IMMEDIATE")
+        elif conn.dialect.name == "sqlite":
+            # Ta skrivlåset före schemaläsningen även för en vanlig SQLite-fil.
+            conn.execute(text("BEGIN IMMEDIATE"))
         yield conn
 
 
