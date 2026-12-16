@@ -59,6 +59,10 @@ def _dummy_hash() -> str:
     return hash_password(token_urlsafe())
 
 
+def _valid_password_length(password: str) -> bool:
+    return 14 <= len(password) <= 256
+
+
 def authenticate(username: str, password: str) -> AdminIdentity | None:
     if not username or len(username.casefold()) > 120 or len(password.encode()) > 1024:
         return None
@@ -70,7 +74,7 @@ def authenticate(username: str, password: str) -> AdminIdentity | None:
     if empty and not is_dev_mode():
         initial_name = os.getenv("admin_username", "")
         initial_password = os.getenv("admin_password", "")
-        if not initial_name or not initial_password:
+        if not initial_name or not _valid_password_length(initial_password):
             return None
         if not (
             compare_digest(username.encode(), initial_name.encode())
@@ -141,7 +145,7 @@ def _validated_profile(username: str, name: str, email: str) -> dict[str, Any]:
 def _validated_password(password: str, confirmation: str) -> str:
     if password != confirmation:
         raise ValueError("Lösenorden behöver matcha.")
-    if not 14 <= len(password) <= 256:
+    if not _valid_password_length(password):
         raise ValueError("Använd mellan 14 och 256 tecken i lösenordet.")
     return hash_password(password)
 

@@ -91,7 +91,9 @@ använder en lokal testdatabas och sparar skärmbilder i pytest-katalogen.
 ## Administratörskonton
 
 Första lyckade inloggningen med den befintliga driftens `admin_username` och
-`admin_password` skapar det första databaskontot. Lösenordet lagras hashat.
+`admin_password` skapar det första databaskontot. Lösenordet måste innehålla
+14–256 tecken och lagras hashat. Om längden är fel nekas inloggningen utan
+att något konto skapas. Uppdatera i så fall driftens lösenord före första start.
 När ett administratörskonto finns autentiseras alla administratörer mot
 databasen. Efter verifierad övergång kan de äldre bootstrapuppgifterna tas
 bort från driftskonfigurationen.

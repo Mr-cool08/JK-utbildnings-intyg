@@ -13,6 +13,26 @@ from functions.emails import service as email
 from admin_test_helpers import sign_in_admin
 
 
+@pytest.mark.parametrize(("length", "expected"), [(13, 401), (14, 303), (256, 303), (257, 401)])
+def test_bootstrap_password_length(empty_db, monkeypatch, length, expected):
+    password = "å" + token_urlsafe(200)[:length - 1]
+    monkeypatch.setenv("admin_username", "uradmin")
+    monkeypatch.setenv("admin_password", password)
+    client = app.test_client()
+    assert client.get("/login_admin").status_code == 200
+    with client.session_transaction() as sess:
+        token = sess["csrf_token"]
+    response = client.post("/login_admin", data={
+        "username": "uradmin", "password": password, "csrf_token": token,
+    })
+    assert response.status_code == expected
+    if expected == 401:
+        assert client.get("/admin").status_code == 302
+        with empty_db.connect() as conn:
+            assert conn.scalar(select(admin_accounts_table.c.id)) is None
+            assert conn.scalar(select(admin_audit_log_table.c.id)) is None
+
+
 def test_original_account_is_used_only_for_bootstrap(empty_db, monkeypatch):
     monkeypatch.setenv("admin_username", "uradmin")
     bootstrap_password = token_urlsafe(24)
