@@ -3,6 +3,7 @@
 {% block title %}{{ heading }}{% endblock %}
 {% block content %}
 {% set endpoint = {'applications': 'admin_work.applications_list', 'people': 'admin_work.people_list', 'companies': 'admin_work.companies_list', 'billing': 'admin_work.billing_list'}[listing] %}
+{% set reset_url = url_for(endpoint, person=link_person.id) if listing == 'companies' and link_person else url_for(endpoint) %}
 <header class="admin-heading">
     <div>
         <h1>{{ heading }}</h1>
@@ -68,7 +69,7 @@
         </label>
         <div class="admin-actions">
             <button type="submit" class="button">Sök</button>
-            <a href="{{ url_for(endpoint, person=link_person.id) if listing == 'companies' and link_person else url_for(endpoint) }}">Återställ filter</a>
+            <a href="{{ reset_url }}">Återställ filter</a>
         </div>
     </form>
 </section>
@@ -123,7 +124,7 @@
         </table>
     </div>
     {% else %}
-    <p role="status">Inga poster på den här sidan. <a href="{{ url_for(endpoint) }}">Visa listan från början</a>.</p>
+    <p role="status">Inga poster på den här sidan. <a href="{{ reset_url }}">Visa listan från början</a>.</p>
     {% endif %}
     {{ page_nav(pager) }}
 </section>
