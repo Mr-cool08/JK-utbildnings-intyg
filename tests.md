@@ -13,7 +13,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 
 ## Nuvarande omfattning
 
-- Totalt antal tester: **1922**
+- Totalt antal tester: **1932**
 - Antal testfiler: **101**
 - Testerna täcker publika flöden, adminpanel, användardashboard, företagskonton, PDF-hantering, PDF-skanning, loggning, säkerhet, Docker, statussida, prestanda och drift.
 
@@ -40,7 +40,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - `tests/test_admin_legacy_company_dormant_access_api.py` - 26 tester
 - `tests/test_admin_legacy_company_dormant_reset_api.py` - 4 tester
 - `tests/test_admin_legacy_company_email_api.py` - 5 tester
-- `tests/test_admin_legacy_private_email_api.py` - 7 tester
+- `tests/test_admin_legacy_private_email_api.py` - 8 tester
 - `tests/test_admin_panel_features.py` - 92 tester
 - `tests/test_admin_standard_account.py` - 35 tester
 - `tests/test_admin_upload.py` - 9 tester
@@ -55,7 +55,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - `tests/test_admin_work_legacy_company_routes.py` - 11 tester
 - `tests/test_admin_work_link_form_identity.py` - 17 tester
 - `tests/test_admin_work_outbound_mail.py` - 47 tester
-- `tests/test_admin_work_people.py` - 55 tester
+- `tests/test_admin_work_people.py` - 63 tester
 - `tests/test_admin_work_records.py` - 11 tester
 - `tests/test_admin_work_reminder_run.py` - 62 tester
 - `tests/test_admin_workspace_company_session.py` - 2 tester
@@ -89,7 +89,7 @@ Inventeringen nedan bygger på `python -m pytest --collect-only -q tests` den **
 - `tests/test_functions_text_utils.py` - 2 tester
 - `tests/test_hash_value_deterministic.py` - 200 tester
 - `tests/test_health.py` - 5 tester
-- `tests/test_internal_activation.py` - 37 tester
+- `tests/test_internal_activation.py` - 38 tester
 - `tests/test_internal_api.py` - 35 tester
 - `tests/test_legacy_company_email_compatibility.py` - 3 tester
 - `tests/test_legacy_login_deletion_history.py` - 2 tester

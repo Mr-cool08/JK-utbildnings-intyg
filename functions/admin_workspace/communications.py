@@ -74,14 +74,17 @@ def _positive_id(value: str | None) -> int | None:
     return None
 
 
-def _filters() -> dict[str, Any]:
+def _filters(history: str) -> dict[str, Any]:
     filters: dict[str, Any] = {"page": min(_positive_id(request.args.get("page")) or 1, 100000)}
     if request.args.get("failed") == "1" or request.args.get("status") == "failed":
         filters["failed"] = "1"
-    for field in ("object_id", "activated_user_id"):
+    fields = ("object_id", "activated_user_id") if history == "activation" else ("object_id",)
+    for field in fields:
         value = _positive_id(request.args.get(field))
         if value is not None:
             filters[field] = value
+    if history == "activation":
+        return filters
     kind = request.args.get("kind")
     if kind in outbound_mail.KIND_LABELS:
         filters["kind"] = kind
@@ -120,7 +123,7 @@ def _activation_item(item: internal_activation.ActivationHistoryItem) -> dict[st
 
 
 def _render_history(history: str):
-    filters = _filters()
+    filters = _filters(history)
     common = {"page": filters["page"], "failed_only": "failed" in filters}
     if history == "activation":
         activation_rows, total = internal_activation.list_activation_history(
@@ -192,7 +195,7 @@ def _render_retry(history: str, *, status_code: int = 200, **values: Any):
     return render_template(
         "admin_work_mail_retry.html",
         history=history,
-        history_query=_filters(),
+        history_query=_filters(history),
         csrf_token=csrf_token(),
         format_time=local_admin_time,
         admin_section="admin_work.mail_history",

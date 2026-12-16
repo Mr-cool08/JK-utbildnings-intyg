@@ -21,7 +21,6 @@ from sqlalchemy import (
     literal,
     or_,
     select,
-    union_all,
     update,
 )
 from sqlalchemy.engine import Connection, RowMapping
@@ -63,6 +62,7 @@ from functions.private_account_lock import lock_private_account_writes
 from functions.security import admin_record_version
 from functions.supervisors import (
     _email_reference_values,
+    company_email_reference_matches,
     find_company_login_addresses,
     get_company_portal_logins,
 )
@@ -370,15 +370,17 @@ def _companies_for_supervisor_references(
 
     account = company_users_table.c
     company = companies_table.c
-    normalized_email = func.lower(func.trim(account.email)).label("email")
+    matching_email = company_email_reference_matches(
+        conn, account.email, tuple(aliases), include_legacy_spellings=True,
+    )
     query = (
-        select(normalized_email, company.id, company.name)
+        select(account.email, company.id, company.name)
         .select_from(company_users_table.join(companies_table, company.id == account.company_id))
-        .where(account.role == "foretagskonto")
+        .where(account.role == "foretagskonto", matching_email)
     )
     matches: dict[str, dict[int, str]] = {}
-    for login in conn.execute(query.where(normalized_email.in_(tuple(aliases)))):
-        for reference in aliases[login.email]:
+    for login in conn.execute(query):
+        for reference in aliases.get(login.email.strip().lower(), ()):
             matches.setdefault(reference, {})[login.id] = login.name
     return {
         reference: next(iter(companies.items()))
@@ -821,14 +823,7 @@ def _deletion_notice_email(
     references = email_lookup_values(email)
     if lock:
         lock_private_account_writes(conn, emails=(email,))
-    conflicts = union_all(*(
-        select(table.c.id).where(
-            table.c.personnummer != row["identity"],
-            func.lower(func.trim(table.c.email)).in_(references),
-        )
-        for table in _ACCOUNTS.values()
-    ))
-    return None if conn.scalar(select(conflicts.exists())) else email
+    return None if _other_account_with_email(conn, references, row["identity"]) else email
 
 
 def _delete_person(

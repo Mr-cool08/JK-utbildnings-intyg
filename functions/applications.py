@@ -25,7 +25,7 @@ from functions.hashing import (
     validate_orgnr,
 )
 from functions.logging import configure_module_logger, mask_hash
-from functions.private_account_lock import lock_private_account_writes
+from functions.private_account_lock import lock_private_account_writes, private_email_collision
 from functions.supervisors import (
     company_credential_rows,
     company_email_reference_matches,
@@ -530,7 +530,7 @@ def approve_application_request(
                 raise ValueError("Det finns redan ett standardkonto med detta personnummer.")
             existing_email_user = conn.execute(
                 select(users_table.c.id, users_table.c.personnummer).where(
-                    users_table.c.email.in_(email_values)
+                    private_email_collision(conn, users_table.c.email, email_values)
                 )
             ).first()
             pending_email = conn.execute(
@@ -538,7 +538,7 @@ def approve_application_request(
                     pending_users_table.c.id,
                     pending_users_table.c.personnummer,
                 ).where(
-                    pending_users_table.c.email.in_(email_values),
+                    private_email_collision(conn, pending_users_table.c.email, email_values),
                 )
             ).first()
             if (

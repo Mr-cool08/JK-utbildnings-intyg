@@ -116,13 +116,14 @@ def test_legacy_private_email_rejects_mismatched_address_or_account(
     assert _snapshot(empty_db) == before
 
 
+@pytest.mark.parametrize("stored", [_ADDRESS, f"\t{_ADDRESS.upper()}\u00a0"])
 def test_legacy_private_email_conflict_leaves_account_and_references_intact(
-    empty_db, private_legacy_data,
+    empty_db, private_legacy_data, stored,
 ):
     with empty_db.begin() as conn:
         conn.execute(
             pending_users_table.insert().values(
-                username="Annat privatkonto", email=_ADDRESS, personnummer=hash_value("9202029876")
+                username="Annat privatkonto", email=stored, personnummer=hash_value("9202029876")
             )
         )
     before = _snapshot(empty_db)

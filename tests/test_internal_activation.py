@@ -359,6 +359,17 @@ def test_worker_retries_transient_failures_and_records_terminal_status(queued_ac
         assert conn.scalar(select(functions.pending_users_table.c.id)) is not None
 
 
+def test_activated_user_filter_only_applies_to_activation_history(empty_db):
+    with app.app.test_client() as client:
+        sign_in_admin(client)
+        history = client.get("/admin/utskick?activated_user_id=88")
+        activations = client.get("/admin/utskick/aktiveringsko?activated_user_id=88")
+        assert history.status_code == activations.status_code == 200
+        assert "aktiveringen av privatkonto 88" in activations.get_data(as_text=True)
+        assert "aktiveringen av privatkonto" not in history.get_data(as_text=True)
+        assert "activated_user_id" not in history.get_data(as_text=True)
+
+
 def test_admin_history_explains_expiry_before_delivery(queued_account, monkeypatch):
     engine, job_id = queued_account
     messages = _record_mail(monkeypatch)

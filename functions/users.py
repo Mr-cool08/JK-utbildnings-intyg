@@ -38,7 +38,7 @@ from functions.hashing import (
 )
 from functions.logging import configure_module_logger, mask_hash
 from functions.organization_links import update_organization_request_contact_details
-from functions.private_account_lock import lock_private_account_writes
+from functions.private_account_lock import lock_private_account_writes, private_email_collision
 
 if TYPE_CHECKING:
     from functions.supervisors import SupervisorPortalLogin
@@ -153,7 +153,9 @@ def admin_create_user(email: str, username: str, personnummer: str) -> bool:
         with get_engine().begin() as conn:
             lock_private_account_writes(conn, pnr_hash, emails=(normalized_email,))
             existing_user = conn.execute(
-                select(users_table.c.id).where(users_table.c.email.in_(email_values))
+                select(users_table.c.id).where(
+                    private_email_collision(conn, users_table.c.email, email_values)
+                )
             ).first()
             if existing_user:
                 logger.warning("Attempt to recreate existing user for e-post")
@@ -166,7 +168,7 @@ def admin_create_user(email: str, username: str, personnummer: str) -> bool:
                 return False
             existing_pending_email = conn.execute(
                 select(pending_users_table.c.id).where(
-                    pending_users_table.c.email.in_(email_values)
+                    private_email_collision(conn, pending_users_table.c.email, email_values)
                 )
             ).first()
             if existing_pending_email:
@@ -699,13 +701,13 @@ def _complete_standard_legacy_email(
 
         active_conflict = conn.execute(
             select(users_table.c.id).where(
-                users_table.c.email.in_(email_values),
+                private_email_collision(conn, users_table.c.email, email_values),
                 users_table.c.personnummer.not_in(target_personnummer),
             )
         ).first()
         pending_conflict = conn.execute(
             select(pending_users_table.c.id).where(
-                pending_users_table.c.email.in_(email_values),
+                private_email_collision(conn, pending_users_table.c.email, email_values),
                 pending_users_table.c.personnummer.not_in(target_personnummer),
             )
         ).first()
@@ -1239,11 +1241,11 @@ def _other_account_with_email(
     conn: Connection, email_values: tuple[str, str], pnr_hash: str
 ) -> bool:
     email_conflicts = select(users_table.c.id).where(
-        users_table.c.email.in_(email_values),
+        private_email_collision(conn, users_table.c.email, email_values),
         users_table.c.personnummer != pnr_hash,
     ).union_all(
         select(pending_users_table.c.id).where(
-            pending_users_table.c.email.in_(email_values),
+            private_email_collision(conn, pending_users_table.c.email, email_values),
             pending_users_table.c.personnummer != pnr_hash,
         )
     )

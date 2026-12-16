@@ -2,6 +2,7 @@ from collections.abc import Iterable
 from hashlib import sha256
 
 from sqlalchemy import Connection, func, select
+from sqlalchemy.sql import ColumnElement
 
 from functions.hashing import _is_valid_hash, hash_value
 
@@ -31,6 +32,20 @@ def lock_private_account_writes(
     _lock_values(
         conn, _EMAIL_LOCK,
         (value if _is_valid_hash(value) else hash_value(value) for value in references),
+    )
+
+
+def private_email_collision(
+    conn: Connection, field: ColumnElement[str], references: tuple[str, str],
+) -> ColumnElement[bool]:
+    # Äldre stavningar får stoppa en dubblett, aldrig ge rätt att logga in.
+    from functions.supervisors import company_email_reference_matches
+
+    # Radbrytningar runt lagrade värden ska också blockera en ny tilldelning.
+    # Inmatning och utskick avvisar fortfarande adresser med radbrytningar.
+    stored = func.trim(field, " \t\n\v\f\r\x1c\x1d\x1e\x1f\x85\xa0")
+    return company_email_reference_matches(
+        conn, stored, references, include_legacy_spellings=True,
     )
 
 

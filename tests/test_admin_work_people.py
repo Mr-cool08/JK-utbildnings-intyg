@@ -204,6 +204,22 @@ def test_person_company_links_follow_the_selected_portal_credential(
     assert request["access_confirmed"] is False
 
 
+def test_person_detail_resolves_legacy_company_without_confirming_access(people_db):
+    person_id = _account(people_db)
+    address = "förening@example.net"
+    with people_db.begin() as conn:
+        company_id = _company(
+            conn, "5569668337", "Exempelföretaget", f"\u00a0{address.upper()}\t",
+        )
+        conn.execute(insert(database.supervisor_connections_table).values(
+            supervisor_email=address, user_personnummer=hash_value(PERSONNUMMER),
+        ))
+
+    connection, = people.person_detail("active", person_id)["connections"]
+    assert connection["company_id"] == company_id
+    assert connection["access_confirmed"] is False
+
+
 def test_person_company_links_dont_use_an_older_login_or_wrong_role(people_db):
     orgnr = "5569668337"
     prior = "tidigare@example.net"
@@ -495,10 +511,23 @@ def test_contact_updates_coupled_data_and_retires_old_reset(people_db):
     assert error.value.status == 409
 
 
-def test_contact_rejects_duplicate_and_invalid_email(people_db):
-    engine = people_db
+@pytest.mark.parametrize("db_fixture", ["people_db", "admin_postgres"], ids=["sqlite", "postgresql"])
+@pytest.mark.parametrize(("pending", "spelling"), [
+    (True, "hash"),
+    (False, "spaces"),
+    (True, "control"),
+    (False, "hash-control"),
+])
+def test_contact_rejects_duplicate_and_invalid_email(request, db_fixture, pending, spelling):
+    engine = request.getfixturevalue(db_fixture)
     person_id = _account(engine)
-    _account(engine, pending=True, email=hash_value(NEW_EMAIL), personnummer=OTHER_PERSONNUMMER)
+    stored = {
+        "hash": hash_value(NEW_EMAIL),
+        "spaces": f" {NEW_EMAIL.upper()} ",
+        "control": f"\t{NEW_EMAIL.upper()}\r\n",
+        "hash-control": f"\u00a0{hash_value(NEW_EMAIL).upper()}\t",
+    }[spelling]
+    _account(engine, pending=pending, email=stored, personnummer=OTHER_PERSONNUMMER)
     original = people.person_detail("active", person_id)
     for email, status in (("x @example.com", 400), ("x@@example.com", 400), (NEW_EMAIL, 409)):
         with pytest.raises(people.PeopleError) as error:

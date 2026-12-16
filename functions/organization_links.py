@@ -27,7 +27,7 @@ from functions.hashing import (
     validate_orgnr,
 )
 from functions.logging import configure_module_logger, mask_hash
-from functions.private_account_lock import lock_private_account_writes
+from functions.private_account_lock import lock_private_account_writes, private_email_collision
 from functions.supervisors import get_company_portal_logins, portal_access_references
 
 
@@ -137,8 +137,8 @@ def insert_pending_standard_account(
             )
     email_values = email_lookup_values(email)
     for table in accounts:
-        address = func.lower(func.trim(table.c.email))
-        if conn.scalar(select(table.c.id).where(address.in_(email_values)).limit(1)) is not None:
+        collision = private_email_collision(conn, table.c.email, email_values)
+        if conn.scalar(select(table.c.id).where(collision).limit(1)) is not None:
             raise StandardAccountConflict(
                 "email", "E-postadressen används redan för ett befintligt konto."
             )
