@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
-from sqlalchemy import Table, func, insert, literal, select, update
+from sqlalchemy import func, insert, literal, select, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.sql import ColumnElement
 
@@ -38,9 +38,34 @@ def _hash_token(token: str) -> str:
     return hash_value(token)
 
 
-def _insert_reset_token(conn: Connection, table: Table, **values: str) -> str:
+def _issue_private_reset(
+    conn: Connection, account_id: int, identity: str, normalized_email: str
+) -> str:
+    # Kontrollera kontot i själva skrivningen, även i SQLite där FOR UPDATE saknas.
     token = secrets.token_urlsafe(32)
-    conn.execute(insert(table).values(token_hash=_hash_token(token), **values))
+    accounts = users_table.c
+    resets = password_resets_table.c
+    created_at = func.clock_timestamp() if conn.dialect.name == "postgresql" else func.now()
+    source = (
+        select(
+            accounts.personnummer, literal(normalized_email), literal(_hash_token(token)), created_at
+        )
+        .where(
+            accounts.id == account_id,
+            accounts.personnummer == identity,
+            accounts.email.in_(email_lookup_values(normalized_email)),
+        )
+        .with_for_update(of=users_table)
+    )
+    saved = conn.scalar(
+        insert(password_resets_table)
+        .from_select(
+            (resets.personnummer, resets.email, resets.token_hash, resets.created_at), source
+        )
+        .returning(resets.id)
+    )
+    if saved is None:
+        raise ValueError("Uppgifterna matchar inget aktivt konto.")
     return token
 
 
@@ -84,9 +109,8 @@ def create_account_reset_token(
     ).one_or_none()
     if row is None or row.email not in (normalized_email, email_hash):
         raise ValueError("Uppgifterna matchar inget aktivt konto.")
-    return _insert_reset_token(
-        conn, password_resets_table, personnummer=row.personnummer, email=normalized_email
-    )
+    lock_private_account_writes(conn, row.personnummer)
+    return _issue_private_reset(conn, account_id, row.personnummer, normalized_email)
 
 
 def create_password_reset_token(personnummer: str, email: str) -> str:
@@ -105,7 +129,8 @@ def create_password_reset_token_by_hash(
     with (nullcontext(conn) if conn is not None else get_engine().begin()) as conn:
         lock_private_account_writes(conn, personnummer_hash, emails=(normalized_email,))
         row = conn.execute(
-            select(users_table.c.email).where(users_table.c.personnummer == personnummer_hash)
+            select(users_table.c.id, users_table.c.email)
+            .where(users_table.c.personnummer == personnummer_hash)
         ).first()
         if not row:
             pending = conn.execute(
@@ -126,9 +151,7 @@ def create_password_reset_token_by_hash(
             )
             raise ValueError("Uppgifterna matchar inget aktivt standardkonto.")
 
-        token = _insert_reset_token(
-            conn, password_resets_table, personnummer=personnummer_hash, email=normalized_email
-        )
+        token = _issue_private_reset(conn, row.id, personnummer_hash, normalized_email)
 
     logger.info("Skapade återställningstoken för %s", mask_hash(personnummer_hash))
     return token
@@ -191,8 +214,9 @@ def get_supervisor_password_reset(token: str) -> Optional[Dict[str, Any]]:
 def reset_password_with_token(token: str, new_password: str) -> bool:
     # Återställ lösenordet för det angivna tokenet.
     token_hash = _hash_token(token)
-    now = datetime.now(timezone.utc)
     with get_engine().begin() as conn:
+        if conn.dialect.name == "sqlite":
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
         personnummer_hash = conn.scalar(
             select(password_resets_table.c.personnummer)
             .where(password_resets_table.c.token_hash == token_hash)
@@ -201,12 +225,22 @@ def reset_password_with_token(token: str, new_password: str) -> bool:
             logger.warning("Okänt återställningstoken användes")
             return False
         lock_private_account_writes(conn, personnummer_hash)
+        account = conn.execute(
+            select(users_table.c.id, users_table.c.email)
+            .where(users_table.c.personnummer == personnummer_hash)
+            .with_for_update()
+        ).one_or_none()
+        if account is None:
+            return False
         row = conn.execute(
             select(
                 password_resets_table.c.used_at,
                 password_resets_table.c.created_at,
                 password_resets_table.c.email,
-            ).where(password_resets_table.c.token_hash == token_hash)
+            ).where(
+                password_resets_table.c.token_hash == token_hash,
+                password_resets_table.c.personnummer == personnummer_hash,
+            ).with_for_update()
         ).first()
         if not row:
             logger.warning("Okänt återställningstoken användes")
@@ -215,6 +249,8 @@ def reset_password_with_token(token: str, new_password: str) -> bool:
             logger.warning("Förbrukat återställningstoken användes igen")
             return False
 
+        # Låsväntan räknas in i länkens giltighetstid.
+        now = datetime.now(timezone.utc)
         created_at = row.created_at
         if created_at and created_at.tzinfo is None:
             created_at = created_at.replace(tzinfo=timezone.utc)
@@ -228,13 +264,7 @@ def reset_password_with_token(token: str, new_password: str) -> bool:
             )
         except ValueError:
             return False
-        user = conn.scalar(
-            select(users_table.c.id).where(
-                users_table.c.personnummer == personnummer_hash,
-                users_table.c.email.in_(email_values),
-            )
-        )
-        if user is None:
+        if account.email not in email_values:
             return False
         claimed = conn.execute(
             update(password_resets_table)
@@ -246,11 +276,14 @@ def reset_password_with_token(token: str, new_password: str) -> bool:
         )
         if claimed.rowcount != 1:
             return False
-        conn.execute(
+        changed = conn.execute(
             update(users_table)
-            .where(users_table.c.id == user)
+            .where(users_table.c.id == account.id, users_table.c.email == account.email)
             .values(password=hash_password(new_password))
         )
+        if changed.rowcount != 1:
+            conn.rollback()
+            return False
 
     verify_certificate.cache_clear()
     logger.info("Lösenord återställt för privatkonto")

@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from secrets import token_urlsafe
 
 import pytest
@@ -5,6 +6,7 @@ from sqlalchemy import select
 
 from admin_test_helpers import sign_in_admin
 from app import app
+from functions import password_resets as resets
 from functions.database import pending_users_table, supervisors_table, users_table
 from functions.hashing import hash_password, hash_value
 from functions.password_resets import create_password_reset_token, reset_password_with_token
@@ -58,6 +60,53 @@ def _post(client, path, **fields):
 def _address(engine, table=users_table):
     with engine.connect() as conn:
         return conn.scalar(select(table.c.email))
+
+
+@pytest.mark.parametrize("db_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgresql"])
+def test_private_reset_rechecks_address_when_issuing(request, db_fixture, password, monkeypatch):
+    db = request.getfixturevalue(db_fixture)
+    person = _account(db, password=password)
+    with db.begin() as conn:
+        def change_before_insert(size):
+            conn.execute(users_table.update().where(users_table.c.id == person).values(email=_NEW))
+            return token_urlsafe(size)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(resets.secrets, "token_urlsafe", change_before_insert)
+            with pytest.raises(ValueError, match="inget aktivt konto"):
+                resets.create_account_reset_token(conn, person, _OLD)
+        assert conn.scalar(select(resets.password_resets_table.c.id)) is None
+        token = resets.create_account_reset_token(conn, person, _NEW)
+    assert reset_password_with_token(token, token_urlsafe(24))
+
+
+@pytest.mark.parametrize("db_fixture", ["empty_db", "admin_postgres"], ids=["sqlite", "postgresql"])
+def test_private_reset_expires_while_waiting_for_lock(request, db_fixture, password, monkeypatch):
+    db = request.getfixturevalue(db_fixture)
+    _account(db, password=password)
+    token = create_password_reset_token(_NUMBER, _OLD)
+    issued = resets.get_password_reset(token)["created_at"].replace(tzinfo=timezone.utc)
+    current = issued + timedelta(hours=47)
+    lock = resets.lock_private_account_writes
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current.astimezone(tz)
+
+    def wait_for_lock(*args, **kwargs):
+        nonlocal current
+        lock(*args, **kwargs)
+        current = issued + timedelta(hours=48, seconds=1)
+
+    monkeypatch.setattr(resets, "datetime", Clock)
+    monkeypatch.setattr(resets, "lock_private_account_writes", wait_for_lock)
+    with db.connect() as conn:
+        saved = conn.scalar(select(users_table.c.password))
+    assert not reset_password_with_token(token, token_urlsafe(24))
+    assert resets.get_password_reset(token)["used_at"] is None
+    with db.connect() as conn:
+        assert conn.scalar(select(users_table.c.password)) == saved
 
 
 def test_admin_stages_private_email_change_and_both_mailboxes_confirm(empty_db, sent, password):

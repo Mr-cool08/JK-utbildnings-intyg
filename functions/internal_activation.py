@@ -51,6 +51,7 @@ VALID_HOURS = 48
 RETRY_DELAYS_MINUTES = (1, 5, 15, 60)
 CLAIM_DURATION = timedelta(minutes=10)
 MAX_MANUAL_RETRIES = 1
+_MANUAL_RETRY_PENDING = "manuellt_aterforsok"
 MAX_ACTIVATION_SELECTION = 25
 ACTIVATION_TOKEN = re.compile(r"([0-9a-f]{32})\.([0-9a-f]{64})")
 
@@ -251,6 +252,8 @@ def _activation_history_query():
 
 
 def _delivery_status(row: Row, now: datetime) -> tuple[str, str | None]:
+    if row.state == "koat" and row.error_code == _MANUAL_RETRY_PENDING:
+        return "koat", None
     if row.state == "skickar" and (
         row.claimed_until is None or _as_utc(row.claimed_until) <= now
     ):
@@ -279,6 +282,7 @@ def _activation_history_item(
             and row.pending_user_id is not None
             and row.manual_retries < MAX_MANUAL_RETRIES
             and recipient is not None
+            and email_service.email_delivery_mode(row.email) != "disabled"
         ),
         recipient_version=(
             _recipient_version(row.id, row.email, confirmation_key)
@@ -362,12 +366,20 @@ def _schedule_resend(conn: Connection, job: Row, now: datetime) -> None:
         raise ActivationResendBlocked("Utskicket pågår eller har ett osäkert resultat.")
     if job.state not in {"koat", "accepterat_av_smtp", "misslyckat"}:
         raise ActivationResendBlocked("Aktiveringsutskicket är inte längre aktuellt.")
-    if job.state == "misslyckat" and job.manual_retries >= MAX_MANUAL_RETRIES:
-        raise ActivationResendBlocked("Gränsen för manuella återförsök har nåtts.")
+    manual_retry = job.state == "misslyckat"
+    if manual_retry:
+        if job.manual_retries >= MAX_MANUAL_RETRIES:
+            raise ActivationResendBlocked("Gränsen för manuella återförsök har nåtts.")
+        if email_service.email_delivery_mode(job.email) == "disabled":
+            raise ActivationResendBlocked("E-postutskick till mottagaren är avstängda.")
 
     values = _queued_values(now)
     # Samma mottagare behåller tidigare försök och sitt manuella återförsöksutrymme.
     del values["attempts"]
+    # Markera bara reservationen i kön. När sändningen startar rensas markeringen
+    # så att senare automatiska försök inte kan återställa ett förbrukat försök.
+    if manual_retry or job.error_code == _MANUAL_RETRY_PENDING:
+        values["error_code"] = _MANUAL_RETRY_PENDING
     result = conn.execute(
         update(internal_activations_table)
         .where(
@@ -385,7 +397,7 @@ def _schedule_resend(conn: Connection, job: Row, now: datetime) -> None:
         .values(
             **values,
             history_version=activation.history_version + 1,
-            manual_retries=activation.manual_retries + int(job.state == "misslyckat"),
+            manual_retries=activation.manual_retries + int(manual_retry),
         )
     )
     if result.rowcount != 1:
@@ -723,6 +735,7 @@ def dispatch_next_activation(key: bytes) -> bool:
         return True
     state = "accepterat_av_smtp"
     error_code = None
+    manual_retries = row.manual_retries
     next_attempt_at = datetime.now(timezone.utc)
     try:
         if not _deliver_activation(row, claim_id, key):
@@ -731,6 +744,9 @@ def dispatch_next_activation(key: bytes) -> bool:
         state, error_code = "misslyckat", exc.code
         if exc.code == "smtp_osakert":
             state = "osakert"
+        elif exc.code == "smtp_avstangt":
+            if row.error_code == _MANUAL_RETRY_PENDING and manual_retries > 0:
+                manual_retries -= 1
         elif exc.retryable and row.attempts < len(RETRY_DELAYS_MINUTES):
             state = "koat"
             next_attempt_at = datetime.now(timezone.utc) + timedelta(
@@ -748,6 +764,7 @@ def dispatch_next_activation(key: bytes) -> bool:
             .values(
                 state=state,
                 error_code=error_code,
+                manual_retries=manual_retries,
                 history_version=activation.history_version + 1,
                 next_attempt_at=next_attempt_at,
                 claim_id=None,

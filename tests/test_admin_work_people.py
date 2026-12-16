@@ -844,7 +844,7 @@ def test_person_page_uses_activation_queue_status(people_db, state, minutes_left
     assert f" · {label}</li>" in body
 
 
-def test_internal_activation_reuses_worker_and_suppresses_duplicate_request(people_db):
+def test_internal_activation_reuses_worker_and_suppresses_duplicate_request(people_db, monkeypatch):
     engine = people_db
     pending_id = _account(engine, pending=True)
     activations = internal_activations_table
@@ -864,6 +864,16 @@ def test_internal_activation_reuses_worker_and_suppresses_duplicate_request(peop
             request_key="test-key",
         )
 
+    monkeypatch.setenv("DISABLE_EMAILS", "true")
+    with pytest.raises(people.PeopleError) as error:
+        request_activation()
+    assert error.value.status == 409
+    with engine.connect() as conn:
+        assert conn.scalar(select(activations.c.invitation_id)) == original_invitation
+        assert conn.scalar(select(activations.c.manual_retries)) == 0
+    assert _audit_rows(engine) == []
+
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
     assert request_activation() == {"mail_id": None, "status": "queued"}
     with engine.connect() as conn:
         invitation = conn.scalar(select(activations.c.invitation_id))

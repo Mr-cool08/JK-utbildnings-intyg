@@ -74,6 +74,105 @@ def test_retry_selects_current_failed_invitation_once(activation_job, monkeypatc
         assert not conn.scalars(select(functions.users_table.c.id)).all()
 
 
+@pytest.mark.parametrize("stop", ["DISABLE_EMAILS", "EMAILS_ADMIN_ONLY"])
+def test_activation_retry_checks_delivery_at_preview_and_confirmation(
+    activation_job, monkeypatch, stop,
+):
+    engine, pending_id, job_id = activation_job
+    sent = []
+
+    def send(recipient, *_args, **_kwargs):
+        sent.append(recipient)
+        return True
+
+    monkeypatch.setattr(email_service, "send_creation_email", send)
+    monkeypatch.setenv("ADMIN_EMAIL", "admin@example.com")
+    monkeypatch.setenv(stop, "true")
+    assert activation.dispatch_next_activation(KEY)
+    (failed,) = activation.activation_retry_candidates([job_id])
+    assert failed.error_code == "smtp_avstangt"
+    assert not failed.retryable
+
+    monkeypatch.setenv(stop, "false")
+    (preview,) = activation.activation_retry_candidates([job_id])
+    assert preview.retryable
+    monkeypatch.setenv(stop, "true")
+    assert "kan inte" in activation.retry_activation_attempt(job_id, preview.version, "test_admin")
+    with engine.begin() as conn, pytest.raises(activation.ActivationResendBlocked):
+        activation.request_pending_activation(conn, pending_id)
+    assert activation.activation_retry_candidates([job_id]) == [failed]
+    assert not activation.dispatch_next_activation(KEY)
+    assert sent == []
+
+    monkeypatch.setenv(stop, "false")
+    assert "har köats" in activation.retry_activation_attempt(job_id, preview.version, "test_admin")
+    assert activation.dispatch_next_activation(KEY)
+    assert sent == [TEST_EMAIL]
+
+
+@pytest.mark.parametrize("stop_at_transport", [False, True])
+def test_activation_retry_is_preserved_if_disabled_after_queueing(
+    activation_job, monkeypatch, stop_at_transport,
+):
+    _engine, _pending_id, job_id = activation_job
+
+    def reject(*_args, **_kwargs):
+        raise email_service.EmailDeliveryError("smtp_mottagare_avvisad", "Avvisat")
+
+    monkeypatch.setattr(email_service, "send_creation_email", reject)
+    assert activation.dispatch_next_activation(KEY)
+    (failed,) = activation.activation_retry_candidates([job_id])
+    assert "har köats" in activation.retry_activation_attempt(job_id, failed.version, "test_admin")
+    (queued,) = activation.activation_retry_candidates([job_id])
+    assert (queued.status, queued.error_code) == ("koat", None)
+    if stop_at_transport:
+        monkeypatch.setattr(email_service, "send_creation_email", lambda *_args, **_kwargs: False)
+    else:
+        monkeypatch.setenv("DISABLE_EMAILS", "true")
+    assert activation.dispatch_next_activation(KEY)
+    assert not activation.dispatch_next_activation(KEY)
+
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    monkeypatch.setattr(email_service, "send_creation_email", reject)
+    (blocked,) = activation.activation_retry_candidates([job_id])
+    assert blocked.error_code == "smtp_avstangt"
+    assert blocked.retryable
+    assert "har köats" in activation.retry_activation_attempt(job_id, blocked.version, "test_admin")
+    assert activation.dispatch_next_activation(KEY)
+    (exhausted,) = activation.activation_retry_candidates([job_id])
+    assert not exhausted.retryable
+
+
+def test_disabled_automatic_retry_does_not_restore_used_manual_retry(activation_job, monkeypatch):
+    engine, _pending_id, job_id = activation_job
+
+    def reject(*_args, **_kwargs):
+        raise email_service.EmailDeliveryError("smtp_mottagare_avvisad", "Avvisat")
+
+    def unavailable(*_args, **_kwargs):
+        raise email_service.EmailDeliveryError("smtp_anslutningsfel", "Fel", retryable=True)
+
+    monkeypatch.setattr(email_service, "send_creation_email", reject)
+    assert activation.dispatch_next_activation(KEY)
+    (failed,) = activation.activation_retry_candidates([job_id])
+    assert "har köats" in activation.retry_activation_attempt(job_id, failed.version, "test_admin")
+    monkeypatch.setattr(email_service, "send_creation_email", unavailable)
+    assert activation.dispatch_next_activation(KEY)
+    with engine.begin() as conn:
+        conn.execute(
+            update(activation.internal_activations_table)
+            .where(activation.activation.id == job_id)
+            .values(next_attempt_at=datetime.now(timezone.utc) - timedelta(seconds=1))
+        )
+    monkeypatch.setenv("DISABLE_EMAILS", "true")
+    assert activation.dispatch_next_activation(KEY)
+    monkeypatch.setenv("DISABLE_EMAILS", "false")
+    (exhausted,) = activation.activation_retry_candidates([job_id])
+    assert exhausted.error_code == "smtp_avstangt"
+    assert not exhausted.retryable
+    assert "kan inte" in activation.retry_activation_attempt(job_id, exhausted.version, "test_admin")
+
+
 def test_retry_confirm_rejects_changed_pending_recipient(activation_job, monkeypatch):
     _engine, _pending_id, job_id = activation_job
 

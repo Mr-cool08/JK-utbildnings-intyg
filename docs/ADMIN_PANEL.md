@@ -19,7 +19,10 @@ använder sina befintliga gränssnitt.
   Resultatet visas per fil. Godkända filer sparas direkt och ett nytt
   försök med samma uppladdningskvitto hoppar över redan sparade rader.
 - **Utskick och påminnelser** visar försök och resultat. Bekräftat återförsök
-  arbetar med det sparade verksamhetsobjektet. Påminnelseförhandsgranskningen
+  arbetar med det sparade verksamhetsobjektet. För misslyckade mejl i
+  aktiveringskön kan du göra ett manuellt återförsök när utskick till adressen
+  är tillåtna. Om utskicket stoppas av mejlinställningarna innan det skickas
+  finns försöket kvar när utskick tillåts igen. Påminnelseförhandsgranskningen
   använder jobbets urval utan att skicka meddelanden. Om ett raderingsbesked
   begärs kan resultatet följas i den administrativa historiken efter raderingen.
 - **Påminnelser** låter dig spara hur många månader före utgångsdatum som
