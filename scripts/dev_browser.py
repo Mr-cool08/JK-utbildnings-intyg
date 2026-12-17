@@ -1,4 +1,4 @@
-"""Förbered webbläsartesterna i utvecklingsserverns virtuella miljö."""
+"""Förbered webbläsartesterna i projektets virtuella Pythonmiljö."""
 
 import os
 import shutil

@@ -350,8 +350,19 @@ paketkommandona körs avbryter fortfarande uppdateringen.
 
 ### Tester vid uppdatering
 
-`jkupdate` (`scripts/update_app.py`) kör pytest innan appens containrar
-stoppas. Om förberedelserna eller testerna misslyckas avbryts uppdateringen.
+`jkupdate` (`scripts/update_app.py`) förbereder webbläsartesterna både i
+produktion och i utvecklingsläge. Skriptet installerar Playwright i projektets
+virtuella Pythonmiljö om det saknas, provstartar Chromium och hämtar
+webbläsaren vid behov. Behåll `DEV_MODE=false` i produktion.
+
+På Debian och Ubuntu installerar skriptet också saknade systembibliotek om
+det har behörighet, även med `ENABLE_OS_UPGRADE=false`. Om installationen
+kräver lösenord avbryts uppdateringen och skriptet visar vilket kommando
+du behöver köra.
+
+Skriptet kör sedan `python -m pytest -n auto -q -rs`. Sammanfattningen visar
+varför tester har hoppats över. Om förberedelserna eller testerna misslyckas
+avbryts uppdateringen innan appens containrar stoppas.
 
 Om `TEST_ADMIN_POSTGRES_URL` saknas eller är tom startar pytest en tillfällig
 PostgreSQL 16-container i Docker, oavsett `DEV_MODE`. Det gäller även när du
@@ -364,12 +375,6 @@ För en egen lokal testserver sätter du `TEST_ADMIN_POSTGRES_URL` till
 anslutningsadressen för databasen `postgres` på `127.0.0.1` eller `::1`.
 Utelämna frågeparametrar och använd ett konto som får skapa databaser.
 `pytest --collect-only` listar testerna utan att starta någon container.
-
-Endast med `DEV_MODE=true` provstartar `jkupdate` Chromium och installerar
-Playwright och Chromium vid behov. På Debian och Ubuntu installerar skriptet
-också saknade systembibliotek om det har behörighet, även med
-`ENABLE_OS_UPGRADE=false`. Om installationen kräver lösenord avbryts
-uppdateringen och skriptet visar vilket kommando du behöver köra.
 
 ### Efter testkörningen
 

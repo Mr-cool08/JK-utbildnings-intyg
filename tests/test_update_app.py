@@ -41,6 +41,7 @@ def _patch_main_runtime(
     monkeypatch.setattr(ua, "_run", fake_run)
     monkeypatch.setattr(ua, "_build_venv_command", lambda root, a, b: [venv_bin])
     monkeypatch.setattr(ua, "_find_requirements", lambda root: [])
+    monkeypatch.setattr(ua, "ensure_browser", lambda *_: None)
     monkeypatch.setenv("ENABLE_OS_UPGRADE", "false")
     if cron_marker is None:
         monkeypatch.setattr(ua, "_ensure_expiry_reminder_cron", lambda root: None)
@@ -146,7 +147,6 @@ def test_update_normalizes_admin_only_before_compose(monkeypatch):
     _patch_main_runtime(monkeypatch, calls)
     monkeypatch.setenv("DEV_MODE", "true")
     monkeypatch.setenv("EMAILS_ADMIN_ONLY", "  TRuE ")
-    monkeypatch.setattr(ua, "ensure_browser", lambda *_: None)
     fake_run = ua._run
 
     def check_env(cmd, **kwargs):
@@ -252,63 +252,48 @@ def test_disabled_os_upgrade_overrides_legacy_flag(monkeypatch):
     ua._run_os_upgrade_if_enabled()
 
 
-def test_main_runs_pytest_with_deterministic_test_env(monkeypatch):
+@pytest.mark.parametrize("dev_mode", ["false", "true"])
+def test_main_prepares_browser_before_isolated_pytest(monkeypatch, dev_mode):
     calls = []
-
-    def fake_run(cmd, check=True, **kwargs):
-        calls.append(
-            {
-                "cmd": list(cmd),
-                "cwd": kwargs.get("cwd"),
-                "env": kwargs.get("env"),
-            }
-        )
-        if list(cmd) == [
-            "docker",
-            "compose",
-            "-f",
-            "docker-compose.yml",
-            "config",
-            "--format",
-            "json",
-        ]:
-            services = {
-                "app": {},
-                "expiry_reminder": {},
-                "postgres": {},
-            }
-            return subprocess.CompletedProcess(
-                cmd,
-                0,
-                json.dumps({"name": "utbildningsintyg-test", "services": services}),
-                "",
-            )
-        return subprocess.CompletedProcess(cmd, 0)
-
-    monkeypatch.setattr(ua, "_run", fake_run)
-    monkeypatch.setattr(ua, "_build_venv_command", lambda root, a, b: ["Y"])
-    monkeypatch.setattr(ua, "_find_requirements", lambda root: [])
-    monkeypatch.setattr(ua, "_run_os_upgrade_if_enabled", lambda: None)
-    monkeypatch.setattr(ua, "_ensure_expiry_reminder_cron", lambda root: None)
-    monkeypatch.setattr(
-        subprocess,
-        "Popen",
-        lambda *args, **kwargs: type(
-            "P", (), {"terminate": lambda self: None, "wait": lambda self: None}
-        )(),
-    )
-    monkeypatch.setattr(ua.time, "sleep", lambda *_: None)
+    python = "venv/bin/python"
+    _patch_main_runtime(monkeypatch, calls, venv_bin=python)
+    monkeypatch.setenv("DEV_MODE", dev_mode)
     monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@postgres:5432/testdb")
-    monkeypatch.setenv("DEV_MODE", "false")
+    prepared = []
+    fake_run = ua._run
+
+    def prepare_browser(executable, root):
+        prepared.append((executable, root))
+
+    def check_run(cmd, **kwargs):
+        if "pytest" in cmd:
+            assert prepared == [(python, kwargs["cwd"])]
+            env = kwargs["env"]
+            assert env["DATABASE_URL"] == "sqlite:///:memory:"
+            assert env["DEV_MODE"] == "false"
+            assert env["DISABLE_EMAILS"] == "true"
+        return fake_run(cmd, **kwargs)
+
+    monkeypatch.setattr(ua, "ensure_browser", prepare_browser)
+    monkeypatch.setattr(ua, "_run", check_run)
 
     ua.main()
 
-    pytest_call = next(call for call in calls if call["cmd"] == ["Y", "-n", "auto", "-q"])
+    _index_of_command(calls, [python, "-m", "pytest", "-n", "auto", "-q", "-rs"])
 
-    assert pytest_call["env"] is not None
-    assert pytest_call["env"]["DATABASE_URL"] == "sqlite:///:memory:"
-    assert pytest_call["env"]["DEV_MODE"] == "false"
-    assert pytest_call["env"]["DISABLE_EMAILS"] == "true"
+
+def test_production_browser_failure_stops_before_pytest_and_deploy(monkeypatch):
+    calls = []
+    _patch_main_runtime(monkeypatch, calls)
+
+    def fail_browser(python, root):
+        raise RuntimeError("Chromium kunde inte starta")
+
+    monkeypatch.setattr(ua, "ensure_browser", fail_browser)
+    with pytest.raises(RuntimeError, match="Chromium kunde inte starta"):
+        ua.main()
+
+    assert not any({"pytest", "build", "stop", "up"} & set(cmd) for cmd, _ in calls)
 
 
 def test_main_runs_compose_up_without_scale_flags(monkeypatch):
@@ -334,10 +319,6 @@ def test_main_keeps_debug_stack_separate(monkeypatch, dev_mode, debug):
     _patch_main_runtime(
         monkeypatch, calls, compose_services=services, cron_marker="cron-ensure"
     )
-    prepared = []
-    monkeypatch.setattr(
-        ua, "ensure_browser", lambda python, root: prepared.append("webbläsare")
-    )
 
     if dev_mode is None:
         monkeypatch.delenv("DEV_MODE", raising=False)
@@ -360,12 +341,10 @@ def test_main_keeps_debug_stack_separate(monkeypatch, dev_mode, debug):
     assert not any("stop" in command for command in commands)
     assert [*prefix, *WAIT_UP, *services] in commands
     assert (["cron-ensure"] in commands) is not debug
-    assert prepared == (["webbläsare"] if debug else [])
 
 
-@pytest.mark.parametrize("dev_mode", ["true", "false"])
 @pytest.mark.parametrize("address", [None, "postgresql://postgres@127.0.0.1/postgres"])
-def test_updater_leaves_postgres_selection_to_pytest(monkeypatch, tmp_path, dev_mode, address):
+def test_updater_leaves_postgres_selection_to_pytest(monkeypatch, tmp_path, address):
     if address is None:
         monkeypatch.delenv("TEST_ADMIN_POSTGRES_URL", raising=False)
     else:
@@ -383,11 +362,8 @@ def test_updater_leaves_postgres_selection_to_pytest(monkeypatch, tmp_path, dev_
         assert env["DISABLE_EMAILS"] == "true"
 
     monkeypatch.setattr(ua, "_run", record)
-    ua._run_tests(tmp_path, {"DEV_MODE": dev_mode})
-    if dev_mode == "true":
-        assert calls == [["python", "-m", "pytest", "-n", "auto", "-q", "-rs"]]
-    else:
-        assert calls == [["pytest", "-n", "auto", "-q"]]
+    ua._run_tests(tmp_path)
+    assert calls == [["python", "-m", "pytest", "-n", "auto", "-q", "-rs"]]
 
 
 def test_main_prunes_only_its_compose_project_after_startup(monkeypatch):

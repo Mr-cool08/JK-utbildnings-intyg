@@ -12,7 +12,7 @@ The sequence executed by :func:`main` is:
 5. locate virtualenv commands
 6. find Python requirements
 7. install Python requirements found in the repo tree
-8. prepare Chromium in dev mode and run pytest
+8. prepare Playwright and Chromium, then run pytest with skip reasons
 9. pull latest images and read the Compose configuration
 10. retain the current app image and build before stopping any service
 11. wait for healthy services before starting the integration
@@ -226,16 +226,14 @@ def ensure_browser(python: str, root: Path) -> None:
     dev_browser.prepare_browser(python, probe, install)
 
 
-def _run_tests(root: Path, compose_env: dict[str, str]) -> None:
-    test_env = _build_pytest_environment(root)
-    if not _is_debug_environment(compose_env):
-        pytest = _build_venv_command(root, "pytest", "pytest.exe")
-        _run([*pytest, "-n", "auto", "-q"], cwd=root, env=test_env)
-        return
-
+def _run_tests(root: Path) -> None:
     python = _build_venv_command(root, "python", "python.exe")[0]
     ensure_browser(python, root)
-    _run([python, "-m", "pytest", "-n", "auto", "-q", "-rs"], cwd=root, env=test_env)
+    _run(
+        [python, "-m", "pytest", "-n", "auto", "-q", "-rs"],
+        cwd=root,
+        env=_build_pytest_environment(root),
+    )
 
 
 def _get_expiry_reminder_cron_schedule() -> str:
@@ -389,7 +387,7 @@ def _pull_changes(root: Path) -> None:
         ) from exc
 
 
-def _prepare_update(root: Path, compose_env: dict[str, str]) -> None:
+def _prepare_update(root: Path) -> None:
     time.sleep(5)
     _run_os_upgrade_if_enabled()
     _run(["docker", "system", "df"])
@@ -400,7 +398,7 @@ def _prepare_update(root: Path, compose_env: dict[str, str]) -> None:
         print(f"Installerar {requirement.relative_to(root)}")
         _run([*pip_cmd, "install", "-r", str(requirement)], cwd=root)
 
-    _run_tests(root, compose_env)
+    _run_tests(root)
 
 
 def _current_app(root: Path, env: dict[str, str]) -> str | None:
@@ -580,7 +578,7 @@ def main(*, integration: bool = False, no_pull: bool = False, rollback: str | No
     if rollback is None:
         if not no_pull:
             _pull_changes(root)
-        _prepare_update(root, compose_env)
+        _prepare_update(root)
 
     current_app = _current_app(root, compose_env)
     config = _read_compose_config(root, compose_env)
