@@ -1,58 +1,32 @@
-{% extends 'base.html' %}
-{% block title %}Skapa eller ansök om konto{% endblock %}
-{% block head %}
-    <meta name="description" content="Välj rätt väg för att skapa privatkonto eller ansöka om företagskonto i Utbildningsintygs portal.">
-{% endblock %}
-{% block content %}
-<section class="apply-hero" aria-labelledby="apply-title" data-motion="hero">
-    <div class="apply-hero-content">
-        <div class="apply-intro" data-motion-child>
-            <h1 id="apply-title">Skapa eller ansök om konto</h1>
-            <p>Privatkonto skapas direkt. Företagskonto kräver en ansökan.</p>
-        </div>
+{% extends 'registration_base.html' %}
+{% set page_title = 'Skapa konto' %}
+{% set description = 'Välj ett gratis privatkonto för dina egna intyg eller ansök om företagskonto för medarbetarnas intyg.' %}
+{% set step = 1 %}
 
-        <div class="apply-choice-panels" data-motion-group="apply-options">
-            <article class="apply-choice-card" data-motion-child>
-                <h2>Privatkonto</h2>
-                <p>För dig som vill hantera dina egna intyg.</p>
-                <ul>
-                    <li>Direkt registrering utan manuell granskning.</li>
-                    <li>Lösenord skapas via länk i e-post.</li>
-                    <li>Privatkonto är alltid gratis.</li>
-                </ul>
-                <a class="btn btn-secondary" href="{{ url_for('apply_standardkonto') }}" aria-label="Skapa privatkonto">Skapa privatkonto</a>
-            </article>
-
-            <article class="apply-choice-card" data-motion-child>
-                <h2>Företagskonto</h2>
-                <p>För organisationer som behöver hantera flera användare och intyg.</p>
-                <ul>
-                    <li>Ansökan granskas innan kontot aktiveras.</li>
-                    <li>Flera användare kan kopplas till samma organisation.</li>
-                    <li>Fakturaunderlag och företagsöversikt ingår.</li>
-                </ul>
-                <a class="btn btn-secondary" href="{{ url_for('apply_foretagskonto') }}" aria-label="Ansök om företagskonto">Ansök om företagskonto</a>
-            </article>
-        </div>
+{% block registration %}
+<section class="choice" aria-labelledby="apply-title">
+    <h1 id="apply-title" tabindex="-1">Skapa konto</h1>
+    <p class="lead">Vems utbildningsintyg vill du hantera?</p>
+    <div class="options" data-motion-group="apply-options">
+        <a class="option panel" data-account="private" href="{{ url_for('apply_standardkonto') }}">
+            {% include 'registration_certificate.svg' %}
+            <strong>Privatkonto</strong>
+            <span class="description">Samla och dela dina egna intyg.</span>
+            <span class="cost" title="Privatkonto är alltid gratis.">Gratis</span>
+            <span class="primary">Skapa privatkonto {{ icon('arrow') }}</span>
+            <span class="after">{{ icon('mail', 17) }} Aktivera via mejl</span>
+        </a>
+        <a class="option panel" data-account="company" href="{{ url_for('apply_foretagskonto') }}">
+            {% include 'registration_company.svg' %}
+            <strong>Företagskonto</strong>
+            <span class="description">Hantera medarbetarnas intyg.</span>
+            <span class="cost">Från 190 kr/mån exkl. moms</span>
+            <span class="primary">Ansök om företagskonto {{ icon('arrow') }}</span>
+            <span class="after">{{ icon('clock', 17) }} Vi granskar din ansökan</span>
+        </a>
     </div>
-</section>
-
-<section class="apply-steps" aria-labelledby="steps-title" data-motion="section">
-    <h2 id="steps-title">Så går det till</h2>
-    <ol class="apply-step-list" data-motion-group="apply-steps">
-        <li data-motion-child>
-            <h3>Välj kontotyp</h3>
-            <p>Privatkonto skapas direkt medan företagskonto går via ansökan.</p>
-        </li>
-        <li data-motion-child>
-            <h3>Bekräfta dina uppgifter</h3>
-            <p>Privatpersoner får en länk via e-post för att skapa lösenord. Företagskonton granskas innan aktivering.</p>
-        </li>
-        <li data-motion-child>
-            <h3>Kom igång</h3>
-            <p>När kontot är aktiverat kan du logga in och börja använda portalen.</p>
-        </li>
-    </ol>
+    {{ prices('Se alla företagspriser') }}
 </section>
 {% endblock %}
+
 <!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->

@@ -1,27 +1,16 @@
-{% extends 'base.html' %}
-{% block title %}Kontrollera din e-post – Utbildningsintyg{% endblock %}
-{% block head %}
-    <meta name="description" content="Verifiera ditt privatkonto via länken i mejlet innan du loggar in.">
-{% endblock %}
-{% block content %}
-<section class="apply-hero" aria-labelledby="verification-title">
-    <div class="apply-hero-content">
-        <div class="apply-intro">
-            <h1 id="verification-title">Kontrollera din e-post</h1>
-            <p>Ditt privatkonto är nästan klart. Vi har skickat ett verifieringsmejl till adressen du angav.</p>
-        </div>
+{% extends 'registration_base.html' %}
+{% set step = 3 %}
+{% set page_title = 'Kontrollera din e-post' %}
+{% set description = 'Aktivera ditt privatkonto via länken i verifieringsmejlet.' %}
 
-        <div class="form-card">
-            <div class="message success" role="status">
-                Verifiera kontot genom att öppna länken i mejlet. Om du inte hittar mejlet, kontrollera skräpposten eller prova att skapa kontot igen.
-            </div>
-            <p></p>
-
-            <div class="cta-actions">
-                <a class="btn" href="{{ url_for('login') }}">Fortsätt till inloggning</a>
-            </div>
-        </div>
-    </div>
+{% block registration %}
+<section class="result panel" aria-labelledby="verification-title">
+    <span class="seal">{{ icon('mail', 34) }}</span>
+    <h1 id="verification-title" tabindex="-1">{{ page_title }}</h1>
+    <p>Vi har skickat ett verifieringsmejl till adressen du angav. Verifiera kontot genom att öppna länken i mejlet. Där väljer du också ditt lösenord.</p>
+    <p>Saknas mejlet? Titta i skräpposten eller kontakta <a href="mailto:support@utbildningsintyg.se">supporten</a>.</p>
+    <a class="primary" href="{{ url_for('login') }}">Fortsätt till inloggning {{ icon('arrow') }}</a>
 </section>
 {% endblock %}
+
 <!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->

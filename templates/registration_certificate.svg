@@ -1,0 +1,57 @@
+<svg class="art diploma" aria-hidden="true" focusable="false"
+  xmlns="http://www.w3.org/2000/svg" width="216" height="144" viewBox="0 0 216 144">
+  <defs>
+    <linearGradient id="cover" x2=".28" y2="1">
+      <stop stop-color="#f1576a"/><stop offset="1" stop-color="#ac1720"/>
+    </linearGradient>
+    <linearGradient id="paper" x2=".23" y2="1">
+      <stop stop-color="white"/><stop offset="1" stop-color="#fff5ec"/>
+    </linearGradient>
+    <linearGradient id="gold" x2=".4" y2="1">
+      <stop stop-color="#ffdc84"/><stop offset="1" stop-color="#ef9423"/>
+    </linearGradient>
+    <linearGradient id="ribbon">
+      <stop stop-color="#b61727"/><stop offset="1" stop-color="#ed4252"/>
+    </linearGradient>
+    <filter id="shade" x="-30%" y="-30%" width="160%" height="170%">
+      <feDropShadow dx="0" dy="4" stdDeviation="3" flood-color="#8f301a" flood-opacity=".2"/>
+    </filter>
+  </defs>
+  <ellipse cx="106" cy="128" rx="72" ry="5" fill="#faeae7"/>
+  <path fill="#fff1ed" d="M37 99C15 59 59 20 100 19s93 11 89 58-43 50-78 48-59 2-74-26"/>
+  <g class="cover-hover">
+  <g class="cover" transform="rotate(8 110 72)">
+    <rect x="57" y="23" width="109" height="92" rx="8" fill="url(#cover)"/>
+    <rect x="60" y="26" width="103" height="86" rx="6" fill="none" stroke="#fd9c90"/>
+  </g>
+  </g>
+  <g class="paper-hover">
+  <g class="paper" transform="rotate(-9 96 76)" filter="url(#shade)">
+    <rect x="43" y="33" width="117" height="87" rx="6" fill="#d89f89"/>
+    <rect x="43" y="31" width="117" height="87" rx="6" fill="url(#paper)" stroke="#e8b993"/>
+    <path d="M55 38H148Q148 43 153 43V106Q148 106 148 111H55Q55 106 50 106V43Q55 43 55 38Z"
+          stroke="#edba82" stroke-width="1.5" fill="none"/>
+    <path d="M87 52 102 46l15 6-15 6Z" fill="#542f38"/>
+    <path d="M93 56v5q9 5 18 0v-5l-9 4Z" fill="#542f38"/>
+    <path d="M116 53v8" stroke="#bf751d" stroke-width="1.6"/>
+    <g stroke-linecap="round" fill="none">
+      <path d="M79 71h46" stroke="#a72d32" stroke-width="4.5"/>
+      <path d="M71 80h62M78 86h48" stroke="#d7b4a8" stroke-width="2.5"/>
+      <path class="signature" d="M66 101q10-2 9-7t-6 2 11 2q-4 5 4 1t5 2l9-1" stroke="#815459" stroke-width="1.5"/>
+    </g>
+  </g>
+  </g>
+  <g class="medal-hover">
+  <g class="medal" transform="translate(143 96) rotate(9)" filter="url(#shade)">
+    <path d="M-12 8l-5 24 9-5 6 8 3-25M1 9l4 25 6-8 9 4L12 7" fill="url(#ribbon)"/>
+    <path d="M0-21 5-18 10-18 13-14 18-12 18-6 21 0 18 5 18 10 13 13 10 18 5 18 0 21-5 18-10 18-13 13-18 10-18 5-21 0-18-6-18-11-13-14-10-18-5-18Z" fill="url(#gold)" stroke="#de821c"/>
+    <circle r="14" fill="#f3a332" stroke="#ffe2a1" stroke-width="2"/>
+    <path class="tick" d="M-7 0l5 5L7-5" fill="none" stroke="#fff9dc" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  </g>
+  <path fill="#f5b037" d="M34 22q0 10 9 10-9 0-9 10 0-10-9-10 9 0 9-10m146 49q0 7 7 7-7 0-7 7 0-7-7-7 7 0 7-7"/>
+  <path fill="#ec6269" d="M172 14q0 7 7 7-7 0-7 7 0-7-7-7 7 0 7-7"/>
+  <circle cx="23" cy="81" r="2.5" fill="#fb918d"/><circle cx="192" cy="47" r="3" fill="#ffcc80"/>
+</svg>
+
+<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->

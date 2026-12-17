@@ -1,0 +1,65 @@
+<svg class="art office" aria-hidden="true" focusable="false"
+  xmlns="http://www.w3.org/2000/svg" width="216" height="144" viewBox="0 0 216 144">
+  <defs>
+    <linearGradient id="wall" x1="0" x2=".4" y2="1">
+      <stop stop-color="#ff7b78"/><stop offset="1" stop-color="#d72b42"/>
+    </linearGradient>
+    <linearGradient id="side" x2=".3" y2="1">
+      <stop stop-color="#c62c39"/><stop offset="1" stop-color="#8d1d23"/>
+    </linearGradient>
+    <linearGradient id="front" x2=".35" y2="1">
+      <stop stop-color="#fff9eb"/><stop offset="1" stop-color="#ffe2bd"/>
+    </linearGradient>
+    <linearGradient id="leaves" x2=".5" y2="1">
+      <stop stop-color="#ffcf67"/><stop offset="1" stop-color="#f38a29"/>
+    </linearGradient>
+    <g id="lit"><rect width="7" height="10" rx="1"/><rect x="14" width="7" height="10" rx="1"/><rect x="28" width="7" height="10" rx="1"/></g>
+    <g id="dark"><rect width="8" height="9" rx="1"/><rect x="15" width="8" height="9" rx="1"/></g>
+    <g id="tree">
+      <path d="M-10 0Q-10-29 0-29T10 0a10 10 0 1 1-20 0" fill="url(#leaves)"/>
+      <path d="M0 19v-28M0 3l-5-5" stroke="#854226" stroke-width="2.5" stroke-linecap="round"/>
+    </g>
+  </defs>
+  <ellipse cx="108" cy="127" rx="79" ry="5" fill="#f9e6e2"/>
+  <path d="M32 100C9 55 53 24 101 26s92 5 87 58-52 38-79 39-63 2-77-23" fill="#fff0eb"/>
+  <circle class="sun" cx="146" cy="46" r="23" fill="#ffd584"/>
+  <path d="M38 61q0-6 7-6 7-16 17-2 10-1 10 8M149 63q0-8 9-7 7-11 16 1 7-1 8 6" fill="white"/>
+  <g class="tower">
+  <path d="M102 32V8" stroke="#714146" stroke-width="2.8" stroke-linecap="round"/>
+  <path class="flag" d="M103 9q7-4 14 0t12 0l-2 12q-5 3-11 0t-13 0" fill="#e43747"/>
+  <path d="M72 40 122 24l21 13v87H72Z" fill="url(#side)"/>
+  <path d="M71 40 122 24v100H71Z" fill="url(#wall)"/>
+  <path d="m71 40 51-16 21 13" fill="none" stroke="#a6212a" stroke-linejoin="round" stroke-linecap="round" stroke-width="3.5"/>
+  <g class="windows" fill="#fff2d6" transform="translate(79 49) skewY(-12)">
+    <use href="#lit"/><use href="#lit" y="17"/><use href="#lit" y="34"/>
+  </g>
+  <path d="M130 46v42m7-39v39" stroke="#ef8180" stroke-width="3" stroke-linecap="round" stroke-dasharray="7 7"/>
+  </g>
+  <g class="wing">
+  <path d="m45 74 40 7v43H45Z" fill="url(#front)" stroke="#e7ae89"/>
+  <path d="m43 74 43 7" stroke="#a52031" stroke-width="4.5" stroke-linecap="round"/>
+  <g class="windows" fill="#7b4447" transform="translate(53 84) skewY(10)">
+    <use href="#dark"/><use href="#dark" y="16"/>
+  </g>
+  </g>
+  <g class="wing">
+  <path d="M119 77l39-9 13 5v51h-52Z" fill="#eba778"/>
+  <path d="M119 77l39-9v56h-39Z" fill="url(#front)" stroke="#e7ae89"/>
+  <path d="m117 77 41-9 14 5" stroke="#ae2131" stroke-width="4.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <g class="windows" fill="#7b4447" transform="translate(127 86) skewY(-10)">
+    <use href="#dark"/><use href="#dark" y="16"/>
+  </g>
+  </g>
+  <rect x="85" y="96" width="34" height="28" fill="#a71b32"/>
+  <path d="M91 124v-22h22v22" fill="#66333d" stroke="#ffe0bd" stroke-width="2"/>
+  <path d="M102 102v22" stroke="#ffdaad" stroke-width="2"/>
+  <rect x="82" y="94" width="40" height="5" rx="1.4" fill="#ffb24c"/>
+  <path d="M32 125h151" stroke="#882931" stroke-width="3" stroke-linecap="round"/>
+  <use href="#tree" x="41" y="104"/>
+  <use href="#tree" x="170" y="104"/>
+  <path fill="#f4ab32" d="M55 19q0 10 9 10-9 0-9 10 0-10-9-10 9 0 9-10m129 53q0 7 7 7-7 0-7 7 0-7-7-7 7 0 7-7"/>
+  <path fill="#ed6669" d="M174 16q0 7 7 7-7 0-7 7 0-7-7-7 7 0 7-7"/>
+  <circle cx="23" cy="78" r="2.5" fill="#fb918d"/><circle cx="192" cy="47" r="3" fill="#ffcc80"/>
+</svg>
+
+<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->

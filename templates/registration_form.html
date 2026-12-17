@@ -1,0 +1,88 @@
+{% extends 'registration_base.html' %}
+{% set step = 2 %}
+
+{% macro field(key, label, placeholder, type='text', autocomplete='', hint='', rows=0, limit=0, optional=false) -%}
+    {% set invalid = field_errors.get(key) %}
+    <div class="field{% if rows %} wide{% endif %}">
+        <label for="{{ key }}">
+            {{ label }}{% if optional %} <span>(valfritt)</span>{% endif %}
+            <span class="field-mark">{{ icon('check', 15) }}</span>
+        </label>
+        <div class="control">
+            {% if rows %}<textarea rows="{{ rows }}"{% else %}<input type="{{ type }}"{% endif %}
+                id="{{ key }}" name="{{ key }}" placeholder="{{ placeholder }}"
+                {% if not optional %}required{% endif %}
+                {% if autocomplete %}autocomplete="{{ autocomplete }}"{% endif %}
+                {% if key in ('orgnr', 'personnummer') %}inputmode="numeric"{% endif %}
+                {% if limit %}maxlength="{{ limit }}"{% endif %}
+                aria-invalid="{{ 'true' if invalid else 'false' }}"
+                aria-describedby="{% if hint %}{{ key }}-hint {% endif %}{{ key }}-error"
+                {% if rows %}>{{ form_data[key] }}</textarea>{% else %}value="{{ form_data[key] }}">{% endif %}
+        </div>
+        {% if hint %}<small id="{{ key }}-hint">{{ hint }}</small>{% endif %}
+        <small class="field-message" id="{{ key }}-error" role="alert"></small>
+    </div>
+{%- endmacro %}
+
+{% block registration %}
+<div class="direct">
+    <aside class="explanation" aria-labelledby="apply-title">
+        <div class="art-window">
+            {% if company %}{% include 'registration_company.svg' %}{% else %}{% include 'registration_certificate.svg' %}{% endif %}
+        </div>
+        <h1 id="apply-title" tabindex="-1">{{ page_title }}{% if not company %} <span class="free">Gratis</span>{% endif %}</h1>
+        <p>{{ description }}</p>
+        <div class="rate">
+            {% if company %}Från 190 kr/mån exkl. moms {{ prices('Visa priser') }}{% else %}Gratis{% endif %}
+        </div>
+    </aside>
+    <div class="panel form-panel">
+        <span class="panel-shell" aria-hidden="true"></span>
+        <nav class="switch" aria-label="Kontotyp">
+            {% for key, endpoint, symbol, label in [
+                ('private', 'apply_standardkonto', 'person', 'Privatkonto'),
+                ('company', 'apply_foretagskonto', 'building', 'Företagskonto')
+            ] %}
+                {% set selected = (key == 'company') == company %}
+                <a data-account="{{ key }}" href="{{ url_for(endpoint) }}"{% if selected %} aria-current="page"{% endif %}>
+                    {% if selected %}<span aria-hidden="true" class="selector"></span>{% endif %}
+                    {{ icon(symbol, 18) }}{{ label }}
+                </a>
+            {% endfor %}
+        </nav>
+        <form class="apply-form" method="post" action="{{ url_for('apply_foretagskonto' if company else 'apply_standardkonto') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            {% if form_errors %}
+                <div class="message error" role="alert" tabindex="-1">
+                    <ul>{% for error in form_errors %}<li>{{ error }}</li>{% endfor %}</ul>
+                </div>
+            {% endif %}
+            <section class="fields contact">
+                {% if company %}<h2 class="wide">Dina kontaktuppgifter</h2>{% endif %}
+                {{ field('name', 'Fullständigt namn', 'För- och efternamn', autocomplete='name') }}
+                {{ field('email', 'E-postadress', 'namn@exempel.se', type='email', autocomplete='email') }}
+            </section>
+            {% block account_fields %}{% endblock %}
+            <div>
+                <div class="consent">
+                    <input type="checkbox" name="terms_confirmed" id="terms_confirmed" value="1" required
+                           {% if form_data.terms_confirmed %}checked{% endif %}
+                           aria-invalid="{{ 'true' if field_errors.terms_confirmed else 'false' }}"
+                           aria-describedby="terms_confirmed-error">
+                    <label for="terms_confirmed">
+                        Jag har läst och förstått
+                        <a href="{{ url_for('terms_of_service') }}" target="_blank" rel="noopener">användarvillkoren</a> och
+                        <a href="{{ url_for('gdpr_info') }}" target="_blank" rel="noopener">GDPR-policyn</a>.
+                    </label>
+                </div>
+                <small class="field-message" id="terms_confirmed-error" role="alert"></small>
+            </div>
+            <button type="submit" class="primary" data-pending="{{ 'Skickar ansökan…' if company else 'Skapar konto…' }}">
+                <span>{{ 'Skicka ansökan' if company else 'Skapa privatkonto' }}</span>{{ icon('arrow') }}
+            </button>
+        </form>
+    </div>
+</div>
+{% endblock %}
+
+<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->
