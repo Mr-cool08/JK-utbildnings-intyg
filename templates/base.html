@@ -140,7 +140,8 @@
             <div class="nav-links">
                 {% set private_page = session.get('user_logged_in') and request.path.startswith('/dashboard') %}
                 {% if session.get('supervisor_logged_in') and not private_page %}
-                    <a class="nav-link {% if request.endpoint == 'supervisor_dashboard' %}is-active{% endif %}" href="{{ url_for('supervisor_dashboard') }}">Företagsportal</a>
+                    <a href="{{ url_for('supervisor_dashboard') }}"
+                       {% if request.endpoint == 'supervisor_dashboard' %}class="nav-link is-active" aria-current="page"{% else %}class="nav-link"{% endif %}>Företagsportal</a>
                     <a href="{{ url_for('account_settings.company') }}"
                        {% if request.endpoint == 'account_settings.company' %}class="nav-link is-active" aria-current="page"{% else %}class="nav-link"{% endif %}>Inställningar</a>
                     <a href="/logout">Logga ut</a>

@@ -55,6 +55,15 @@ def test_settings_navigation_support_and_forms_are_scoped_to_account(company):
     assert "Exempelnamn" not in target.query
 
 
+def test_company_dashboard_marks_only_the_portal_link_as_current():
+    with app.test_request_context("/foretagskonto"):
+        session.update(supervisor_logged_in=True)
+        html = render_template("base.html")
+    nav = html.split('<div class="nav-links">', 1)[1].split("</div>", 1)[0]
+    assert nav.count('aria-current="page"') == 1
+    assert re.search(r'<a [^>]*aria-current="page"[^>]*>Företagsportal</a>', nav)
+
+
 def test_missing_primary_address_does_not_count_as_an_active_recipient():
     html = _settings(company=True, email=None, enabled=True)
     assert "Huvudadress saknas" in html
@@ -104,6 +113,45 @@ def test_disconnect_error_is_visible_only_for_selected_connection():
     selected = html.split("<details open>", 1)[1].split("</details>", 1)[0]
     assert "Kopplingen kunde inte tas bort." in selected
     assert 'name="connection_proof" value="second"' in selected
+
+
+def test_disconnect_error_focus_and_keyboard_navigation():
+    playwright = pytest.importorskip("playwright.sync_api")
+    html = _settings(
+        form={"connection_id": "1"},
+        settings_error="Kopplingen kunde inte tas bort. Ladda om sidan.",
+        failed_action="disconnect",
+        supervisor_connections=[
+            {"connection_id": 1, "supervisor_name": "Exempelbolaget AB", "action_proof": "proof"},
+        ],
+    )
+    client = app.test_client()
+
+    def intercept(route):
+        url = urlsplit(route.request.url)
+        if url.hostname != "localhost":
+            route.abort()
+        elif url.path.startswith("/static/"):
+            with client.get(url.path) as response:
+                route.fulfill(body=response.get_data(), content_type=response.content_type)
+        else:
+            route.fulfill(status=400, body=html, content_type="text/html; charset=utf-8")
+
+    with playwright.sync_playwright() as driver:
+        browser = driver.chromium.launch()
+        try:
+            page = browser.new_page(locale="sv-SE")
+            page.route("**/*", intercept)
+            page.goto("http://localhost/dashboard/installningar")
+            error = page.get_by_role("alert")
+            playwright.expect(error).to_be_focused()
+            playwright.expect(error).to_be_in_viewport()
+            page.keyboard.press("Tab")
+            button = page.get_by_role("button", name="Bekräfta borttagning")
+            playwright.expect(button).to_be_focused()
+            playwright.expect(button).to_have_css("background-image", "none")
+        finally:
+            browser.close()
 
 
 def test_settings_reopens_invalid_form_without_echoing_password():

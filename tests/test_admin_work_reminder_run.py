@@ -50,10 +50,15 @@ def configured_reminders(monkeypatch, reminder_environment):
     def private(email, *_args, **_kwargs):
         calls.append(("private", email))
 
-    def supervisor(email, *_args, **_kwargs):
+    def notice(email):
         calls.append(("supervisor", email))
 
+    def supervisor(email, *_args, delivery_guard, **_kwargs):
+        with delivery_guard:
+            notice(email)
+
     monkeypatch.setattr(reminders.email_service, "send_certificate_expiry_summary_email", private)
+    monkeypatch.setattr(reminders.email_service, "send_supervisor_expiry_notice", notice)
     monkeypatch.setattr(reminders.email_service, "send_supervisor_expiry_summary_email", supervisor)
     return calls
 
@@ -184,14 +189,14 @@ def test_known_smtp_failure_retries_only_the_unsent_recipient(
     empty_db, configured_reminders, monkeypatch,
 ):
     pdf_id = _insert_certificate(empty_db, with_company=True)
-    successful_company_send = reminders.email_service.send_supervisor_expiry_summary_email
+    successful_company_send = reminders.email_service.send_supervisor_expiry_notice
 
     def failed(*_args, **_kwargs):
         raise reminders.email_service.EmailDeliveryError(
             "smtp_mottagare_avvisad", "hemlig SMTP-detalj", retryable=True,
         )
 
-    monkeypatch.setattr(reminders.email_service, "send_supervisor_expiry_summary_email", failed)
+    monkeypatch.setattr(reminders.email_service, "send_supervisor_expiry_notice", failed)
     failed_result = _schedule()
     assert failed_result.failed_emails == 1
     assert failed_result.error_codes == ("smtp_mottagare_avvisad",)
@@ -201,7 +206,7 @@ def test_known_smtp_failure_retries_only_the_unsent_recipient(
     assert "hemlig SMTP-detalj" not in str(first_run["result"])
 
     monkeypatch.setattr(
-        reminders.email_service, "send_supervisor_expiry_summary_email", successful_company_send,
+        reminders.email_service, "send_supervisor_expiry_notice", successful_company_send,
     )
     selection = _preview()
     statuses = {row.recipient_type: row.status for row in selection.recipients}
@@ -515,6 +520,33 @@ def test_pausable_recipients_get_same_details_as_primary_at_handoff(
     assert "2027-02-01" in messages["hr@example.com"]
 
 
+def test_extra_without_portal_cannot_fall_back_to_a_neutral_notice(
+    empty_db, configured_reminders, monkeypatch,
+):
+    pdf_id, company_id = _linked_account(empty_db, private=False, main=False)
+    with empty_db.begin() as conn:
+        conn.execute(company_reminder_recipients_table.insert().values(
+            company_id=company_id, email="hr@example.com", status="active",
+        ))
+    original = reminders._owner_recipients
+
+    def unbound(*args, **kwargs):
+        recipients = original(*args, **kwargs)
+        for recipient in recipients:
+            recipient.portal_login_id = None
+        return recipients
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reminders, "_owner_recipients", unbound)
+        result = _schedule()
+    assert result.skipped_changed == 1
+    assert result.sent_supervisor_emails == 0
+    assert not configured_reminders
+    assert _certificate_month(empty_db, pdf_id) is None
+    assert _schedule().sent_supervisor_emails == 1
+    assert configured_reminders == [("supervisor", "hr@example.com")]
+
+
 def test_no_active_addresses_then_only_verified_extra(empty_db, configured_reminders):
     pdf_id, company_id = _linked_account(empty_db, private=False, main=False)
     extra = company_reminder_recipients_table
@@ -600,12 +632,12 @@ def test_extra_receipts_survive_reinvitation_and_promotion(
     sent = []
 
     def deliver(email, name, users, *, months, delivery_guard):
-        assert delivery_guard is not None
-        sent.append((email, name, users, months))
-        if email == "chef@example.com" and len(sent) == 3:
-            raise reminders.email_service.EmailDeliveryError(
-                "smtp_mottagare_avvisad", "Fel i test", retryable=True,
-            )
+        with delivery_guard:
+            sent.append((email, name, users, months))
+            if email == "chef@example.com" and len(sent) == 3:
+                raise reminders.email_service.EmailDeliveryError(
+                    "smtp_mottagare_avvisad", "Fel i test", retryable=True,
+                )
         return True
 
     monkeypatch.setattr(reminders.email_service, "send_supervisor_expiry_summary_email", deliver)
@@ -854,18 +886,18 @@ def test_company_retry_with_only_hash_linked_certificate_left(
     }
 
     sent = []
-
-    def capture(email, _name, groups, **_kwargs):
-        names = [item["display_name"] for group in groups for item in group["certificates"]]
-        sent.append((email, names))
-
-    monkeypatch.setattr(reminders.email_service, "send_supervisor_expiry_summary_email", capture)
+    monkeypatch.setattr(reminders.email_service, "send_supervisor_expiry_notice", sent.append)
     result = _confirm(preview.confirmation)
     assert result.sent_supervisor_emails == 1
     assert result.updated_certificates == 2
     assert result.skipped_changed == 0
     assert result.error_codes == ()
-    assert sent == [("foretag@example.com", ["Andra intyget.pdf"])]
+    assert sent == ["foretag@example.com"]
+    with empty_db.connect() as conn:
+        receipts = reminder_deliveries_table.c
+        assert dict(conn.execute(select(receipts.pdf_id, receipts.attempts).where(
+            receipts.recipient_type == "supervisor", receipts.status == "accepted",
+        )).all()) == {first: 1, second: 1}
     assert _certificate_month(empty_db, first) == _certificate_month(empty_db, second) == "2026-12"
 
 

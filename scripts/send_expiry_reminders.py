@@ -1534,6 +1534,11 @@ def _send_reminder_recipient(
             _sort_certificates([item.preview.summary() for item in certificates]),
             months=recipient.months,
         )
+    elif recipient.portal_login_id is None:
+        # Bara fristående äldre medlemsrader får en neutral påminnelse.
+        if recipient.recipient_type != "supervisor":
+            raise ReminderSelectionChanged
+        sent = email_service.send_supervisor_expiry_notice(recipient.resolved_email)
     else:
         users: dict[str, SupervisorReminderGroup] = {}
         for item in certificates:
@@ -1541,13 +1546,10 @@ def _send_reminder_recipient(
                 item.owner_hash, {"user_name": item.owner_name, "certificates": []},
             )
             entry["certificates"].append(item.preview.summary())
-        guard = None
-        if recipient.portal_login_id is not None:
-            guard = _company_delivery_guard(recipient, certificates, selection, now)
         sent = email_service.send_supervisor_expiry_summary_email(
             recipient.resolved_email, recipient.recipient_name,
             _sort_supervisor_user_groups(users), months=recipient.months,
-            delivery_guard=guard,
+            delivery_guard=_company_delivery_guard(recipient, certificates, selection, now),
         )
     # Existing callers and test doubles can return None on a successful send.
     return sent is not False

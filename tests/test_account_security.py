@@ -1,3 +1,4 @@
+import hmac
 import re
 from datetime import datetime, timedelta, timezone
 from secrets import token_urlsafe
@@ -17,6 +18,7 @@ from functions.password_resets import (
     reset_password_with_token, reset_supervisor_password_with_token,
 )
 from services import account_email_changes as changes
+from services.account_security import session_proof
 from test_supervisor_features import _capture_supervisor_share
 
 
@@ -84,6 +86,33 @@ def _login(client, path, password):
         data = {"orgnr": _ORG}
     assert client.get(login).status_code == 200
     return _post(client, login, password=password, **data)
+
+
+@pytest.mark.parametrize("kind", ["private", "company"])
+def test_existing_session_signatures_survive_upgrade_until_revoked(kind, monkeypatch):
+    key = token_urlsafe(32)
+    monkeypatch.setattr(app, "secret_key", key)
+    stored = hash_password(token_urlsafe(16))
+    legacy = f"{kind}-session:7:{stored}".encode()
+    expected = hmac.digest(key.encode(), legacy, "sha256").hex()
+    with app.app_context():
+        assert session_proof(kind, 7, stored, 0) == expected
+        assert session_proof(kind, 7, stored, 1) != expected
+
+
+@pytest.mark.parametrize("path", _PATHS)
+def test_settings_redirect_to_the_mounted_portal(accounts, path):
+    client = app.test_client()
+    assert _login(client, path, accounts).status_code == 302
+    fields = {"action": "save_reminders", "period": "default"}
+    mount = {"SCRIPT_NAME": "/intyg"}
+    for csrf in (False, True):
+        if csrf:
+            with client.session_transaction() as state:
+                fields["csrf_token"] = state["csrf_token"]
+        response = client.post(path, data=fields, environ_overrides=mount)
+        assert response.status_code == 302
+        assert response.location == "/intyg" + path
 
 
 def _link(messages):

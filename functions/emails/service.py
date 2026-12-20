@@ -534,28 +534,37 @@ def send_certificate_expiry_summary_email(
     return send_email(to_email, title, body)
 
 
+_SUPERVISOR_EXPIRY_TITLE = "Påminnelse om att kontrollera intyg"
+
+
+def _supervisor_expiry_body(
+    company: str | None = None, users: Sequence[dict[str, Any]] = (),
+) -> str:
+    return render_email(
+        "supervisor_expiry.html", _SUPERVISOR_EXPIRY_TITLE,
+        url=build_app_url("/foretagskonto"), label="Öppna företagskonto",
+        company=company, users=users,
+    )
+
+
+def send_supervisor_expiry_notice(to_email: str) -> bool:
+    """Skicka enbart portallänken till en äldre, fristående företagsadress."""
+    return send_email(to_email, _SUPERVISOR_EXPIRY_TITLE, _supervisor_expiry_body())
+
+
 def send_supervisor_expiry_summary_email(
     to_email: str,
     company_name: str,
     expiring_by_user: Sequence[dict[str, Any]],
     *,
+    delivery_guard: AbstractContextManager[None],
     months: int = 6,
-    delivery_guard: AbstractContextManager[None] | None = None,
 ) -> bool:
     """Skicka intygsuppgifter endast med behörighetskontroll vid överlämningen."""
-
-    title = "Påminnelse om att kontrollera intyg"
-    body = render_email(
-        "supervisor_expiry.html",
-        title,
-        company=company_name if delivery_guard is not None else None,
-        users=expiring_by_user if delivery_guard is not None else (),
-        url=build_app_url("/foretagskonto"),
-        label="Öppna företagskonto",
-    )
-    if delivery_guard is not None:
-        return send_email(to_email, title, body, delivery_guard=delivery_guard)
-    return send_email(to_email, title, body)
+    if delivery_guard is None:
+        raise ValueError("En företagssammanfattning kräver behörighetskontroll.")
+    body = _supervisor_expiry_body(company=company_name, users=expiring_by_user)
+    return send_email(to_email, _SUPERVISOR_EXPIRY_TITLE, body, delivery_guard=delivery_guard)
 
 
 def send_pdf_share_email(

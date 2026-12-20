@@ -17,6 +17,10 @@ from services import account_security as security
 
 
 account_settings = Blueprint("account_settings", __name__)
+_PORTAL_ENDPOINTS = {
+    "private": ("login", "dashboard", ".private"),
+    "company": ("supervisor_login", "supervisor_dashboard", ".company"),
+}
 _SECURITY_ACTIONS = {
     "change_email", "cancel_email", "resend_email", "change_password", "logout_all",
 }
@@ -75,29 +79,29 @@ def _perform(kind: str, owner: reminders.Owner, action: str) -> str:
 
 def _settings(kind: str) -> ResponseReturnValue:
     company = kind == "company"
-    login = url_for("supervisor_login" if company else "login")
+    login, dashboard, settings = _PORTAL_ENDPOINTS[kind]
     owner = current_app.extensions[f"{kind}_session_identity"]()
     if owner is None:
-        return redirect(login)
+        return redirect(url_for(login))
     error = None
     action = request.form.get("action", "")
     if request.method == "POST":
         if not validate_csrf_token():
             flash(_FORM_EXPIRED, "error")
-            return redirect(request.path)
+            return redirect(url_for(settings))
         try:
             message = _perform(kind, owner, action)
         except (security.SecurityError, reminders.ReminderError) as exc:
             error = str(exc)
         else:
             flash(message, "success")
-            return redirect(login if action == "logout_all" else request.path)
+            return redirect(url_for(login if action == "logout_all" else settings))
     try:
         contact = security.details(kind, owner)
         preferences = reminders.details(owner, company=company)
     except (security.SecurityError, reminders.ReminderError) as exc:
         flash(str(exc), "error")
-        return redirect(url_for("supervisor_dashboard" if company else "dashboard"))
+        return redirect(url_for(dashboard))
     connections = [] if company else functions.list_user_supervisor_connections(owner[1])
     for row in connections:
         row["action_proof"] = company_link_selection_proof(

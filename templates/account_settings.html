@@ -21,7 +21,7 @@
 
 {% macro show_error() %}
     {% set error.shown = true %}
-    <p class="settings-error" role="alert">{{ settings_error }}</p>
+    <p class="settings-error" role="alert" tabindex="-1">{{ settings_error }}</p>
 {% endmacro %}
 
 {% macro form_data(action, recipient_id=none) %}

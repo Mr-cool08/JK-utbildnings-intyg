@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from html import unescape
 
+import pytest
 from flask import Flask, current_app, request
 
 from functions.emails import service as email_service
@@ -144,26 +145,21 @@ def test_send_certificate_expiry_summary_email(monkeypatch):
     assert "https://staging.utbildningsintyg.se/dashboard" in normalized_body
 
 
-def test_send_supervisor_expiry_summary_email(monkeypatch):
+def test_supervisor_expiry_summary_requires_delivery_guard(monkeypatch):
+    captured = _capture_send_email(monkeypatch)
+    with pytest.raises(ValueError, match="behörighetskontroll"):
+        email_service.send_supervisor_expiry_summary_email(
+            "foretag@example.com", "AT&T AB", [{"user_name": "Anna Andersson"}],
+            delivery_guard=None,
+        )
+    assert not captured
+
+
+def test_send_supervisor_expiry_notice(monkeypatch):
     captured = _capture_send_email(monkeypatch)
     monkeypatch.setenv("BASE_URL", "https://staging.utbildningsintyg.se")
 
-    email_service.send_supervisor_expiry_summary_email(
-        "foretag@example.com",
-        "AT&T AB",
-        [
-            {
-                "user_name": "Anna Andersson",
-                "certificates": [
-                    {
-                        "display_name": "Truckkort",
-                        "expires_on": "2026-08-10",
-                    }
-                ],
-            }
-        ],
-        months=6,
-    )
+    email_service.send_supervisor_expiry_notice("foretag@example.com")
 
     normalized_body = " ".join(captured["body"].split())
 

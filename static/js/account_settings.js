@@ -14,6 +14,10 @@ function updateReminderPeriod() {
 period.addEventListener('change', updateReminderPeriod);
 updateReminderPeriod();
 
-document.querySelector('.settings-error')?.scrollIntoView({ block: 'center' });
+const settingsError = document.querySelector('.settings-error');
+if (settingsError) {
+    settingsError.focus({ preventScroll: true });
+    settingsError.scrollIntoView({ block: 'center' });
+}
 
 // # Copyright (c) Liam Suorsa and Mika Suorsa

@@ -34,6 +34,10 @@ _INVALID_INVITE = "Inbjudan har gått ut eller är redan använd. Be företaget 
 _INVITE_LIFETIME = 24 * 60 * 60
 _MAIL_WINDOW = 10 * 60
 _MAIL_LIMIT = 10
+_STATUS_CHANGES = {
+    ("pause", "active"): ("paused", "Mottagaren har pausats."),
+    ("resume", "paused"): ("active", "Mottagaren är aktiv."),
+}
 
 
 class ReminderError(ValueError):
@@ -148,10 +152,16 @@ def _address(value: str) -> str:
 
 
 def _send(address: str, name: str, token: str | None = None) -> str:
-    title = "Bekräfta påminnelser för företaget" if token else "Test av påminnelser"
-    url = None
     if token:
+        title = "Bekräfta påminnelser för företaget"
         url = mail.build_app_url(url_for("account_settings.confirm", token=token))
+        success = "Inbjudan har skickats."
+        failure = "Inbjudan kunde inte skickas. Välj Skicka igen för att försöka på nytt."
+    else:
+        title = "Test av påminnelser"
+        url = None
+        success = "Testmejlet har skickats."
+        failure = "Testmejlet kunde inte skickas. Försök igen senare."
     body = mail.render_email(
         "reminder_recipient.html", title, company_name=name, url=url, label="Visa inbjudan",
     )
@@ -160,12 +170,8 @@ def _send(address: str, name: str, token: str | None = None) -> str:
     except (RuntimeError, ValueError, OSError):
         sent = False
     if not sent:
-        if token:
-            raise ReminderError(
-                "Inbjudan kunde inte skickas. Välj Skicka igen för att försöka på nytt."
-            )
-        raise ReminderError("Testmejlet kunde inte skickas. Försök igen senare.")
-    return "Inbjudan har skickats." if token else "Testmejlet har skickats."
+        raise ReminderError(failure)
+    return success
 
 
 def _invitation(token: str) -> dict[str, Any]:
@@ -211,10 +217,11 @@ def manage_recipients(
             if action == "remove":
                 conn.execute(delete(recipients).where(match))
                 return "Mottagaren har tagits bort."
-            if (action, row.status) in (("pause", "active"), ("resume", "paused")):
-                status = "paused" if action == "pause" else "active"
+            change = _STATUS_CHANGES.get((action, row.status))
+            if change:
+                status, message = change
                 conn.execute(update(recipients).where(match).values(status=status))
-                return "Mottagaren har pausats." if action == "pause" else "Mottagaren är aktiv."
+                return message
             if action == "resend" and row.status == "pending":
                 token = secrets.token_urlsafe(32)
                 conn.execute(update(recipients).where(match).values(**_invitation(token)))

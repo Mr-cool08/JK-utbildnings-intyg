@@ -245,16 +245,17 @@ def _capture_email_calls(monkeypatch):
         )
 
     def _fake_supervisor_email(
-        to_email, company_name, expiring_by_user, *, months=6, delivery_guard=None,
+        to_email, company_name, expiring_by_user, *, months=6, delivery_guard,
     ):
-        supervisor_calls.append(
-            {
-                "to_email": to_email,
-                "company_name": company_name,
-                "expiring_by_user": expiring_by_user,
-                "months": months,
-            }
-        )
+        with delivery_guard:
+            supervisor_calls.append(
+                {
+                    "to_email": to_email,
+                    "company_name": company_name,
+                    "expiring_by_user": expiring_by_user,
+                    "months": months,
+                }
+            )
 
     monkeypatch.setattr(
         expiry_reminders.email_service,
@@ -521,9 +522,9 @@ def test_expiry_reminders_send_single_private_summary_email(empty_db, monkeypatc
     assert all(row.last_expiry_reminder_sent_at is not None for row in rows)
 
 
+@pytest.mark.parametrize("revoke_at_handoff", [False, True])
 def test_expiry_reminders_send_single_company_summary_email_for_connected_users(
-    empty_db,
-    monkeypatch,
+    empty_db, monkeypatch, revoke_at_handoff,
 ):
     _set_reminder_config(monkeypatch, enabled=True)
     _, supervisor_calls = _capture_email_calls(monkeypatch)
@@ -568,9 +569,26 @@ def test_expiry_reminders_send_single_company_summary_email_for_connected_users(
         filename="erik.pdf",
         expires_on=date(2026, 9, 15),
     )
+    if revoke_at_handoff:
+        send = expiry_reminders.email_service.send_supervisor_expiry_summary_email
+
+        def revoke(*args, **kwargs):
+            links = functions.supervisor_connections_table
+            with empty_db.begin() as conn:
+                conn.execute(links.delete().where(links.c.user_personnummer == erik_hash))
+            return send(*args, **kwargs)
+
+        monkeypatch.setattr(
+            expiry_reminders.email_service, "send_supervisor_expiry_summary_email", revoke,
+        )
 
     result = expiry_reminders.run_expiry_reminder_job(today=today, reminder_months=6)
 
+    if revoke_at_handoff:
+        assert result.skipped_changed == 1
+        assert result.sent_supervisor_emails == 0
+        assert not supervisor_calls
+        return
     assert result.sent_supervisor_emails == 1
     assert len(supervisor_calls) == 1
     assert supervisor_calls[0]["company_name"] == "Företag AB"
@@ -805,7 +823,7 @@ def test_expiry_reminders_admin_report_resolves_hashed_company_email_lookup(
 
     monkeypatch.setattr(
         expiry_reminders.email_service,
-        "send_supervisor_expiry_summary_email",
+        "send_supervisor_expiry_notice",
         _failing_supervisor_email,
     )
 

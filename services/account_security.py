@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
-from hmac import compare_digest, digest
+from hashlib import sha256
+from hmac import compare_digest
 
 from flask import current_app, session
+from itsdangerous import HMACAlgorithm
 from sqlalchemy import DateTime, Table, func, select, update
 from sqlalchemy.engine import Connection, Row
 
@@ -24,6 +26,7 @@ from services import admin_work_people as people
 
 _ACCOUNTS = {"private": users_table, "company": supervisors_table}
 _PROOFS = {"private": "private_proof", "company": "supervisor_proof"}
+_SESSION_SIGNATURE = HMACAlgorithm(sha256)
 _CHECK_WINDOW = timedelta(minutes=15)
 _ACCOUNT_ERROR = "Kontot har ändrats. Logga in igen."
 Owner = tuple[int, str]
@@ -46,6 +49,7 @@ def migrate(conn: Connection) -> None:
 
 
 def session_proof(kind: str, account_id: int, password_hash: str, version: int) -> str:
+    """Signera sessionen med den lagrade lösenordshashen som versionsmarkör."""
     key = current_app.secret_key
     if not key:
         raise RuntimeError("Sessionsnyckeln saknas.")
@@ -54,7 +58,7 @@ def session_proof(kind: str, account_id: int, password_hash: str, version: int) 
     material = f"{kind}-session:{account_id}:{password_hash}"
     if version:
         material += f":{version}"
-    return digest(secret, material.encode(), "sha256").hex()
+    return _SESSION_SIGNATURE.get_signature(secret, material.encode()).hex()
 
 
 def record_login(kind: str, account_id: int, password_hash: str) -> None:
