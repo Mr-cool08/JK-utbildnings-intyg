@@ -11,7 +11,8 @@ from typing import Any
 
 from flask import current_app, url_for
 from sqlalchemy import (
-    BigInteger, Column, Integer, MetaData, String, Table, UniqueConstraint, delete, insert, null,
+    BigInteger, Boolean, Column, Integer, MetaData, String, Table, UniqueConstraint,
+    delete, false, insert, null,
     or_, select, update,
 )
 from sqlalchemy.engine import Connection, RowMapping
@@ -21,6 +22,7 @@ from functions.admin import log_admin_action
 from functions.database import get_engine, pending_supervisors_table, supervisors_table
 from functions.emails import service as mail
 from functions.hashing import email_lookup_values, verify_password
+from functions.supervisors import company_portal_owner
 from services import admin_work_companies as companies
 from services import admin_work_legacy_company_logins as legacy
 from services import admin_work_people as people
@@ -46,10 +48,12 @@ _CHANGES = Table(
     Column("attempts", Integer, nullable=False),
     Column("expires_at", BigInteger, nullable=False, index=True),
     Column("actor_id", Integer, nullable=False),
+    Column("initiated_by_owner", Boolean, nullable=False, server_default=false()),
     UniqueConstraint("kind", "company_id", "account_id"),
     sqlite_autoincrement=True,
 )
-_INVALID_LINK = "Begäran är inte längre giltig. Be administratören starta ett nytt e-postbyte."
+_INVALID_LINK = "Begäran är inte längre giltig. Starta ett nytt e-postbyte."
+Owner = tuple[int, str]
 
 
 class EmailChangeError(ValueError):
@@ -168,25 +172,55 @@ def cancel_pending_supervisor(conn: Connection, pending_id: int) -> None:
     conn.execute(delete(_CHANGES).where(_CHANGES.c.pending_supervisor_id == pending_id))
 
 
-def _send(address: str, token: str, *, owner: bool) -> bool:
+def _send(address: str, token: str, *, owner: bool, self_service: bool = False) -> bool:
     title = "Godkänn e-postbyte" if owner else "Bekräfta ny e-postadress"
-    url = mail.build_app_url(url_for("email_changes.confirm_link", token=token))
-    body = mail.render_email("account_email_change.html", title, url=url, label=title)
+    if self_service and owner:
+        title = "E-postbyte begärt för ditt konto"
+    url = mail.build_app_url(url_for("email_changes.confirm_link", token=token)) if token else None
+    body = mail.render_email(
+        "account_email_change.html", title, url=url, label=title, self_service=self_service,
+    )
     try:
         return mail.send_email(address, title, body)
-    except (mail.EmailDeliveryError, RuntimeError, ValueError):
+    except (mail.EmailDeliveryError, OSError, RuntimeError, ValueError):
         return False
 
 
+def request_for_owner(kind: str, owner: Owner, address: str, checked_password_hash: str) -> str:
+    company_id, account_id = 0, owner[0]
+    if kind == "company":
+        with get_engine().connect() as conn:
+            login = company_portal_owner(conn, owner[1])
+        if not login:
+            raise EmailChangeError("Företagets inloggning kunde inte bekräftas.")
+        company_id, account_id = login
+    return request_change(
+        "company" if kind == "company" else "active", account_id, address,
+        actor=owner[0], version=None, company_id=company_id,
+        verified_owner=(owner[1], checked_password_hash),
+    )
+
+
 def request_change(
-    kind: str, account_id: int, address: str, *, actor: int, version: str, company_id: int = 0,
+    kind: str, account_id: int, address: str, *, actor: int, version: str | None,
+    company_id: int = 0, verified_owner: tuple[str, str] | None = None,
 ) -> str:
+    self_service = verified_owner is not None
     try:
-        address = people._normalized_contact_email(address)
+        validate = mail.single_mailbox if self_service else people._normalized_contact_email
+        address = validate(address)
     except ValueError:
         raise EmailChangeError("Ange en giltig e-postadress.", status=400, field="email") from None
     with _write() as conn:
         account = _account(conn, kind, account_id, company_id, address, version)
+        if verified_owner is not None and (
+            actor != account.owner_id
+            or verified_owner != (account.owner_reference, account.password_hash)
+            or kind == "company" and company_portal_owner(
+                conn, account.owner_reference,
+            ) != (company_id, account_id)
+        ):
+            raise EmailChangeError("Kontot har ändrats. Logga in igen.")
         old_address = companies._stored_address(account.current_email)
         if account.current_email == address:
             return "Kontot använder redan den angivna adressen."
@@ -220,7 +254,7 @@ def request_change(
             ):
                 raise EmailChangeError("Den sparade adressen används även av ett annat konto.")
 
-        old_token = token_urlsafe(32) if old_address else None
+        old_token = token_urlsafe(32) if old_address and not self_service else None
         new_token = token_urlsafe(32)
         cancel(conn, kind=kind, account_id=account_id, company_id=company_id)
         now = int(time())
@@ -230,19 +264,82 @@ def request_change(
             owner_id=account.owner_id, binding=account.binding, new_email=address,
             pending_supervisor_id=account.pending_supervisor_id,
             old_token=_hash(old_token) if old_token else None, new_token=_hash(new_token),
-            owner_approved=0, new_confirmed=0, attempts=0, expires_at=now + _LIFETIME,
-            actor_id=actor,
+            owner_approved=int(self_service), new_confirmed=0, attempts=0,
+            expires_at=now + _LIFETIME, actor_id=actor, initiated_by_owner=self_service,
         ))
         log_admin_action(
-            str(actor), "Begärde e-postbyte", "Ändringen väntar på kontoinnehavarens godkännande.",
+            str(actor), "Begärde e-postbyte", "Ändringen väntar på bekräftelse.",
             conn=conn, object_type="company" if company_id else "kontoepost",
-            object_id=company_id or account_id, actor_account_id=actor,
+            object_id=company_id or account_id, actor_account_id=actor, by_owner=self_service,
         )
+    if self_service:
+        sent = _send(address, new_token, owner=False, self_service=True)
+        informed = not old_address or _send(old_address, "", owner=True, self_service=True)
+        if not sent:
+            raise EmailChangeError(
+                "Bekräftelsemejlet kunde inte skickas. Använd Skicka igen för att försöka på nytt."
+            )
+        if not informed:
+            return "Bekräftelselänken skickades. Den gamla adressen kunde inte meddelas."
+        return "Bekräfta den nya e-postadressen via länken i mejlet inom 24 timmar."
     new_sent = _send(address, new_token, owner=False)
     old_sent = not (old_address and old_token) or _send(old_address, old_token, owner=True)
     if not new_sent or not old_sent:
         return "E-postbytet väntar på bekräftelse. Minst ett mejl kunde inte skickas."
     return "E-postbytet väntar på kontoinnehavarens godkännande och bekräftelse av den nya adressen."
+
+
+def _owner_filter(kind: str, owner_id: int):
+    kinds = ("company", "legacy_active") if kind == "company" else ("active",)
+    return _CHANGES.c.kind.in_(kinds) & (_CHANGES.c.owner_id == owner_id)
+
+
+def cancel_for_owner(conn: Connection, kind: str, owner_id: int) -> None:
+    conn.execute(delete(_CHANGES).where(_owner_filter(kind, owner_id)))
+
+
+def pending_for_owner(conn: Connection, kind: str, owner: Owner) -> RowMapping | None:
+    rows = conn.execute(select(_CHANGES).where(
+        _owner_filter(kind, owner[0]), _CHANGES.c.initiated_by_owner.is_(True),
+        _CHANGES.c.expires_at > int(time()),
+    )).mappings()
+    for row in rows:
+        try:
+            account = _checked_account(conn, row, lock=False)
+        except EmailChangeError:
+            continue
+        if (account.owner_id, account.owner_reference) == owner:
+            return row
+    return None
+
+
+def manage_for_owner(kind: str, owner: Owner, request_id: int, *, resend: bool) -> str:
+    with _write() as conn:
+        row = pending_for_owner(conn, kind, owner)
+        if row is None or row["id"] != request_id:
+            raise EmailChangeError(_INVALID_LINK)
+        match = (
+            (_CHANGES.c.id == request_id)
+            & (_CHANGES.c.new_token == row["new_token"])
+            & (_CHANGES.c.expires_at > int(time()))
+        )
+        if not resend:
+            if conn.execute(delete(_CHANGES).where(match)).rowcount != 1:
+                raise EmailChangeError(_INVALID_LINK)
+            return "E-postbytet har avbrutits."
+        if row["attempts"] >= 5:
+            raise EmailChangeError("För många utskick. Starta ett nytt e-postbyte senare.")
+        token = token_urlsafe(32)
+        result = conn.execute(
+            update(_CHANGES).where(match)
+            .values(new_token=_hash(token), attempts=row["attempts"] + 1,
+                    expires_at=int(time()) + _LIFETIME)
+        )
+        if result.rowcount != 1:
+            raise EmailChangeError(_INVALID_LINK)
+    if not _send(row["new_email"], token, owner=False, self_service=True):
+        raise EmailChangeError("Bekräftelsemejlet kunde inte skickas. Försök igen senare.")
+    return "En ny bekräftelselänk har skickats. Den gamla länken gäller inte längre."
 
 
 def _token_query(token: str):
@@ -279,20 +376,25 @@ def _checked_account(conn: Connection, row: RowMapping, *, lock: bool = True) ->
         raise EmailChangeError(_INVALID_LINK, status=410) from None
     if not compare_digest(account.binding, row["binding"]):
         raise EmailChangeError(_INVALID_LINK, status=410)
+    if row["initiated_by_owner"] and row["kind"] == "company":
+        portal = company_portal_owner(conn, account.owner_reference)
+        if portal != (row["company_id"], row["account_id"]):
+            raise EmailChangeError(_INVALID_LINK, status=410)
     return account
 
 
 def _apply_change(conn: Connection, row: RowMapping, account: Account) -> None:
+    actor = None if row["initiated_by_owner"] else row["actor_id"]
     if account.private_row is not None:
         people.apply_verified_email_change(
-            conn, account.private_row, row["new_email"], admin=row["actor_id"],
+            conn, account.private_row, row["new_email"], admin=actor,
         )
         return
     data = {"name": account.name, "email": row["new_email"]}
     if row["kind"] == "company":
         companies.update_login(
             row["company_id"], row["account_id"], data,
-            actor=row["actor_id"], version=account.revision, conn=conn,
+            actor=actor, version=account.revision, conn=conn,
         )
         return
     legacy.update_login(
@@ -333,9 +435,6 @@ def confirm_link(token: str) -> bool:
         return _confirm(conn, row, account, owner=row["old_token"] == _hash(token))
 
 
-Owner = tuple[int, str]
-
-
 def _owner_matches(kind: str, account: Account, private: Owner | None, company: Owner | None) -> bool:
     identity = private if kind == "active" else company
     return identity is not None and (account.owner_id, account.owner_reference) == identity
@@ -344,10 +443,9 @@ def _owner_matches(kind: str, account: Account, private: Owner | None, company: 
 def _owner_query(private: Owner | None, company: Owner | None):
     conditions = []
     if private is not None:
-        conditions.append((_CHANGES.c.kind == "active") & (_CHANGES.c.owner_id == private[0]))
+        conditions.append(_owner_filter("private", private[0]))
     if company is not None:
-        conditions.append(_CHANGES.c.kind.in_(("company", "legacy_active"))
-                          & (_CHANGES.c.owner_id == company[0]))
+        conditions.append(_owner_filter("company", company[0]))
     return select(_CHANGES).where(
         or_(*conditions) if conditions else False,
         _CHANGES.c.owner_approved == 0, _CHANGES.c.expires_at > int(time()),

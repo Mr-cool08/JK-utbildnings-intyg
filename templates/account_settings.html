@@ -1,0 +1,288 @@
+{% extends 'base.html' %}
+{% set ALLOW_ANALYTICS = false %}
+{% set account_type = 'företagskonto' if is_company else 'standardkonto' %}
+{% set active_extras = recipients|selectattr('status', 'equalto', 'active')|map(attribute='email')|list %}
+{% set error = namespace(shown=false) %}
+{% block title %}Inställningar för {{ account_type }}{% endblock %}
+{% block head %}
+<meta name="referrer" content="no-referrer">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/account_settings.css') }}">
+<script src="{{ url_for('static', filename='js/account_settings.js') }}" defer></script>
+{% endblock %}
+
+{% macro heading(title, path) %}
+<h2>
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false">
+        <path d="{{ path }}"/>
+    </svg>
+    {{ title }}
+</h2>
+{% endmacro %}
+
+{% macro show_error() %}
+    {% set error.shown = true %}
+    <p class="settings-error" role="alert">{{ settings_error }}</p>
+{% endmacro %}
+
+{% macro form_data(action, recipient_id=none) %}
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="action" value="{{ action }}">
+    {% if recipient_id is not none %}
+        <input type="hidden" name="recipient_id" value="{{ recipient_id }}">
+    {% endif %}
+    {% if settings_error and failed_action == action and failed_recipient == recipient_id and action != 'disconnect' %}
+        {{ show_error() }}
+    {% endif %}
+{% endmacro %}
+
+{% macro action_button(action, label, recipient_id=none) %}
+    <form method="post">
+        {{ form_data(action, recipient_id) }}
+        <button type="submit" class="btn btn-secondary">{{ label }}</button>
+    </form>
+{% endmacro %}
+
+{% macro current_password(prefix) %}
+    <label for="{{ prefix }}-password">Nuvarande lösenord</label>
+    <input id="{{ prefix }}-password" type="password" name="current_password"
+           required maxlength="1024" autocomplete="current-password">
+{% endmacro %}
+
+{% macro email_form(action, label, submit) %}
+    <form method="post">
+        {{ form_data(action) }}
+        <label for="{{ action }}-email">{{ label }}</label>
+        <input id="{{ action }}-email" name="email" type="email" required maxlength="254"
+               value="{{ request.form.get('email', '') if failed_action == action else '' }}"
+               autocomplete="{{ 'email' if action == 'change_email' else 'off' }}">
+        {{ current_password(action) }}
+        <button type="submit" class="btn">{{ submit }}</button>
+    </form>
+{% endmacro %}
+
+{% macro company_recipients() %}
+    {{ heading('Påminnelsemottagare', 'M4 20v-1a6 6 0 0 1 12 0v1M6 7a4 4 0 1 0 8 0 4 4 0 1 0-8 0M17 4q6 3 0 6m1 4q4 1 3 6') }}
+    {% if not (enabled and email) and not active_extras %}
+        <p class="settings-warning" role="status">
+            <strong>Inga aktiva påminnelsemottagare.</strong>
+            Ingen får företagets påminnelser när intyg löper ut.
+        </p>
+    {% endif %}
+    <ul class="settings-list">
+        <li>
+            <div>
+                <strong>{{ email or 'Huvudadress saknas' }}</strong>
+                {% if email %}
+                    <p>Huvudadress · {{ 'Aktiv' if enabled else 'Avstängd' }}</p>
+                {% else %}
+                    <p>Ange en ny huvudadress för att kunna få mejl här.</p>
+                {% endif %}
+            </div>
+            <div class="settings-actions">
+                {% if enabled %}
+                    {{ action_button('disable_primary', 'Stäng av') }}
+                {% else %}
+                    {{ action_button('enable_primary', 'Aktivera') }}
+                {% endif %}
+                {% if email %}{{ action_button('test_primary', 'Skicka testmejl') }}{% endif %}
+            </div>
+        </li>
+        {% for recipient in recipients %}
+        <li>
+            <div>
+                <strong>{{ recipient.email }}</strong>
+                {% if recipient.status == 'pending' %}
+                    <p class="settings-pending">Väntar på bekräftelse</p>
+                {% elif recipient.status == 'active' %}
+                    <p class="settings-active">Aktiv</p>
+                {% else %}
+                    <p>Pausad</p>
+                {% endif %}
+            </div>
+            <div class="settings-actions" role="group" aria-label="Hantera {{ recipient.email }}">
+                {% if recipient.status == 'pending' %}
+                    {{ action_button('resend', 'Skicka igen', recipient.id) }}
+                {% else %}
+                    {% if recipient.status == 'active' %}
+                        {{ action_button('pause', 'Pausa', recipient.id) }}
+                    {% else %}
+                        {{ action_button('resume', 'Aktivera', recipient.id) }}
+                    {% endif %}
+                    {{ action_button('test', 'Skicka testmejl', recipient.id) }}
+                {% endif %}
+                <details{% if failed_action == 'remove' and failed_recipient == recipient.id %} open{% endif %}>
+                    <summary class="settings-link">{{ 'Återkalla' if recipient.status == 'pending' else 'Ta bort' }}</summary>
+                    <p>Ta bort {{ recipient.email }} från mottagarlistan?</p>
+                    {{ action_button('remove', 'Ja, ta bort', recipient.id) }}
+                </details>
+            </div>
+        </li>
+        {% endfor %}
+    </ul>
+    <details class="settings-add"{% if failed_action == 'invite' %} open{% endif %}>
+        <summary class="btn">Lägg till mottagare</summary>
+        <p>Mottagaren får ett mejl för att bekräfta adressen. Därefter får mottagaren
+            namn, intygstyp och utgångsdatum för hela företaget. Det ger ingen inloggning till företagskontot.</p>
+        {{ email_form('invite', 'Mottagarens e-postadress', 'Skicka inbjudan') }}
+    </details>
+{% endmacro %}
+
+{% macro private_connections() %}
+    {{ heading('Företagskopplingar', 'M3 21h18M5 21V3h10v18m0-14h4v14M8 7h3m-3 4h3m-3 4h3') }}
+    {% if supervisor_connections %}
+    <ul class="settings-list">
+        {% for connection in supervisor_connections %}
+        <li>
+            <div>
+                <strong>{{ connection.supervisor_name }}</strong>
+                <p>Har åtkomst till dina intyg</p>
+            </div>
+            {% set failed = failed_action == 'disconnect' and request.form.get('connection_id')|int == connection.connection_id %}
+            <details{% if failed %} open{% endif %}>
+                <summary class="settings-link">Ta bort koppling</summary>
+                <p>{{ connection.supervisor_name }} förlorar åtkomst till dina intyg och får inga fler
+                    påminnelser om dem. Intygen finns kvar på ditt konto.</p>
+                <form method="post">
+                    {{ form_data('disconnect') }}
+                    {% if failed %}{{ show_error() }}{% endif %}
+                    <input type="hidden" name="connection_id" value="{{ connection.connection_id }}">
+                    <input type="hidden" name="connection_proof" value="{{ connection.action_proof }}">
+                    <button class="btn btn-danger" type="submit">Bekräfta borttagning</button>
+                </form>
+            </details>
+        </li>
+        {% endfor %}
+    </ul>
+    {% else %}
+        <p>Du har inga aktiva företagskopplingar.</p>
+    {% endif %}
+{% endmacro %}
+
+{% block content %}
+<div class="account-settings">
+    <header class="settings-row">
+        <h1>Inställningar</h1>
+        <p>{% if account_name %}{{ account_name }} · {% endif %}{{ account_type|capitalize }}</p>
+    </header>
+    <div class="settings-columns">
+        <div class="settings-column">
+            <section id="paminnelser">
+                {{ heading('Påminnelser', 'M5 10a7 7 0 0 1 14 0c0 4 1 6 2 7H3c1-1 2-3 2-7m4 10a4 4 0 0 0 6 0') }}
+                {% set editing = failed_action == 'save_reminders' %}
+                {% set custom = request.form.get('period') == 'custom' if editing else months is not none %}
+                <form method="post">
+                    {{ form_data('save_reminders') }}
+                    {% if is_company %}
+                        <p>Samma framförhållning gäller alla aktiva mottagare i företaget.</p>
+                    {% else %}
+                        <label class="settings-row settings-switch">
+                            Påminn mig när intyg löper ut
+                            <input type="checkbox" role="switch" name="enabled" value="1"
+                                   {% if (request.form.get('enabled') if editing else enabled) %}checked{% endif %}
+                                   aria-describedby="personal-reminders">
+                        </label>
+                        <p id="personal-reminders">Ditt val påverkar bara dina egna mejl.
+                            Företag med åtkomst till dina intyg har egna inställningar.</p>
+                    {% endif %}
+                    <div class="settings-row settings-period">
+                        <label for="period">Börja påminna</label>
+                        <select id="period" name="period">
+                            <option value="default">Systemets standard{% if default_months %} ({{ default_months }} {{ 'månad' if default_months == 1 else 'månader' }}){% endif %}</option>
+                            <option value="custom"{% if custom %} selected{% endif %}>Eget antal månader</option>
+                        </select>
+                    </div>
+                    {% if default_months is none %}
+                        <p class="settings-warning" role="status">Systemets standard är ogiltig. Kontakta supporten om uteblivna påminnelser.</p>
+                    {% endif %}
+                    <div class="settings-row" id="custom-period">
+                        <label for="months">Månader före utgångsdatum (1–24)</label>
+                        <input type="number" id="months" name="months" min="1" max="24" step="1"
+                               value="{{ request.form.get('months', '') if editing else (months or '') }}">
+                    </div>
+                    <div class="settings-row">
+                        <p>Gäller vid nästa ordinarie utskick.</p>
+                        <button class="btn" type="submit">Spara val</button>
+                    </div>
+                </form>
+            </section>
+            <section id="{{ 'mottagare' if is_company else 'kopplingar' }}">
+                {% if is_company %}{{ company_recipients() }}{% else %}{{ private_connections() }}{% endif %}
+            </section>
+        </div>
+        <div class="settings-column">
+            <section id="epost">
+                {{ heading('Huvudadress' if is_company else 'E-postadress', 'M3 5h18v14H3zM3 6l9 7 9-7') }}
+                {% if email %}
+                    <strong>{{ email }}</strong>
+                    <p>Här får du viktiga kontomeddelanden och länkar för att återställa lösenordet.</p>
+                {% else %}
+                    <p>Adressen kan inte visas. Kontakta supporten om du behöver hjälp.</p>
+                {% endif %}
+                {% if pending_email %}
+                    <p class="settings-warning">Väntar på bekräftelse från <strong>{{ pending_email }}</strong>.</p>
+                    {% if is_company %}
+                        <p>Efter bytet är påminnelser till huvudadressen
+                            {{ 'aktiverade' if enabled or pending_email in active_extras else 'avstängda' }}.</p>
+                    {% endif %}
+                    <form method="post" class="settings-actions">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <input type="hidden" name="pending_email_id" value="{{ pending_email_id }}">
+                        <button class="btn btn-secondary" name="action" value="resend_email">Skicka igen</button>
+                        <button class="btn btn-secondary" name="action" value="cancel_email">Avbryt bytet</button>
+                    </form>
+                    {% if failed_action in ('resend_email', 'cancel_email') %}
+                        {{ show_error() }}
+                    {% endif %}
+                {% else %}
+                    <details{% if failed_action == 'change_email' %} open{% endif %}>
+                        <summary class="btn btn-secondary">{{ 'Byt huvudadress' if is_company else 'Byt e-postadress' }}</summary>
+                        <p>Bekräfta din nya adress via mejl inom 24 timmar. Den gamla adressen gäller tills dess och får ett meddelande om bytet.</p>
+                        {% if is_company %}
+                            <p>{% if enabled %}Påminnelserna flyttas till den nya huvudadressen.
+                                {% else %}Påminnelser förblir avstängda om inte den nya adressen redan är en aktiv mottagare.{% endif %}</p>
+                        {% endif %}
+                        {{ email_form('change_email', 'Ny e-postadress', 'Skicka bekräftelselänk') }}
+                    </details>
+                {% endif %}
+            </section>
+            <section id="sakerhet">
+                {{ heading('Inloggning och säkerhet', 'm12 2 8 3v6q0 7-8 11-8-4-8-11V5zM8 12l3 3 5-6') }}
+                <p>Senaste inloggning</p>
+                <strong>{{ last_login or 'Ingen tid registrerad' }}</strong>
+                {% if previous_login %}<p>Föregående inloggning {{ previous_login }}</p>{% endif %}
+                <div class="settings-actions">
+                    <details{% if failed_action == 'change_password' %} open{% endif %}>
+                        <summary class="btn btn-secondary">Byt lösenord</summary>
+                        <p>Övriga enheter loggas ut. Väntande e-postbyten och länkar för att återställa lösenordet slutar gälla.</p>
+                        <form method="post">
+                            {{ form_data('change_password') }}
+                            {{ current_password('change') }}
+                            <label for="new-password">Nytt lösenord (minst 8 tecken)</label>
+                            <input id="new-password" name="new_password" type="password" autocomplete="new-password"
+                                   minlength="8" maxlength="1024" required>
+                            <label for="confirm-password">Bekräfta nytt lösenord</label>
+                            <input id="confirm-password" name="confirm_password" type="password" autocomplete="new-password"
+                                   minlength="8" maxlength="1024" required>
+                            <button class="btn" type="submit">Spara lösenord</button>
+                        </form>
+                    </details>
+                    <details{% if failed_action == 'logout_all' %} open{% endif %}>
+                        <summary class="btn btn-secondary">Logga ut från alla enheter</summary>
+                        <p>Du loggas ut från det här kontot på alla enheter, även den här.</p>
+                        {{ action_button('logout_all', 'Bekräfta utloggning') }}
+                    </details>
+                </div>
+            </section>
+            <section id="avsluta">
+                {{ heading('Avsluta konto', 'M4 13v-2a8 8 0 0 1 16 0v5q0 5-7 5M4 11h3v7H5a2 2 0 0 1-2-2v-3q0-2 1-2m16 0h-3v7h2a2 2 0 0 0 2-2v-3q0-2-1-2') }}
+                <p>Skicka ett mejl till supporten. Kontot är aktivt tills supporten har hanterat din begäran.</p>
+                {% set subject = 'Begäran om att avsluta ' ~ account_type %}
+                {% set body = 'Hej!\n\nJag vill avsluta mitt ' ~ account_type ~ '. Bekräfta gärna när det är klart.\n\nTack!' %}
+                <a class="settings-link" href="mailto:support@utbildningsintyg.se?subject={{ subject|urlencode }}&amp;body={{ body|urlencode }}">Begär att avsluta kontot <span aria-hidden="true">↗</span></a>
+            </section>
+        </div>
+    </div>
+    {% if settings_error and not error.shown %}{{ show_error() }}{% endif %}
+</div>
+{% endblock %}
+<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->

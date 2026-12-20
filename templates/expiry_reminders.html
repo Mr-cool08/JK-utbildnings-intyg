@@ -1,4 +1,16 @@
 {% extends 'base.html' %}
+{% set reminder_timing = (
+    "Registret kontrolleras varje månad. Under Inställningar kan du följa systemets standard "
+    "eller välja 1–24 månader. Intyg som går ut exakt på gränsdatumet ingår. "
+    "Du kan få en ny påminnelse varje månad så länge intyget är giltigt. "
+    "Nya mottagare och längre framförhållning gäller från nästa ordinarie utskick."
+) %}
+{% set reminder_recipients = (
+    "Som privatperson kan du stänga av dina egna påminnelser utan att påverka företagets utskick. "
+    "Varje aktiv mottagare på företagskontot får ett eget mejl med namn, intygstyp och "
+    "utgångsdatum för de personer som företaget har åtkomst till. Extra mottagare måste "
+    "bekräfta sin e-postadress och får ingen inloggning till företagsportalen."
+) %}
 {% block title %}Påminnelse för utbildningsintyg – bevaka utgångsdatum{% endblock %}
 {% block head %}
     <meta name="description" content="Få påminnelse när utbildningsintyg eller certifikat går ut. Se hur du bevakar utgångsdatum och håller koll på personalens utbildningar.">
@@ -64,7 +76,7 @@
                         "name": "När skickas en påminnelse om ett utbildningsintyg?",
                         "acceptedAnswer": {
                             "@type": "Answer",
-                            "text": "I standardkonfigurationen kontrolleras registret varje månad och kommande utgångsdatum inom sex månader tas med. Påminnelserna samlas i ett e-postmeddelande. Efter ett lyckat utskick kan intyget påminnas igen vid en senare månadskontroll om det ännu inte har förnyats."
+                            "text": {{ reminder_timing|tojson }}
                         }
                     },
                     {
@@ -72,7 +84,7 @@
                         "name": "Vem får mejlet när ett certifikat går ut?",
                         "acceptedAnswer": {
                             "@type": "Answer",
-                            "text": "Privatkontots ägare får en egen sammanfattning. Anslutna företag får ett mejl med en länk till företagsportalen. Mejlet innehåller inga namn, intyg eller datum. Efter inloggning får företaget också en separat översikt, grupperad per kopplad person."
+                            "text": {{ reminder_recipients|tojson }}
                         }
                     },
                     {
@@ -144,10 +156,9 @@
                     behöver uppmärksamhet.
                 </p>
                 <p>
-                    I standardkonfigurationen kontrolleras registret varje månad. Påminnelsen gäller
-                    intyg som går ut inom de kommande sex månaderna. Efter ett
-                    lyckat utskick kan intyget påminnas igen vid en senare månadskontroll om det
-                    ännu inte har förnyats.
+                    I standardkonfigurationen kontrolleras registret varje månad.
+                    Grundinställningen är sex månader. Du och företaget kan var för sig
+                    välja hur långt i förväg ni vill få påminnelser.
                 </p>
             </div>
         </div>
@@ -207,9 +218,8 @@
                 <div>
                     <h3>Du får en samlad påminnelse via e-post</h3>
                     <p>
-                        Som privatperson ser du intyg och utgångsdatum i mejlet.
-                        Som företagskontakt får du en länk och loggar in för att se
-                        aktuella uppgifter för de personer du har behörighet till.
+                        Som privatperson får du en sammanfattning av dina egna intyg.
+                        Företagets mottagare får var sitt mejl med intygen grupperade per person.
                     </p>
                 </div>
                 <p class="reminder-process__detail">Tid för åtgärd</p>
@@ -231,7 +241,7 @@
                 <li>Se kopplade användare och deras utbildningsintyg på ett ställe.</li>
                 <li>Sök på person, filnamn eller utbildningskategori.</li>
                 <li>Se certifikatens utgångsdatum samt visa, ladda ner och dela intyg.</li>
-                <li>Följ länken i påminnelsen och se intygen per person efter inloggning.</li>
+                <li>Välj vilka adresser som ska få företagets påminnelser.</li>
             </ul>
             <p class="reminder-audience__closing">
                 Det gör automatisk bevakning av utbildningsintyg till ett enklare alternativ till
@@ -318,10 +328,7 @@
             <details>
                 <summary>När skickas en påminnelse om ett utbildningsintyg?</summary>
                 <p>
-                    I standardkonfigurationen kontrolleras registret varje månad och kommande
-                    utgångsdatum inom sex månader tas med. Påminnelserna samlas i ett
-                    e-postmeddelande. Efter ett lyckat utskick kan intyget påminnas igen vid en
-                    senare månadskontroll om det ännu inte har förnyats.
+                    {{ reminder_timing }}
                 </p>
             </details>
             <details>
@@ -335,9 +342,7 @@
             <details>
                 <summary>Vem får mejlet när ett certifikat går ut?</summary>
                 <p>
-                    Privatkontots ägare får en egen sammanfattning. Anslutna företag får ett mejl
-                    med en länk till företagsportalen. Mejlet innehåller inga namn, intyg eller datum.
-                    Efter inloggning får företaget också en separat översikt, grupperad per kopplad person.
+                    {{ reminder_recipients }}
                 </p>
             </details>
             <details>

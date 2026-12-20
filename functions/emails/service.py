@@ -8,6 +8,8 @@ from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email import policy
+from email.errors import HeaderParseError
+from email.headerregistry import Address
 from email.message import EmailMessage
 from email.utils import format_datetime, make_msgid
 from smtplib import (
@@ -118,6 +120,23 @@ def normalize_valid_email(address: str) -> str:
         raise ValueError("Ogiltig e-postadress.")
 
     return normalized
+
+
+def single_mailbox(value: str) -> str:
+    """Accept one plain address without a display name or additional recipients."""
+    address = normalize_valid_email(value)
+    if (
+        len(address) > 254
+        or address.count("@") != 1
+        or any(char.isspace() or not char.isprintable() for char in address)
+    ):
+        raise ValueError("Ogiltig e-postadress.")
+    try:
+        if Address(addr_spec=address).addr_spec != address:
+            raise ValueError("Ogiltig e-postadress.")
+    except (HeaderParseError, IndexError):
+        raise ValueError("Ogiltig e-postadress.") from None
+    return address
 
 
 def _recipient_delivery_error(refused: Mapping[str, tuple[int, bytes]]) -> EmailDeliveryError:
@@ -521,18 +540,21 @@ def send_supervisor_expiry_summary_email(
     expiring_by_user: Sequence[dict[str, Any]],
     *,
     months: int = 6,
+    delivery_guard: AbstractContextManager[None] | None = None,
 ) -> bool:
-    """Skicka en neutral påminnelse med länk till företagskontot."""
+    """Skicka intygsuppgifter endast med behörighetskontroll vid överlämningen."""
 
-    # Behåll anropssignaturen men lämna inga kunduppgifter till mejlmallen.
-    del company_name, expiring_by_user, months
     title = "Påminnelse om att kontrollera intyg"
     body = render_email(
         "supervisor_expiry.html",
         title,
+        company=company_name if delivery_guard is not None else None,
+        users=expiring_by_user if delivery_guard is not None else (),
         url=build_app_url("/foretagskonto"),
         label="Öppna företagskonto",
     )
+    if delivery_guard is not None:
+        return send_email(to_email, title, body, delivery_guard=delivery_guard)
     return send_email(to_email, title, body)
 
 

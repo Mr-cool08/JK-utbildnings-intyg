@@ -1,0 +1,290 @@
+.account-settings {
+    overflow-wrap: anywhere;
+    line-height: 1.45;
+}
+
+.account-settings h1 {
+    margin: 0;
+    font-size: clamp(1.7rem, 4vw, 2rem);
+    letter-spacing: -0.035em;
+}
+
+.account-settings header {
+    margin-bottom: 1.25rem;
+}
+
+.settings-columns,
+.settings-column {
+    display: grid;
+    gap: 1.1rem;
+    align-content: start;
+    align-items: start;
+    grid-template-columns: minmax(0, 1fr);
+}
+
+@media (min-width: 860px) {
+    .settings-columns {
+        grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+    }
+}
+
+.account-settings section {
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-xs);
+    padding: clamp(1rem, 2.4vw, 1.5rem);
+}
+
+.account-settings h2 {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    margin-bottom: 1rem;
+    font-size: 1.125rem;
+    letter-spacing: -0.02em;
+    line-height: 1.25;
+}
+
+.account-settings h2 svg {
+    color: var(--color-secondary);
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linejoin: round;
+    stroke-linecap: round;
+    flex-shrink: 0;
+}
+
+.account-settings p,
+.account-settings label {
+    font-size: 0.9375rem;
+}
+
+.account-settings p {
+    line-height: 1.5;
+}
+
+.settings-row,
+.settings-actions,
+.settings-list li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.65rem;
+}
+
+.settings-row p {
+    flex: 1 1 12rem;
+}
+
+.account-settings header p {
+    flex: 0 1 auto;
+}
+
+.settings-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.settings-list li,
+.settings-period {
+    border-top: 1px solid var(--color-border);
+    padding-top: 1rem;
+}
+
+.settings-list li + li,
+.settings-add,
+.account-settings section > .settings-actions,
+.account-settings section > details,
+.account-settings .settings-warning,
+.settings-confirm section > * + * {
+    margin-top: 1rem;
+}
+
+.settings-list p {
+    font-size: 0.875rem;
+}
+
+.settings-actions {
+    flex-direction: row;
+    justify-content: flex-start;
+    gap: 0.5rem;
+}
+
+.account-settings :is(form, details, select, input, .btn) {
+    min-width: 0;
+    max-width: 100%;
+}
+
+.account-settings form:not(.settings-actions) {
+    gap: 0.75rem;
+}
+
+.account-settings label + input {
+    margin-top: -0.4rem;
+}
+
+.account-settings select {
+    width: auto;
+    font-size: 0.9375rem;
+}
+
+.account-settings #months {
+    width: 5rem;
+}
+
+.settings-switch {
+    cursor: pointer;
+    min-height: 2rem;
+    flex-wrap: nowrap;
+}
+
+.settings-switch input {
+    appearance: none;
+    width: 2.75rem;
+    height: 1.5rem;
+    flex: none;
+    background: var(--color-text-muted);
+    border-radius: var(--radius-pill);
+    margin: 0;
+    padding: 0.1875rem;
+    cursor: pointer;
+}
+
+.settings-switch input::before {
+    content: "";
+    display: block;
+    width: 1.125rem;
+    height: 1.125rem;
+    border-radius: 50%;
+    background: var(--color-surface);
+}
+
+.settings-switch input:checked {
+    background: var(--color-secondary);
+}
+
+.settings-switch input:checked::before {
+    transform: translateX(1.25rem);
+}
+
+.account-settings .btn,
+.settings-link {
+    min-height: 2.5rem;
+    padding: 0.55rem 0.8rem;
+    font: 600 0.9rem/1.35 var(--font-base);
+    cursor: pointer;
+}
+
+.account-settings .btn:not(.btn-secondary) {
+    background: linear-gradient(125deg, #ce2d49, var(--color-secondary));
+}
+
+.account-settings .btn-secondary {
+    background: var(--color-surface);
+    color: var(--color-text);
+    border-color: var(--color-border-strong);
+}
+
+.account-settings .btn-secondary:hover {
+    border-color: var(--color-secondary);
+    color: var(--color-secondary);
+    background: var(--color-surface-soft);
+}
+
+.account-settings :focus-visible {
+    outline: 2px solid var(--color-secondary);
+    outline-offset: 3px;
+}
+
+.settings-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding-inline: 0;
+    color: var(--color-secondary);
+}
+
+.settings-link:hover {
+    text-decoration: underline;
+    text-underline-offset: 0.15em;
+    color: var(--color-secondary);
+}
+
+.account-settings summary::-webkit-details-marker {
+    display: none;
+}
+
+.account-settings summary::after {
+    content: "";
+    width: 0.45rem;
+    height: 0.45rem;
+    flex-shrink: 0;
+    border: solid currentColor;
+    border-width: 0 2px 2px 0;
+    transform: translateY(-0.1rem) rotate(45deg);
+}
+
+.account-settings details[open] {
+    flex-basis: 100%;
+}
+
+.account-settings details[open] summary::after {
+    transform: translateY(0.1rem) rotate(225deg);
+}
+
+.account-settings details > p {
+    margin: 0.8rem 0;
+}
+
+.account-settings .settings-active {
+    color: #18623f;
+}
+
+.account-settings .settings-pending,
+.account-settings .settings-warning {
+    color: #794707;
+}
+
+.account-settings .settings-warning,
+.account-settings .settings-error {
+    padding: 0.75rem;
+    background: var(--color-accent-soft);
+    border-radius: var(--radius-sm);
+    margin-bottom: 0.75rem;
+}
+
+.account-settings .settings-error {
+    background: var(--color-error-bg);
+    color: var(--color-error-text);
+}
+
+.settings-confirm {
+    max-width: 36rem;
+    margin-inline: auto;
+}
+
+@media (pointer: coarse) {
+    .account-settings :is(.settings-switch, .settings-link, .btn, select) {
+        min-height: 2.75rem;
+    }
+
+    .account-settings select {
+        font-size: 1rem;
+    }
+}
+
+@media (forced-colors: active) {
+    .settings-switch input {
+        appearance: auto;
+    }
+
+    .settings-switch input::before {
+        display: none;
+    }
+}
+
+/* # Copyright (c) Liam Suorsa and Mika Suorsa */

@@ -1,0 +1,30 @@
+{% extends 'base.html' %}
+{% set ALLOW_ANALYTICS = false %}
+{% block title %}Bekräfta påminnelser{% endblock %}
+{% block head %}
+<meta name="referrer" content="no-referrer">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/account_settings.css') }}">
+{% endblock %}
+{% block content %}
+<div class="account-settings settings-confirm">
+    <section>
+        <h1>Bekräfta påminnelser</h1>
+        {% if error %}
+            <p class="settings-error" role="alert">{{ error }}</p>
+        {% elif message %}
+            <p role="status">{{ message }}</p>
+        {% else %}
+            <p><strong>{{ company_name }}</strong> har bjudit in dig att få påminnelser om
+                företagets utbildningsintyg. Mejlen innehåller namn, intygstyp och utgångsdatum.</p>
+            <p>Om du tackar ja får du påminnelser från nästa ordinarie utskick.
+                Det ger ingen inloggning till företagskontot.</p>
+            <form method="post">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button class="btn" type="submit">Ja, jag vill få påminnelser</button>
+            </form>
+            <p>Om du inte känner igen företaget kan du stänga sidan utan att bekräfta.</p>
+        {% endif %}
+    </section>
+</div>
+{% endblock %}
+<!-- # Copyright (c) Liam Suorsa and Mika Suorsa -->

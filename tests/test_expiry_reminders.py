@@ -244,7 +244,9 @@ def _capture_email_calls(monkeypatch):
             }
         )
 
-    def _fake_supervisor_email(to_email, company_name, expiring_by_user, *, months=6):
+    def _fake_supervisor_email(
+        to_email, company_name, expiring_by_user, *, months=6, delivery_guard=None,
+    ):
         supervisor_calls.append(
             {
                 "to_email": to_email,

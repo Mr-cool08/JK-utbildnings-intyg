@@ -12,6 +12,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, RowMapping
 
 from functions.database import get_engine, metadata, user_pdfs_table
+from functions.hashing import _is_valid_hash, email_lookup_values, hash_value
 
 
 MAX_DELIVERY_ATTEMPTS = 3
@@ -61,12 +62,21 @@ reminder_deliveries_table = Table(
     Column("pdf_id", Integer, nullable=False),
     Column("recipient_type", String(12), primary_key=True),
     Column("recipient_id", Integer, primary_key=True),
+    Column("contact_key", String(64)),
     Column("attempts", Integer, nullable=False),
     Column("status", String(20), nullable=False),
     Column("changed_at", DateTime(timezone=True), nullable=False),
     Column("run_id", Integer, nullable=False),
     Index("ix_expiry_reminder_document_deliveries_key", "certificate_key"),
     Index("ix_expiry_reminder_document_deliveries_run", "run_id"),
+)
+
+reminder_contact_index = Index(
+    "uq_expiry_reminder_document_contact",
+    reminder_deliveries_table.c.contact_key,
+    reminder_deliveries_table.c.period,
+    reminder_deliveries_table.c.certificate_key,
+    unique=True,
 )
 
 
@@ -76,12 +86,54 @@ class DeliveryState:
     attempts: int
 
 
+DeliveryStates = dict[tuple[str, str, int | str], DeliveryState]
+
+
+def extra_contact_key(company_id: int, email: str) -> str:
+    reference = email.strip().lower()
+    if not _is_valid_hash(reference):
+        reference = email_lookup_values(reference)[1]
+    return hash_value(f"reminder-extra:{company_id}:{reference}")
+
+
 def save_reminder_months(conn: Connection, months: int) -> None:
     dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
     settings = dialect_insert(reminder_settings_table).values(id=1, reminder_months=months)
     conn.execute(settings.on_conflict_do_update(
         index_elements=[reminder_settings_table.c.id], set_={"reminder_months": months},
     ))
+
+
+def transfer_primary_deliveries(
+    conn: Connection, company_id: int, login_id: int, old_address: str, new_address: str,
+) -> None:
+    """Låt leveranshistoriken följa adressen när företagets huvudadress byts."""
+    previous = extra_contact_key(company_id, old_address)
+    current = extra_contact_key(company_id, new_address)
+    if previous == current:
+        return
+    deliveries = reminder_deliveries_table
+    fields = deliveries.c
+    primary = (fields.recipient_type == "supervisor") & (fields.recipient_id == login_id)
+    # Äldre kvitton identifierar bara portalinloggningen. Spara vilken adress som lämnar den.
+    conn.execute(update(deliveries).where(primary, fields.contact_key.is_(None)).values(
+        contact_key=previous,
+    ))
+    # Byt plats på två kvitton utan att tillfälligt ge dem samma primärnyckel.
+    incoming = deliveries.alias().c
+    extra_id = select(incoming.recipient_id).where(
+        incoming.contact_key == current, incoming.recipient_type == "extra",
+        incoming.period == fields.period, incoming.certificate_key == fields.certificate_key,
+    )
+    conn.execute(update(deliveries).where(primary, extra_id.exists()).values(
+        recipient_type="switching", recipient_id=extra_id.scalar_subquery(),
+    ))
+    conn.execute(update(deliveries).where(
+        fields.contact_key == current, fields.recipient_type == "extra",
+    ).values(recipient_type="supervisor", recipient_id=login_id, contact_key=None))
+    conn.execute(update(deliveries).where(
+        fields.recipient_type == "switching",
+    ).values(recipient_type="extra"))
 
 
 def latest_expiry_reminder_run(*, scheduled_only: bool = False) -> RowMapping | None:
@@ -134,9 +186,9 @@ def load_delivery_states(
     certificate_keys: list[str],
     *,
     earliest_recent: datetime,
-) -> dict[tuple[str, str, int], DeliveryState]:
+) -> DeliveryStates:
     delivery = reminder_deliveries_table.c
-    states: dict[tuple[str, str, int], DeliveryState] = {}
+    states: DeliveryStates = {}
     with get_engine().connect() as conn:
         for offset in range(0, len(certificate_keys), 500):
             rows = conn.execute(
@@ -146,13 +198,17 @@ def load_delivery_states(
                 )
             )
             for row in rows:
-                key = (row.certificate_key, row.recipient_type, row.recipient_id)
+                keys = [(row.certificate_key, row.recipient_type, row.recipient_id)]
+                if row.contact_key:
+                    keys.append((row.certificate_key, "extra", row.contact_key))
                 if row.period == period:
-                    states[key] = DeliveryState(row.status, row.attempts)
+                    for key in keys:
+                        states[key] = DeliveryState(row.status, row.attempts)
                 elif row.status in ("accepted", "sending", "uncertain"):
                     # Preserve the duplicate guard across the month boundary, even
                     # after a partial or uncertain send that left no certificate marker.
-                    states.setdefault(key, DeliveryState("recent", row.attempts))
+                    for key in keys:
+                        states.setdefault(key, DeliveryState("recent", row.attempts))
     return states
 
 
@@ -169,8 +225,18 @@ def claim_deliveries(
     now: datetime,
     *,
     guard_since: datetime | None,
+    contact_key: str | None = None,
 ) -> bool:
     delivery = reminder_deliveries_table.c
+    # En återinbjuden adress får ett nytt id men samma leveranshistorik hos företaget.
+    if contact_key:
+        identity = delivery.contact_key == contact_key
+        conflict_key = list(reminder_contact_index.columns)
+    else:
+        identity = (
+            (delivery.recipient_type == recipient_type) & (delivery.recipient_id == recipient_id)
+        )
+        conflict_key = list(reminder_deliveries_table.primary_key)
     try:
         with get_engine().begin() as conn:
             if conn.dialect.name == "sqlite":
@@ -180,13 +246,11 @@ def claim_deliveries(
             )
             insert_claim = dialect_insert(reminder_deliveries_table)
             claim = insert_claim.on_conflict_do_update(
-                index_elements=[
-                    delivery.period,
-                    delivery.certificate_key,
-                    delivery.recipient_type,
-                    delivery.recipient_id,
-                ],
+                index_elements=conflict_key,
                 set_={
+                    "recipient_type": recipient_type,
+                    "recipient_id": recipient_id,
+                    "contact_key": contact_key,
                     "attempts": delivery.attempts + 1,
                     "status": "sending",
                     "changed_at": now,
@@ -221,6 +285,7 @@ def claim_deliveries(
                                 "certificate_key": key,
                                 "recipient_type": recipient_type,
                                 "recipient_id": recipient_id,
+                                "contact_key": contact_key,
                                 "attempts": expected_certificates[key][1] + 1,
                                 "status": "sending",
                                 "changed_at": now,
@@ -240,8 +305,7 @@ def claim_deliveries(
                         .where(
                             delivery.certificate_key.in_(keys),
                             delivery.period != period,
-                            delivery.recipient_type == recipient_type,
-                            delivery.recipient_id == recipient_id,
+                            identity,
                             delivery.changed_at > guard_since,
                             delivery.status.in_(("accepted", "sending", "uncertain")),
                         )

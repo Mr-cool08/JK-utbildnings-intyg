@@ -50,12 +50,13 @@ def test_reminder_info_page_explains_actual_private_and_company_flow(empty_db):
 
     expected_copy = (
         "I standardkonfigurationen kontrolleras registret varje månad.",
-        "Efter ett lyckat utskick kan intyget påminnas igen vid en",
+        "Du kan få en ny påminnelse varje månad så länge intyget är giltigt.",
+        "välja 1–24 månader. Intyg som går ut exakt på gränsdatumet ingår.",
         "Bevakningen startar först när intyget har ett registrerat",
-        "Privatkontots ägare får en egen sammanfattning.",
-        "Mejlet innehåller inga namn, intyg eller datum.",
-        "Efter inloggning får företaget",
-        "företaget också en separat översikt, grupperad per kopplad",
+        "stänga av dina egna påminnelser utan att påverka företagets utskick.",
+        "Varje aktiv mottagare på företagskontot får ett eget mejl",
+        "med namn, intygstyp och utgångsdatum",
+        "bekräfta sin e-postadress och får ingen inloggning till företagsportalen.",
         "Få åtkomst först efter att privatpersonen har godkänt kopplingen.",
         "Bildfiler sparas som PDF",
         "Du kan också välja att ett intyg inte har något utgångsdatum.",
@@ -104,6 +105,9 @@ def test_reminder_info_page_exposes_valid_faq_structured_data(empty_db):
     assert "När skickas en påminnelse om ett utbildningsintyg?" in questions
     assert "Vem får mejlet när ett certifikat går ut?" in questions
     assert "Vad händer om ett intyg saknar utgångsdatum?" in questions
+    faq = " ".join(body.split('id="fragor"', 1)[1].split())
+    for item in faq_page["mainEntity"]:
+        assert item["acceptedAnswer"]["text"] in faq
 
 
 def test_reminder_info_page_links_to_account_creation_and_pricing(empty_db):

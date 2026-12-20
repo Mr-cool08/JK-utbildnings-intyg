@@ -13,7 +13,9 @@ from urllib.parse import quote_plus
 from uuid import uuid4
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
+    CheckConstraint,
     Column,
     Date,
     DateTime,
@@ -35,6 +37,7 @@ from sqlalchemy import (
     inspect,
     select,
     text,
+    true,
 )
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -88,6 +91,11 @@ users_table = Table(
     Column("password", String, nullable=False),
     Column("personnummer", String, nullable=False, unique=True),
     Column("orgnr_normalized", String, nullable=False, server_default="", index=True),
+    Column("session_version", Integer, nullable=False, server_default="0"),
+    Column("last_login_at", DateTime(timezone=True)),
+    Column("previous_login_at", DateTime(timezone=True)),
+    Column("password_check_failures", Integer, nullable=False, server_default="0"),
+    Column("password_check_started_at", DateTime(timezone=True)),
 )
 
 user_pdfs_table = Table(
@@ -155,6 +163,11 @@ supervisors_table = Table(
     Column("name", String, nullable=False),
     Column("email", String, nullable=False, unique=True),
     Column("password", String, nullable=False),
+    Column("session_version", Integer, nullable=False, server_default="0"),
+    Column("last_login_at", DateTime(timezone=True)),
+    Column("previous_login_at", DateTime(timezone=True)),
+    Column("password_check_failures", Integer, nullable=False, server_default="0"),
+    Column("password_check_started_at", DateTime(timezone=True)),
     Column(
         "created_at",
         DateTime(timezone=True),
@@ -467,6 +480,40 @@ admin_company_link_proposals_table = Table(
     Column("actor_id", Integer, nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     UniqueConstraint("person_id", "company_id", name="uq_admin_company_link_proposal"),
+    sqlite_autoincrement=True,
+)
+
+user_reminder_preferences_table = Table(
+    "user_reminder_preferences",
+    metadata,
+    Column("user_id", ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
+    Column("enabled", Boolean, nullable=False, server_default=true()),
+    Column("months", Integer),
+    CheckConstraint("months BETWEEN 1 AND 24"),
+)
+
+company_reminder_preferences_table = Table(
+    "company_reminder_preferences",
+    metadata,
+    Column("company_id", ForeignKey("companies.id", ondelete="CASCADE"), primary_key=True),
+    Column("enabled", Boolean, nullable=False, server_default=true()),
+    Column("months", Integer),
+    Column("mail_window", BigInteger),
+    Column("mail_count", Integer, nullable=False, server_default="0"),
+    CheckConstraint("months BETWEEN 1 AND 24"),
+)
+
+company_reminder_recipients_table = Table(
+    "company_reminder_recipients",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("company_id", ForeignKey("companies.id", ondelete="CASCADE"), nullable=False),
+    Column("email", String(254), nullable=False),
+    Column("status", String(12), nullable=False),
+    Column("token_hash", String(64), unique=True),
+    Column("expires_at", BigInteger),
+    UniqueConstraint("company_id", "email"),
+    CheckConstraint("status IN ('pending', 'active', 'paused')"),
     sqlite_autoincrement=True,
 )
 
@@ -1883,6 +1930,36 @@ def _migration_0039_postgres_legacy_constraints(conn: Connection) -> None:
     restore_legacy_constraints(conn)
 
 
+def _migration_0040_account_settings(conn: Connection) -> None:
+    from functions.reminder_tracking import reminder_contact_index, reminder_deliveries_table
+    from services import account_security
+
+    account_security.migrate(conn)
+    _add_column_if_missing(conn, reminder_deliveries_table.name, "contact_key", "VARCHAR(64)")
+    reminder_contact_index.create(conn, checkfirst=True)
+    for table in (
+        user_reminder_preferences_table,
+        company_reminder_preferences_table,
+        company_reminder_recipients_table,
+    ):
+        table.create(conn, checkfirst=True)
+    if conn.dialect.name == "sqlite":
+        # Även äldre SQLite-anslutningar utan foreign_keys får samma städning.
+        conn.exec_driver_sql("""
+            CREATE TRIGGER IF NOT EXISTS delete_user_reminder_preferences
+            AFTER DELETE ON users BEGIN
+                DELETE FROM user_reminder_preferences WHERE user_id = OLD.id;
+            END
+        """)
+        conn.exec_driver_sql("""
+            CREATE TRIGGER IF NOT EXISTS delete_company_reminder_preferences
+            AFTER DELETE ON companies BEGIN
+                DELETE FROM company_reminder_recipients WHERE company_id = OLD.id;
+                DELETE FROM company_reminder_preferences WHERE company_id = OLD.id;
+            END
+        """)
+
+
 MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0001_companies", _migration_0001_companies),
     ("0002_remove_phone_columns", _migration_0002_remove_phone_columns),
@@ -1962,6 +2039,7 @@ MIGRATIONS: List[Tuple[str, MigrationFn]] = [
     ("0037_expiry_reminder_settings", _migration_0037_expiry_reminder_settings),
     ("0038_company_email_lookups", _migration_0038_company_email_lookups),
     ("0039_postgres_legacy_constraints", _migration_0039_postgres_legacy_constraints),
+    ("0040_account_settings", _migration_0040_account_settings),
 ]
 
 

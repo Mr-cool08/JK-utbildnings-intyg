@@ -548,16 +548,18 @@ class SupervisorCredential(NamedTuple):
     id: int
     name: str
     password_hash: str
+    session_version: int = 0
 
 
 def get_supervisor_credential(reference: str) -> SupervisorCredential | None:
     """Läs den aktiva inloggningen som hör till en exakt, sparad referens."""
+    accounts = supervisors_table.c
     with get_engine().connect() as conn:
         row = conn.execute(
-            select(supervisors_table.c.id, supervisors_table.c.name, supervisors_table.c.password)
-            .where(supervisors_table.c.email == reference)
+            select(accounts.id, accounts.name, accounts.password, accounts.session_version)
+            .where(accounts.email == reference)
         ).one_or_none()
-    return SupervisorCredential(row.id, row.name, row.password) if row is not None else None
+    return SupervisorCredential(*row) if row is not None else None
 
 
 class SupervisorPortalLogin(NamedTuple):
@@ -663,6 +665,11 @@ def portal_access_references(
     return _portal_access_scope(
         conn, reference, company_id=company_id, related_aliases=related_aliases, lock=lock
     ).references
+
+
+def company_portal_owner(conn: Connection, reference: str) -> tuple[int, int] | None:
+    """Returnera företag och portalinloggning endast för en entydig koppling."""
+    return _portal_access_scope(conn, reference).owner
 
 
 def _portal_access_scope(
@@ -1017,7 +1024,7 @@ def supervisor_share_guard(
             raise SupervisorShareDenied from exc
         account = supervisors_table.c
         current = conn.execute(
-            select(account.id, account.name, account.password)
+            select(account.id, account.name, account.password, account.session_version)
             .where(account.email == reference).with_for_update(read=True)
         ).one_or_none()
         if not aliases or current is None or SupervisorCredential(*current) != credential:
