@@ -19,7 +19,7 @@ def test_copy_debug_values(empty_db, monkeypatch, path, width):
 
     with playwright.sync_playwright() as driver:
         browser = driver.chromium.launch()
-        server = make_server("127.0.0.1", 0, app)
+        server = make_server("127.0.0.1", 0, app, threaded=True)
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -33,7 +33,10 @@ def test_copy_debug_values(empty_db, monkeypatch, path, width):
                 });
                 document.execCommand = () => false;
             """)
+            # Låt inte tiden mellan Playwright-anrop radera kopieringsbeskedet.
+            page.clock.install(time="2026-01-01T00:00:00Z")
             page.goto(f"http://127.0.0.1:{server.server_port}{path}")
+            page.clock.pause_at("2026-01-01T01:00:00Z")
             panel = page.locator("details.debug-accounts")
             panel.locator("summary").click()
             assert panel.evaluate("el => el.scrollWidth <= el.clientWidth")
@@ -53,6 +56,8 @@ def test_copy_debug_values(empty_db, monkeypatch, path, width):
                     button.click()
                 playwright.expect(status).to_have_text("Kopierat!")
                 assert page.evaluate("window.copied") == value.locator("code").text_content()
+                page.clock.fast_forward(2_000)
+                playwright.expect(status).to_be_empty()
 
             # Första klicket får svar sist, det andra nekas åtkomst till urklipp.
             first = panel.locator("button.debug-copy").first
@@ -71,6 +76,8 @@ def test_copy_debug_values(empty_db, monkeypatch, path, width):
             assert status.text_content().startswith("Kunde inte kopiera")
             assert not first.evaluate("button => button.classList.contains('is-copied')")
             assert page.evaluate("window.getSelection().toString()") == password
+            page.clock.fast_forward(5_000)
+            playwright.expect(status).to_be_empty()
         finally:
             browser.close()
             server.shutdown()

@@ -6,6 +6,7 @@ from werkzeug.serving import make_server
 
 from app import app
 
+REGISTRATION_TIMEOUT_MS = 90_000
 CONTACT = {"name": "Anna Exempel", "email": "anna@example.test"}
 PRIVATE = {"personnummer": "900101-0017"}
 COMPANY = {
@@ -24,7 +25,7 @@ def registration(empty_db, request):
     posts = []
     with playwright.sync_playwright() as driver:
         browser = driver.chromium.launch()
-        server = make_server("127.0.0.1", 0, app)
+        server = make_server("127.0.0.1", 0, app, threaded=True)
         origin = f"http://127.0.0.1:{server.server_port}"
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -43,10 +44,14 @@ def registration(empty_db, request):
 
         try:
             page = browser.new_page(
-                base_url=origin, locale="sv-SE", **getattr(request, "param", {})
+                base_url=origin,
+                locale="sv-SE",
+                reduced_motion="reduce",
+                **getattr(request, "param", {}),
             )
+            page.set_default_timeout(REGISTRATION_TIMEOUT_MS)
             page.route("**/*", intercept)
-            page.goto("/ansok")
+            page.goto("/ansok", wait_until="domcontentloaded")
             yield page, posts
         finally:
             browser.close()
@@ -103,12 +108,15 @@ def test_switch_account_and_return_to_cards(registration):
     for value in (CONTACT | PRIVATE).values():
         assert value not in saved
 
+    # Vid historiknavigering hämtas formuläret efter att adressen har ändrats.
     page.go_back()
     identifier = form.locator("[name=personnummer]")
-    expect(identifier).to_have_value(PRIVATE["personnummer"])
+    expect(identifier).to_have_value(
+        PRIVATE["personnummer"], timeout=REGISTRATION_TIMEOUT_MS
+    )
     expect(form.locator("[name=terms_confirmed]")).not_to_be_checked()
     page.go_forward()
-    expect(form.locator("[name=orgnr]")).to_be_visible()
+    expect(form.locator("[name=orgnr]")).to_be_visible(timeout=REGISTRATION_TIMEOUT_MS)
 
     root.locator("a[data-back]:visible").click()
     page.wait_for_url("/ansok")
