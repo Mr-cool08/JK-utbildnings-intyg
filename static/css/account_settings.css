@@ -179,7 +179,7 @@
     cursor: pointer;
 }
 
-.account-settings .btn:not(.btn-secondary):not(.btn-danger) {
+.account-settings .btn:not(.btn-secondary, .btn-danger) {
     background: linear-gradient(125deg, #ce2d49, var(--color-secondary));
 }
 
