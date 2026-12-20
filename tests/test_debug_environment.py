@@ -149,7 +149,10 @@ def test_accounts_visible_only_in_debug_mode(empty_db, monkeypatch, path):
     assert "debug-copy" not in normal
     assert password not in normal
     if path == "/":
-        assert "googletagmanager.com" in normal
+        sources = re.findall(r'data-cmp-src="([^"]+)"', normal)
+        assert any(
+            urlsplit(src).hostname == "www.googletagmanager.com" for src in sources
+        )
 
     monkeypatch.setitem(app.app.config, "DEV_MODE", True)
     preview = client.get(path).get_data(as_text=True)
