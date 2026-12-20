@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from contextlib import nullcontext
 from html import unescape
 
 import pytest
@@ -14,7 +15,8 @@ from functions.emails import service as email_service
 def _capture_send_email(monkeypatch):
     captured = {}
 
-    def _fake_send_email(recipient, subject, body, attachments=None):
+    def _fake_send_email(recipient, subject, body, attachments=None, *, delivery_guard=None):
+        captured["delivery_guard"] = delivery_guard
         captured["recipient"] = recipient
         captured["subject"] = subject
         captured["body"] = body
@@ -118,6 +120,7 @@ def test_send_organization_link_rejected_email(monkeypatch):
 def test_send_certificate_expiry_summary_email(monkeypatch):
     captured = _capture_send_email(monkeypatch)
     monkeypatch.setenv("BASE_URL", "https://staging.utbildningsintyg.se")
+    guard = nullcontext()
 
     email_service.send_certificate_expiry_summary_email(
         "test@example.com",
@@ -133,10 +136,12 @@ def test_send_certificate_expiry_summary_email(monkeypatch):
             },
         ],
         months=6,
+        delivery_guard=guard,
     )
 
     normalized_body = " ".join(captured["body"].split())
 
+    assert captured["delivery_guard"] is guard
     assert captured["recipient"] == "test@example.com"
     assert captured["subject"] == "Intyg som snart går ut"
     assert "Hej Anna" in normalized_body
@@ -145,13 +150,14 @@ def test_send_certificate_expiry_summary_email(monkeypatch):
     assert "https://staging.utbildningsintyg.se/dashboard" in normalized_body
 
 
-def test_supervisor_expiry_summary_requires_delivery_guard(monkeypatch):
+@pytest.mark.parametrize("sender", [
+    email_service.send_certificate_expiry_summary_email,
+    email_service.send_supervisor_expiry_summary_email,
+])
+def test_expiry_summary_requires_delivery_guard(monkeypatch, sender):
     captured = _capture_send_email(monkeypatch)
     with pytest.raises(ValueError, match="behörighetskontroll"):
-        email_service.send_supervisor_expiry_summary_email(
-            "foretag@example.com", "AT&T AB", [{"user_name": "Anna Andersson"}],
-            delivery_guard=None,
-        )
+        sender("test@example.com", "Anna", [], delivery_guard=None)
     assert not captured
 
 

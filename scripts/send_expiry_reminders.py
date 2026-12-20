@@ -1470,14 +1470,38 @@ def _recipient_issue(
     )
 
 
+def _lock_company_links(
+    conn: Connection, company_id: int, portal_login_id: int | None, people: set[str],
+) -> None:
+    member = company_users_table.c
+    link = supervisor_connections_table.c
+    conn.execute(
+        select(member.id).where(member.company_id == company_id)
+        .order_by(member.id).with_for_update(read=True)
+    ).all()
+    portal = get_company_portal_logins(conn, (company_id,)).get(company_id)
+    if not portal or portal.login_id != portal_login_id:
+        raise ReminderSelectionChanged
+    aliases = portal_access_references(
+        conn, portal.email_reference, company_id=company_id, lock=True,
+    )
+    conn.execute(
+        select(link.id).where(
+            link.supervisor_email.in_(aliases), link.user_personnummer.in_(people),
+        ).order_by(link.id).with_for_update(read=True)
+    ).all()
+
+
 @contextmanager
-def _company_delivery_guard(
+def _delivery_guard(
     recipient: ReminderRecipient, certificates: list[ReminderCertificate],
     selection: ReminderSelection, now: datetime,
 ) -> Iterator[None]:
     """Håll kopplingar, mottagare och intyg stabila under själva mejlöverlämningen."""
     company_id = recipient.company_id
-    if company_id is None or recipient.portal_login_id is None:
+    if recipient.recipient_type != "private" and (
+        company_id is None or recipient.portal_login_id is None
+    ):
         raise ReminderSelectionChanged
     with get_engine().connect() as conn:
         if conn.dialect.name == "sqlite":
@@ -1485,31 +1509,19 @@ def _company_delivery_guard(
         else:
             # Samma låsordning som vid delning av intyg från företagsportalen.
             people = {item.owner_hash for item in certificates}
-            company = companies_table.c
-            member = company_users_table.c
             user = users_table.c
-            link = supervisor_connections_table.c
             pdf = user_pdfs_table.c
-            conn.execute(select(company.id).where(company.id == company_id).with_for_update())
+            if company_id is not None:
+                company = companies_table.c
+                conn.execute(select(company.id).where(company.id == company_id).with_for_update())
             lock_private_account_writes(conn, *people)
-            for table, condition in (
-                (user, user.personnummer.in_(people)),
-                (member, member.company_id == company_id),
-            ):
-                conn.execute(
-                    select(table.id).where(condition).order_by(table.id).with_for_update(read=True)
-                ).all()
-            portal = get_company_portal_logins(conn, (company_id,)).get(company_id)
-            if not portal or portal.login_id != recipient.portal_login_id:
-                raise ReminderSelectionChanged
-            aliases = portal_access_references(
-                conn, portal.email_reference, company_id=company_id, lock=True,
-            )
+            # Även den första ändringen av påminnelseval låser användarraden.
             conn.execute(
-                select(link.id).where(
-                    link.supervisor_email.in_(aliases), link.user_personnummer.in_(people),
-                ).order_by(link.id).with_for_update(read=True)
+                select(user.id).where(user.personnummer.in_(people))
+                .order_by(user.id).with_for_update(read=True)
             ).all()
+            if company_id is not None:
+                _lock_company_links(conn, company_id, recipient.portal_login_id, people)
             conn.execute(
                 select(pdf.id).where(pdf.id.in_([item.preview.id for item in certificates]))
                 .order_by(pdf.id).with_for_update(read=True)
@@ -1533,6 +1545,7 @@ def _send_reminder_recipient(
             recipient.recipient_name,
             _sort_certificates([item.preview.summary() for item in certificates]),
             months=recipient.months,
+            delivery_guard=_delivery_guard(recipient, certificates, selection, now),
         )
     elif recipient.portal_login_id is None:
         # Bara fristående äldre medlemsrader får en neutral påminnelse.
@@ -1549,7 +1562,7 @@ def _send_reminder_recipient(
         sent = email_service.send_supervisor_expiry_summary_email(
             recipient.resolved_email, recipient.recipient_name,
             _sort_supervisor_user_groups(users), months=recipient.months,
-            delivery_guard=_company_delivery_guard(recipient, certificates, selection, now),
+            delivery_guard=_delivery_guard(recipient, certificates, selection, now),
         )
     # Existing callers and test doubles can return None on a successful send.
     return sent is not False

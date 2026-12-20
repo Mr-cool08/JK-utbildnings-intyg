@@ -517,10 +517,12 @@ def send_certificate_expiry_summary_email(
     recipient_name: str,
     expiring_certificates: Sequence[dict[str, str]],
     *,
+    delivery_guard: AbstractContextManager[None],
     months: int = 6,
 ) -> bool:
     """Skicka samlingsmejl om intyg som snart går ut till ett privatkonto."""
-
+    if delivery_guard is None:
+        raise ValueError("En privat sammanfattning kräver behörighetskontroll.")
     title = "Intyg som snart går ut"
     body = render_email(
         "certificate_expiry.html",
@@ -531,7 +533,7 @@ def send_certificate_expiry_summary_email(
         url=build_app_url("/dashboard"),
         label="Öppna dashboard",
     )
-    return send_email(to_email, title, body)
+    return send_email(to_email, title, body, delivery_guard=delivery_guard)
 
 
 _SUPERVISOR_EXPIRY_TITLE = "Påminnelse om att kontrollera intyg"

@@ -1,17 +1,21 @@
 # Copyright (c) Liam Suorsa and Mika Suorsa
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import select, update
 
+from app import app
 from course_categories import COURSE_CATEGORIES
 import functions
 from functions.database import run_migrations, schema_migrations_table
 from functions.reminder_tracking import reminder_settings_table, save_reminder_months
 from scripts import send_expiry_reminders as expiry_reminders
+from services import account_email_changes, account_reminders
 
 
 def _set_reminder_config(monkeypatch, *, enabled: bool, months: str = "6") -> None:
@@ -234,15 +238,18 @@ def _capture_email_calls(monkeypatch):
     private_calls = []
     supervisor_calls = []
 
-    def _fake_private_email(to_email, recipient_name, expiring_certificates, *, months=6):
-        private_calls.append(
-            {
-                "to_email": to_email,
-                "recipient_name": recipient_name,
-                "expiring_certificates": expiring_certificates,
-                "months": months,
-            }
-        )
+    def _fake_private_email(
+        to_email, recipient_name, expiring_certificates, *, months=6, delivery_guard,
+    ):
+        with delivery_guard:
+            private_calls.append(
+                {
+                    "to_email": to_email,
+                    "recipient_name": recipient_name,
+                    "expiring_certificates": expiring_certificates,
+                    "months": months,
+                }
+            )
 
     def _fake_supervisor_email(
         to_email, company_name, expiring_by_user, *, months=6, delivery_guard,
@@ -522,6 +529,64 @@ def test_expiry_reminders_send_single_private_summary_email(empty_db, monkeypatc
     assert all(row.last_expiry_reminder_sent_at is not None for row in rows)
 
 
+@pytest.mark.parametrize("backend", ["empty_db", "admin_postgres"])
+@pytest.mark.parametrize("change", ["address", "disable"])
+def test_private_reminder_rechecks_settings_at_smtp_handoff(request, backend, monkeypatch, change):
+    engine = request.getfixturevalue(backend)
+    _set_reminder_config(monkeypatch, enabled=True)
+    identity = _create_active_user(
+        engine, personnummer="19900505-1234", email="olle@example.com", username="Olle",
+    )
+    _store_certificate(
+        engine, personnummer_hash=identity, filename="truckkort.pdf", expires_on=date(2026, 8, 10),
+    )
+    with engine.connect() as conn:
+        user = functions.users_table.c
+        account = conn.execute(select(user.id, user.password)).one()
+    owner = (account.id, identity)
+    mail = expiry_reminders.email_service
+    smtp = Mock()
+    smtp.send_message.return_value = {}
+    settings = mail.SMTPSettings("smtp.example.test", 465, "test", "test", 10, "me@example.test")
+    monkeypatch.setattr(mail, "email_delivery_mode", lambda address: "smtp")
+    monkeypatch.setattr(mail, "load_smtp_settings", lambda: settings)
+    monkeypatch.setattr(mail, "open_smtp_connection", lambda *_: nullcontext(smtp))
+
+    def set_enabled(enabled):
+        account_reminders.save_preferences(
+            owner, company=False, period="default", months="", enabled=enabled,
+        )
+
+    def run():
+        return expiry_reminders.run_expiry_reminder_job(today=date(2026, 5, 27), reminder_months=6)
+
+    with app.app_context():
+        if change == "address":
+            notices = Mock(return_value=True)
+            monkeypatch.setattr(account_email_changes, "_send", notices)
+            account_email_changes.request_for_owner(
+                "private", owner, "ny@example.com", account.password,
+            )
+            token = next(call.args[1] for call in notices.call_args_list if not call.kwargs["owner"])
+            smtp.login.side_effect = lambda *_: account_email_changes.confirm_link(token)
+        else:
+            smtp.login.side_effect = lambda *_: set_enabled(False)
+        result = run()
+
+    smtp.send_message.assert_not_called()
+    assert result.skipped_changed == 1
+    assert result.sent_private_emails == result.updated_certificates == 0
+    smtp.login.side_effect = None
+    if change == "disable":
+        assert run().sent_private_emails == 0
+        set_enabled(True)
+    assert run().sent_private_emails == 1
+    assert run().sent_private_emails == 0
+    smtp.send_message.assert_called_once()
+    expected = "ny@example.com" if change == "address" else "olle@example.com"
+    assert smtp.send_message.call_args.kwargs["to_addrs"] == [expected]
+
+
 @pytest.mark.parametrize("revoke_at_handoff", [False, True])
 def test_expiry_reminders_send_single_company_summary_email_for_connected_users(
     empty_db, monkeypatch, revoke_at_handoff,
@@ -724,7 +789,7 @@ def test_expiry_reminders_only_mark_month_after_all_recipients_succeed(
     monkeypatch,
 ):
     _set_reminder_config(monkeypatch, enabled=True)
-    private_calls = []
+    private_calls, _ = _capture_email_calls(monkeypatch)
     today = date(2026, 5, 27)
     personnummer_hash = _create_active_user(
         empty_db,
@@ -749,17 +814,9 @@ def test_expiry_reminders_only_mark_month_after_all_recipients_succeed(
         expires_on=date(2026, 8, 10),
     )
 
-    def _fake_private_email(to_email, recipient_name, expiring_certificates, *, months=6):
-        private_calls.append((to_email, recipient_name, expiring_certificates, months))
-
     def _failing_supervisor_email(*_args, **_kwargs):
         raise RuntimeError("smtp-fel")
 
-    monkeypatch.setattr(
-        expiry_reminders.email_service,
-        "send_certificate_expiry_summary_email",
-        _fake_private_email,
-    )
     monkeypatch.setattr(
         expiry_reminders.email_service,
         "send_supervisor_expiry_summary_email",
@@ -812,11 +869,7 @@ def test_expiry_reminders_admin_report_resolves_hashed_company_email_lookup(
         expires_on=date(2026, 8, 10),
     )
 
-    monkeypatch.setattr(
-        expiry_reminders.email_service,
-        "send_certificate_expiry_summary_email",
-        lambda *_args, **_kwargs: None,
-    )
+    _capture_email_calls(monkeypatch)
 
     def _failing_supervisor_email(*_args, **_kwargs):
         raise RuntimeError("smtp-fel")
@@ -857,8 +910,9 @@ def test_expiry_reminders_send_admin_report_when_private_email_delivery_fails(
         expires_on=date(2026, 8, 10),
     )
 
-    def _failing_private_email(*_args, **_kwargs):
-        raise RuntimeError("smtp-fel")
+    def _failing_private_email(*_args, delivery_guard, **_kwargs):
+        with delivery_guard:
+            raise RuntimeError("smtp-fel")
 
     monkeypatch.setattr(
         expiry_reminders.email_service,

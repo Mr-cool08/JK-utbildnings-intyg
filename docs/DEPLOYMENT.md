@@ -39,7 +39,7 @@ Stoppa nya importer och andra skrivningar, låt pågående utskick gå klart och
 ta en [verifierad backup](#backup). Notera den körande Git-revisionen, appbilden
 och Compose-projektet. Behåll den ursprungliga databasen och alla volymer.
 Gör en [provåterställning med skrivprov](#provåterställning-och-databasbyte)
-före uppgraderingen, även om den förra driftsättningen nådde 0038.
+före uppgraderingen, även om den förra driftsättningen nådde 0039.
 
 Appbilden körs som `app:app` från start. Kontrollera före bytet att den
 användaren kan skriva i den befintliga loggvolymen och öppna befintliga
@@ -72,11 +72,13 @@ Compose återskapar `postgres_backup` vid bytet av skriptversion så att
 den körande Bash-loopen läser in det nya skriptet. Kontrollera med
 `docker compose logs --tail 20 postgres_backup` att en ny kopia har påbörjats.
 Verifiera att den färdiga filen finns i backupvolymen enligt [backup](#backup).
-Kontrollera att appen och databasen är friska, att migreringarna har körts
-och att tidigare intyg finns kvar. Följ
+Kontrollera att appen och databasen är friska, att `0040_account_settings`
+finns i `schema_migrations` och att tidigare intyg finns kvar. Följ
 [adminpanelens kontroller](ADMIN_PANEL.md#införande-och-återställning).
-Kontrollera schemat innan du tar bort kommentaren i cron. Släpp på trafik,
-importer och schemalagda jobb först när kontrollerna är klara.
+Kontrollera att `app` och `expiry_reminder` har byggts från samma godkända
+Git-revision. Återuppta trafik och importer först efter kontrollerna.
+Kontrollera schemat innan du tar bort kommentaren i cron. Verifiera med
+`crontab -l` att bara ett påminnelsejobb är aktivt.
 
 ## Nyinstallation utan intern intygsintegration
 
@@ -110,6 +112,13 @@ Varje konto följer administratörens standard eller väljer 1–24 månader.
 Gränsdatumet ingår. Nya mottagare och längre framförhållning påverkar
 nästa ordinarie utskick. Om företaget stänger av alla mottagare fortsätter
 privatkontonas egna påminnelser enligt deras inställningar.
+
+Precis före överlämningen till mejlservern kontrollerar appen privatkontots
+inställningar igen. Om användaren har bekräftat ett adressbyte eller stängt
+av påminnelser sedan urvalet gjordes avbryts leveransen till den mottagaren.
+Vid nästa körning används den aktuella adressen och de sparade inställningarna.
+Kontrollera båda fallen med `python -m pytest -q tests/test_expiry_reminders.py`
+i en separat testmiljö. Testerna simulerar mejlleveransen med fiktiva konton.
 
 Tjänsten `expiry_reminder` ligger i profilen `jobs`. Den kör
 `python -m scripts.send_expiry_reminders` en gång och avslutas sedan.
@@ -259,10 +268,12 @@ samt `sum(octet_length(content))` i `user_pdfs` mot källan.
 Starta den avsedda appversionen två gånger mot den återlästa kopian med
 `DEV_MODE=false`, `DISABLE_EMAILS=true` och utan SMTP-uppgifter. Kontrollera
 att `/ready` ger HTTP 200 efter varje start och att `schema_migrations`
-innehåller alla versioner till och med `0039_postgres_legacy_constraints`.
-Migration 0039 kompletterar saknade standardvärden, nödvändiga `NOT NULL`-krav
+innehåller alla versioner till och med `0040_account_settings`.
+Migrering 0039 kompletterar saknade standardvärden, nödvändiga `NOT NULL`-krav
 och unika nycklar i äldre PostgreSQL-tabeller. Befintliga rader och
-standardvärden bevaras.
+standardvärden bevaras. Migrering 0040 lägger till kontoinställningar,
+inloggningshistorik och påminnelsemottagare. Kontrollera att befintliga
+konton utan egna val följer administratörens framförhållning.
 
 Vid behov återställer appen saknad ID-generering, synkroniserar sekvensen för
 `schema_migrations.id` och återskapar en saknad främmande nyckel från
@@ -315,6 +326,11 @@ En senare vanlig Compose-start kan byta ut bilden igen. Återställ därför
 automatisk drift. Om ingen bild sparades måste föregående revision byggas
 om. Kontrollera inloggning och intyg innan du släpper på trafik. Återuppta
 jobb först när deras version och leveranshistorik har kontrollerats.
+
+En version från före 0040 kan godta tidigare återkallade sessioner och
+ignorera avstängda påminnelser. Kontrollera att utloggade sessioner nekas
+åtkomst innan du öppnar för trafik. Håll både manuella utskick och cron
+pausade tills `app` och `expiry_reminder` respekterar kontonas mottagarval.
 
 ## Hälsokontroll och aviseringar
 

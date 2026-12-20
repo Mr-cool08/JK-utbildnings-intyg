@@ -1,11 +1,11 @@
 import re
-from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 
 import pytest
 from sqlalchemy import MetaData, Table, delete, event, inspect, select, update
+from sqlalchemy.exc import OperationalError
 
 from admin_test_helpers import FormInputs, sign_in_admin
 from app import app
@@ -47,8 +47,9 @@ def reminder_environment(monkeypatch):
 def configured_reminders(monkeypatch, reminder_environment):
     calls = []
 
-    def private(email, *_args, **_kwargs):
-        calls.append(("private", email))
+    def private(email, *_args, delivery_guard, **_kwargs):
+        with delivery_guard:
+            calls.append(("private", email))
 
     def notice(email):
         calls.append(("supervisor", email))
@@ -266,6 +267,30 @@ def test_same_confirmation_cannot_repeat_a_definite_failure(empty_db, configured
     assert len(configured_reminders) == 3
 
 
+def test_private_reminder_holds_account_and_certificate_until_handoff(
+    admin_postgres, reminder_environment, monkeypatch,
+):
+    _insert_certificate(admin_postgres)
+    lock_queries = [
+        select(table.c.id).with_for_update(nowait=True) for table in (users_table, user_pdfs_table)
+    ]
+
+    def deliver(_email, _subject, _body, *, delivery_guard):
+        with delivery_guard:
+            for query in lock_queries:
+                with pytest.raises(OperationalError) as conflict, admin_postgres.begin() as editor:
+                    editor.execute(query)
+                error = conflict.value.orig
+                assert getattr(error, "sqlstate", getattr(error, "pgcode", None)) == "55P03"
+        return True
+
+    monkeypatch.setattr(reminders.email_service, "send_email", deliver)
+    assert _confirm(_preview().confirmation).sent_private_emails == 1
+    with admin_postgres.begin() as editor:
+        for query in lock_queries:
+            assert editor.scalar(query) is not None
+
+
 def test_company_access_is_rechecked_before_its_email(empty_db, configured_reminders, monkeypatch):
     _insert_certificate(empty_db, with_company=True)
     private = reminders.email_service.send_certificate_expiry_summary_email
@@ -365,14 +390,14 @@ def test_company_reminders_disclose_no_details_if_access_changes_at_delivery(
 
     messages = {}
 
-    def capture(email, subject, body, *, delivery_guard=None):
+    def capture(email, subject, body, *, delivery_guard):
         # Återkalla en koppling efter sista kontrollen när mejlet lämnas till transporten.
         if email == revoked:
             with db.begin() as conn:
                 conn.execute(delete(supervisor_connections_table).where(
                     supervisor_connections_table.c.supervisor_email == revoked,
                 ))
-        with delivery_guard or nullcontext():
+        with delivery_guard:
             messages[email] = subject, body
         return True
 
@@ -1139,15 +1164,19 @@ def test_reuploaded_same_certificate_id_does_not_inherit_accepted_delivery(
     assert configured_reminders == [("private", "person1@example.com")] * 2
 
 
+@pytest.mark.parametrize("before_handoff", [True, False])
 def test_in_flight_delivery_cannot_mark_reuploaded_certificate_as_reminded(
-    empty_db, configured_reminders, monkeypatch,
+    empty_db, configured_reminders, monkeypatch, before_handoff,
 ):
     pdf_id = _insert_certificate(empty_db)
     sender = reminders.email_service.send_certificate_expiry_summary_email
 
     def send_while_certificate_is_replaced(*args, **kwargs):
+        if before_handoff:
+            _reupload_same_certificate_id(empty_db, pdf_id)
+            return sender(*args, **kwargs)
+        sender(*args, **kwargs)
         _reupload_same_certificate_id(empty_db, pdf_id)
-        return sender(*args, **kwargs)
 
     with monkeypatch.context() as sending:
         sending.setattr(
@@ -1156,13 +1185,14 @@ def test_in_flight_delivery_cannot_mark_reuploaded_certificate_as_reminded(
         )
         result = _schedule()
 
-    assert result.sent_private_emails == 1
+    assert result.skipped_changed == int(before_handoff)
+    assert result.sent_private_emails == int(not before_handoff)
     assert result.updated_certificates == 0
     assert _certificate_month(empty_db, pdf_id) is None
 
     assert _schedule().sent_private_emails == 1
     assert _certificate_month(empty_db, pdf_id) == "2026-12"
-    assert configured_reminders == [("private", "person1@example.com")] * 2
+    assert configured_reminders == [("private", "person1@example.com")] * (1 if before_handoff else 2)
 
 
 def _reminder_http_client(monkeypatch):
