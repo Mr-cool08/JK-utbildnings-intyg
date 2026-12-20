@@ -265,13 +265,12 @@ def test_supervisor_activation_handles_legacy_supervisors_table_without_defaults
     assert functions.supervisor_activate_account(email, "LångtLösen123")
 
     with empty_db.connect() as conn:
+        legacy = functions.supervisors_table.c
         supervisor = conn.execute(
-            functions.supervisors_table.select().where(
-                functions.supervisors_table.c.email == normalized_email
-            )
-        ).first()
+            select(legacy.name, legacy.created_at).where(legacy.email == normalized_email)
+        ).one()
 
-    assert supervisor is not None
+    assert supervisor.name == name
     assert supervisor.created_at is not None
 
 

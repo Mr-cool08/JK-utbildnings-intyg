@@ -18,7 +18,7 @@
     <a href="{{ url_for('supervisor_login') }}">Logga in på företagskonto</a>
     {% endif %}
     {% if action %}
-    <p>Den nya adressen är <strong>{{ address }}</strong>. Båda bekräftelserna krävs innan adressen ändras.</p>
+    <p>Den nya adressen är <strong>{{ address }}</strong>. Adressen ändras när du har godkänt bytet och bekräftat den nya adressen.</p>
     <form method="post" class="form-stack">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <button class="button" type="submit">{{ action }}</button>

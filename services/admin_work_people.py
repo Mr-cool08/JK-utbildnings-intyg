@@ -690,7 +690,7 @@ def update_contact_name(
 
 
 def apply_verified_email_change(
-    conn: Connection, row: RowMapping, address: str, *, admin: int,
+    conn: Connection, row: RowMapping, address: str, *, admin: int | None,
 ) -> None:
     identity = row["identity"]
     old_address = row["email"]
@@ -716,7 +716,7 @@ def apply_verified_email_change(
     log_admin_action(
         str(admin), "E-postbyte bekräftat", "Kontoinnehavaren bekräftade ändringen.", conn=conn,
         object_type="person", object_id=_audit_id(conn, identity, create=True),
-        actor_account_id=admin,
+        actor_account_id=admin, by_owner=admin is None,
     )
 
 

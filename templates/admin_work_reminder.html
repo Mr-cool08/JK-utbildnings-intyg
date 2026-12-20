@@ -142,22 +142,22 @@
         <span>{{ 'månad' if preview.reminder_months == 1 else 'månader' }}</span>
         <button class="button" type="submit">Spara</button>
     </div>
-    <p id="reminder-months-help">När du sparar uppdateras förhandsgranskningen utan att några mejl skickas. Månadsschemat ändras inte.</p>
+    <p id="reminder-months-help">Standardvärdet gäller konton som inte har valt egen framförhållning. När du sparar uppdateras förhandsgranskningen utan att några mejl skickas.</p>
 </form>
 
 <section class="panel" aria-labelledby="reminder-preview-heading">
     <h2 id="reminder-preview-heading">Förhandsgranskning</h2>
-    <p>Urvalet använder ordinarie mottagarregler, påminnelseintervall och dublettskydd.</p>
+    <p>Urvalet tar hänsyn till varje kontos mottagare och framförhållning. Gränsdatumet ingår.</p>
     {% if preview.cutoff_date %}
     <dl class="facts">
         {% if preview.reminder_months %}
         <div>
-            <dt>Framförhållning</dt>
+            <dt>Förvald framförhållning</dt>
             <dd>{{ preview.reminder_months }} {{ 'månad' if preview.reminder_months == 1 else 'månader' }}</dd>
         </div>
         {% endif %}
         <div>
-            <dt>Utgångsdatum före</dt>
+            <dt>Gränsdatum med standardvärdet</dt>
             <dd>{{ preview.cutoff_date.isoformat() }}</dd>
         </div>
         <div>

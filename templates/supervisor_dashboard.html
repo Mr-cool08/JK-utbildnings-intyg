@@ -46,6 +46,7 @@
             <span class="supervisor-section-nav__count">{{ users | length }}</span>
         </a>
         <a href="#koppla-anvandare">Koppla användare</a>
+        <a href="{{ url_for('account_settings.company') }}">Kontoinställningar</a>
         {% if organization_link_requests %}
             <a href="#organization-link-requests">
                 <span>Förfrågningar</span>

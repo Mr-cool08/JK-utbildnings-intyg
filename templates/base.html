@@ -138,12 +138,18 @@
                 <span class="nav-toggle-bar"></span>
             </button>
             <div class="nav-links">
-                {% if session.get('supervisor_logged_in') %}
-                    <a class="nav-link {% if request.path.startswith('/foretagskonto') %}is-active{% endif %}" href="{{ url_for('supervisor_dashboard') }}">Företagsportal</a>
+                {% set private_page = session.get('user_logged_in') and request.path.startswith('/dashboard') %}
+                {% if session.get('supervisor_logged_in') and not private_page %}
+                    <a href="{{ url_for('supervisor_dashboard') }}"
+                       {% if request.endpoint == 'supervisor_dashboard' %}class="nav-link is-active" aria-current="page"{% else %}class="nav-link"{% endif %}>Företagsportal</a>
+                    <a href="{{ url_for('account_settings.company') }}"
+                       {% if request.endpoint == 'account_settings.company' %}class="nav-link is-active" aria-current="page"{% else %}class="nav-link"{% endif %}>Inställningar</a>
                     <a href="/logout">Logga ut</a>
                 {% elif session.get('user_logged_in') %}
                     <a class="nav-link {% if request.path == '/dashboard' %}is-active{% endif %}" href="/dashboard">Mina intyg</a>
                     <a class="nav-link {% if request.path == '/dashboard/upload' %}is-active{% endif %}" href="{{ url_for('user_upload_page') }}">Ladda upp intyg</a>
+                    <a href="{{ url_for('account_settings.private') }}"
+                       {% if request.endpoint == 'account_settings.private' %}class="nav-link is-active" aria-current="page"{% else %}class="nav-link"{% endif %}>Inställningar</a>
                     <a href="/logout">Logga ut</a>
                 {% elif session.get('admin_logged_in') %}
                     <a href="/admin">Admin</a>

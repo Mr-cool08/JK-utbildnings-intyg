@@ -1,0 +1,13 @@
+{% extends "layout.html" %}
+{% block content %}
+    {% if url %}
+        <p>{{ company_name }} vill att du tar emot företagets påminnelser om utbildningsintyg.</p>
+        <p>Mejlen innehåller namn, intygstyp och utgångsdatum. Du får ingen inloggning till företagskontot.</p>
+        <p>Bekräfta inom 24 timmar om du vill få påminnelser. Om du inte känner igen företaget kan du ignorera mejlet.</p>
+        {% include "action_button.html" %}
+    {% else %}
+        <p>Det här är ett testmejl från {{ company_name }} för att kontrollera att du kan ta emot påminnelser.</p>
+        <p>Testet ändrar inte dina inställningar.</p>
+    {% endif %}
+{% endblock %}
+{# Copyright (c) Liam Suorsa and Mika Suorsa #}

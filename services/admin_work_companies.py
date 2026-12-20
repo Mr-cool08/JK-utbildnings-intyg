@@ -436,7 +436,7 @@ def list_companies(
         return matches, total
 
 
-def _audit(conn: Connection, actor: int, company_id: int, action: str, detail: str) -> None:
+def _audit(conn: Connection, actor: int | None, company_id: int, action: str, detail: str) -> None:
     log_admin_action(
         str(actor),
         action,
@@ -445,6 +445,7 @@ def _audit(conn: Connection, actor: int, company_id: int, action: str, detail: s
         object_type="company",
         object_id=company_id,
         actor_account_id=actor,
+        by_owner=actor is None,
     )
 
 
@@ -893,7 +894,7 @@ def _move_contact_references(conn: Connection, table, refs: tuple[str, ...], add
 
 
 def update_login(
-    company_id: int, login_id: int, data: Mapping[str, str], *, actor: int,
+    company_id: int, login_id: int, data: Mapping[str, str], *, actor: int | None,
     version: str, conn: Connection | None = None,
 ) -> None:
     name = _field(data, "name", "Kontaktperson", length=200)
@@ -987,6 +988,10 @@ def update_login(
             raise CompanyError(
                 "Ändringen skulle byta företagets inloggning i portalen.", 409, "email"
             )
+        if address != login.email and current and current.login_id == login_id:
+            from services.account_reminders import merge_primary_address
+
+            merge_primary_address(conn, company_id, login_id, login.email, address)
         if linked_people_before is not None:
             linked_people_after = _portal_linked_people(conn, company_id, current)
             if linked_people_after - linked_people_before:

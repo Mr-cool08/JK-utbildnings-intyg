@@ -33,9 +33,9 @@
     <p>Hej,</p>
     <p>Minst ett konto hoppades över eller kunde inte få sitt påminnelsemejl. Följ upp kontona nedan.</p>
     <p><strong>Kördatum:</strong> {{ today }}<br>
-        <strong>Påminnelseperiod:</strong> {{ reminder_months }} månader<br>
+        <strong>Förvald framförhållning:</strong> {{ reminder_months }} {{ "månad" if reminder_months == 1 else "månader" }}<br>
         <strong>Privatkonton att följa upp:</strong> {{ private_issue_count }}<br>
-        <strong>Företagskonton att följa upp:</strong> {{ supervisor_issue_count }}</p>
+        <strong>Företagsmottagare att följa upp:</strong> {{ supervisor_issue_count }}</p>
     {% for issue in issues %}
         {% set payload = issue.account_payload %}
         {% set private = issue.issue_type == "private" %}

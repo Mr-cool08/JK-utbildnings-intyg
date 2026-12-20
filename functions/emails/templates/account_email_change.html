@@ -1,7 +1,16 @@
 {% extends "layout.html" %}
 {% block content %}
-    <p>En administratör har startat ett e-postbyte för ditt konto. Öppna länken inom 24 timmar om du vill fortsätta.</p>
-    {% include "action_button.html" %}
-    <p>Om du inte har bett om ändringen kan du låta begäran förfalla.</p>
+    {% if self_service and not url %}
+        <p>Någon har begärt att byta e-postadress i dina kontoinställningar. Den nya adressen börjar gälla när den har bekräftats.</p>
+        <p>Om du inte har begärt bytet, byt lösenord och kontakta supporten på {{ support_email }}.</p>
+    {% else %}
+        {% if self_service %}
+            <p>Bekräfta att du vill använda den här e-postadressen för ditt konto. Länken gäller i 24 timmar.</p>
+        {% else %}
+            <p>En administratör har startat ett e-postbyte för ditt konto. Öppna länken inom 24 timmar om du vill fortsätta.</p>
+        {% endif %}
+        {% include "action_button.html" %}
+        <p>Om du inte har bett om ändringen kan du låta begäran förfalla.</p>
+    {% endif %}
 {% endblock %}
 {# Copyright (c) Liam Suorsa and Mika Suorsa #}

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
-import hmac
 import io
 import logging
 import mimetypes
@@ -61,6 +60,11 @@ from functions.pdf import service as pdf
 from functions.pdf_storage import DUPLICATE_PDF_FILENAME_MESSAGE
 from functions.notifications import critical_events
 from functions import security as sec
+from functions.security.company_links import (
+    company_link_form_proof,
+    company_link_selection_proof,
+    company_link_selection_verifier,
+)
 from functions.dates import add_months_to_date as _add_months_to_date
 from functions.dates import certificate_duration_months
 from functions.requests import as_bool, get_request_ip, register_public_submission
@@ -88,9 +92,10 @@ from functions.admin_workspace import operations as admin_operations
 from functions.admin_workspace import records as admin_records
 from functions.admin_workspace.guide import parse_guide
 from functions.email_change_routes import email_changes
+from functions.account_settings import account_settings
 from functions.organization_links import OrganizationLinkDecision
 from functions.users import PrivateSessionCredential, get_private_session_credential
-from services import account_email_changes, admin_work_companies
+from services import account_email_changes, account_security, admin_work_companies
 
 ensure_csrf_token = sec.ensure_csrf_token
 validate_csrf_token = sec.validate_csrf_token
@@ -545,6 +550,7 @@ if __name__ == "__main__" and as_bool(os.getenv("RENDER")):
 app = create_app()
 app.register_blueprint(admin_core.workspace)
 app.register_blueprint(email_changes)
+app.register_blueprint(account_settings)
 app.before_request(admin_core.protect_admin)
 app.after_request(admin_core.admin_response)
 app.after_request(visitor_stats.record_activity)
@@ -555,11 +561,13 @@ app.context_processor(admin_core.admin_context)
 def _is_account_link_path() -> bool:
     return request.path.rstrip("/") in (
         internal_activation.ACTIVATION_PATH, "/kontouppgifter/epostbyte",
+        "/dashboard/installningar", "/foretagskonto/installningar",
     ) or (
         request.path.startswith((
             "/create_user/", "/foretagskonto/skapa/", "/aterstall-losenord/",
             "/foretagskonto/aterstall-losenord/", "/verify_certificate/",
             "/kontouppgifter/epostbyte/",
+            "/kontouppgifter/paminnelser/",
         ))
     )
 
@@ -732,12 +740,9 @@ def _require_admin() -> str:
 
 
 def _supervisor_session_proof(credential: SupervisorCredential) -> str:
-    key = current_app.secret_key
-    if not key:
-        raise RuntimeError("Sessionsnyckeln saknas.")
-    secret = key.encode() if isinstance(key, str) else key
-    material = f"company-session:{credential.id}:{credential.password_hash}".encode()
-    return hmac.digest(secret, material, "sha256").hex()
+    return account_security.session_proof(
+        "company", credential.id, credential.password_hash, credential.session_version,
+    )
 
 
 def _clear_supervisor_session() -> None:
@@ -788,12 +793,9 @@ def _require_supervisor() -> tuple[str, str]:
 
 
 def _private_session_proof(credential: PrivateSessionCredential) -> str:
-    key = current_app.secret_key
-    if not key:
-        raise RuntimeError("Sessionsnyckeln saknas.")
-    secret = key.encode() if isinstance(key, str) else key
-    material = f"private-session:{credential.id}:{credential.password_hash}".encode()
-    return hmac.digest(secret, material, "sha256").hex()
+    return account_security.session_proof(
+        "private", credential.id, credential.password_hash, credential.session_version,
+    )
 
 
 def _clear_private_session() -> None:
@@ -827,6 +829,8 @@ def _company_session_identity() -> tuple[int, str] | None:
 
 app.extensions["private_session_identity"] = _private_session_identity
 app.extensions["company_session_identity"] = _company_session_identity
+app.extensions["clear_private_session"] = _clear_private_session
+app.extensions["clear_company_session"] = _clear_supervisor_session
 
 
 @app.context_processor
@@ -1087,6 +1091,7 @@ def supervisor_login():
                 csrf_token=csrf_token,
             )
 
+        account_security.record_login("company", credential.id, credential.password_hash)
         session["supervisor_logged_in"] = True
         session["supervisor_email_hash"] = email_hash
         session["supervisor_orgnr"] = normalized_orgnr
@@ -2084,6 +2089,7 @@ def login():
         logger.debug("Inloggningsförsök för %s", mask_hash(personnummer_hash))
         credential = get_private_session_credential(personnummer_hash)
         if credential and functions.verify_password(credential.password_hash, password):
+            account_security.record_login("private", credential.id, credential.password_hash)
             session["user_logged_in"] = True
             session["personnummer"] = personnummer_hash
             session["personnummer_raw"] = personnummer
@@ -2116,62 +2122,15 @@ def login():
     return render_template("user_login.html", csrf_token=csrf_token)
 
 
-def _company_link_selection_proof(
-    personnummer_hash: str,
-    kind: str,
-    row_id: int,
-    reference: str,
-    created_at: datetime,
-    *,
-    approval_owner: CompanyLinkApprovalIdentity | None = None,
-) -> str:
-    key = current_app.secret_key
-    if not key:
-        raise RuntimeError("Sessionsnyckeln saknas.")
-    secret = key.encode() if isinstance(key, str) else key
-    fields = (
-        "customer-company-link", personnummer_hash, kind, str(row_id),
-        reference, created_at.isoformat(),
-    )
-    if approval_owner is not None:
-        # Den saltade lösenordsversionen byts vid aktivering och lösenordsåterställning.
-        fields += (
-            str(approval_owner.company_id), str(approval_owner.login_id),
-            approval_owner.orgnr, approval_owner.password_version,
-        )
-    return hmac.digest(secret, "\0".join(fields).encode(), "sha256").hex()
-
-
-def _company_link_form_proof(field: str) -> str | None:
-    proof = request.form.get(field, "")
-    return proof if re.fullmatch(r"[a-f0-9]{64}", proof) else None
-
-
-def _company_link_selection_verifier(
-    personnummer_hash: str, kind: str, row_id: int,
-) -> Callable[[str, datetime], bool] | None:
-    proof = _company_link_form_proof(f"{kind}_proof")
-    if proof is None:
-        return None
-
-    def verify(reference: str, created_at: datetime) -> bool:
-        expected = _company_link_selection_proof(
-            personnummer_hash, kind, row_id, reference, created_at,
-        )
-        return secrets.compare_digest(proof, expected)
-
-    return verify
-
-
 def _company_link_approval_verifier(
     personnummer_hash: str, request_id: int,
 ) -> Callable[[str, datetime, CompanyLinkApprovalIdentity], bool] | None:
-    proof = _company_link_form_proof("request_proof")
+    proof = company_link_form_proof("request_proof")
     if proof is None:
         return None
 
     def verify(reference: str, created_at: datetime, owner: CompanyLinkApprovalIdentity) -> bool:
-        expected = _company_link_selection_proof(
+        expected = company_link_selection_proof(
             personnummer_hash, "approval", request_id, reference, created_at,
             approval_owner=owner,
         )
@@ -2238,7 +2197,7 @@ def dashboard():
     def sign_approval(
         request_id: int, reference: str, created_at: datetime, owner: CompanyLinkApprovalIdentity,
     ) -> str:
-        return _company_link_selection_proof(
+        return company_link_selection_proof(
             pnr_hash, "approval", request_id, reference, created_at, approval_owner=owner,
         )
 
@@ -2250,7 +2209,7 @@ def dashboard():
         ("request", pending_link_requests), ("connection", supervisor_connections),
     ):
         for row in rows:
-            row["action_proof"] = _company_link_selection_proof(
+            row["action_proof"] = company_link_selection_proof(
                 pnr_hash, kind, row[f"{kind}_id"],
                 row["supervisor_email"], row["created_at"],
             )
@@ -2456,7 +2415,7 @@ def _handle_user_link_request_action(selection: int | str, *, approve: bool):
             personnummer_hash, selection, verify_approval=verify_approval,
         )
     else:
-        verify = _company_link_selection_verifier(personnummer_hash, "request", selection)
+        verify = company_link_selection_verifier(personnummer_hash, "request", selection)
         success = verify is not None and functions.user_reject_link_request(
             personnummer_hash, selection, verify_selection=verify,
         )
@@ -2496,7 +2455,7 @@ def user_remove_supervisor_connection_by_id_route(connection_id: int):
         flash("Formuläret är inte längre giltigt. Ladda om sidan och försök igen.", "error")
         return redirect("/dashboard")
     personnummer_hash = current[0]
-    verify = _company_link_selection_verifier(personnummer_hash, "connection", connection_id)
+    verify = company_link_selection_verifier(personnummer_hash, "connection", connection_id)
     if verify is not None and functions.user_remove_supervisor_connection_by_id(
         personnummer_hash, connection_id, verify_selection=verify,
     ):

@@ -25,11 +25,14 @@ def log_admin_action(
     object_id: int | None = None,
     result: str = "sparad",
     actor_account_id: int | None = None,
+    by_owner: bool = False,
 ) -> int:
-    # Spara en revisionspost för administratörsåtgärder.
+    # Självservice ska aldrig tillskrivas en eventuell parallell administratörsinloggning.
     actor = g.get("admin_actor") if has_request_context() else None
     admin_name = actor.display_name if actor else admin or "okänd"
     admin_id = actor_account_id if actor_account_id is not None else actor.id if actor else None
+    if by_owner:
+        admin_name, admin_id = "Kontoinnehavaren", None
     if object_type is None:
         # Äldre anrop skickar referenser och kontaktuppgifter i fri text.
         match = re.search(r"\b(application_id|pdf_id)=([0-9]{1,9})\b", details)
@@ -50,5 +53,8 @@ def log_admin_action(
                 created_at=func.now(),
             )
         )
-    logger.info("Administratör %s utförde %s", admin_id, action)
+    if by_owner:
+        logger.info("Kontoinnehavaren utförde %s", action)
+    else:
+        logger.info("Administratör %s utförde %s", admin_id, action)
     return int(entry.inserted_primary_key[0])

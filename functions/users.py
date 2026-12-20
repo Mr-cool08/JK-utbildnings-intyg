@@ -65,6 +65,7 @@ class PrivateSessionCredential(NamedTuple):
     id: int
     name: str
     password_hash: str
+    session_version: int = 0
 
 
 def get_private_session_credential(
@@ -73,12 +74,12 @@ def get_private_session_credential(
     if not _is_valid_hash(personnummer_hash):
         return None
     accounts = users_table.c
-    query = select(accounts.id, accounts.username, accounts.password).where(
-        accounts.personnummer == personnummer_hash,
-    )
+    query = select(
+        accounts.id, accounts.username, accounts.password, accounts.session_version,
+    ).where(accounts.personnummer == personnummer_hash)
     with (get_engine().connect() if conn is None else nullcontext(conn)) as connection:
         row = connection.execute(query).one_or_none()
-    return PrivateSessionCredential(row.id, row.username, row.password) if row else None
+    return PrivateSessionCredential(*row) if row else None
 
 
 def check_personnummer_password(personnummer: str, password: str) -> bool:

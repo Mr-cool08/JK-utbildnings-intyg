@@ -8,6 +8,8 @@ from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email import policy
+from email.errors import HeaderParseError
+from email.headerregistry import Address
 from email.message import EmailMessage
 from email.utils import format_datetime, make_msgid
 from smtplib import (
@@ -118,6 +120,23 @@ def normalize_valid_email(address: str) -> str:
         raise ValueError("Ogiltig e-postadress.")
 
     return normalized
+
+
+def single_mailbox(value: str) -> str:
+    """Accept one plain address without a display name or additional recipients."""
+    address = normalize_valid_email(value)
+    if (
+        len(address) > 254
+        or address.count("@") != 1
+        or any(char.isspace() or not char.isprintable() for char in address)
+    ):
+        raise ValueError("Ogiltig e-postadress.")
+    try:
+        if Address(addr_spec=address).addr_spec != address:
+            raise ValueError("Ogiltig e-postadress.")
+    except (HeaderParseError, IndexError):
+        raise ValueError("Ogiltig e-postadress.") from None
+    return address
 
 
 def _recipient_delivery_error(refused: Mapping[str, tuple[int, bytes]]) -> EmailDeliveryError:
@@ -498,10 +517,12 @@ def send_certificate_expiry_summary_email(
     recipient_name: str,
     expiring_certificates: Sequence[dict[str, str]],
     *,
+    delivery_guard: AbstractContextManager[None],
     months: int = 6,
 ) -> bool:
     """Skicka samlingsmejl om intyg som snart går ut till ett privatkonto."""
-
+    if delivery_guard is None:
+        raise ValueError("En privat sammanfattning kräver behörighetskontroll.")
     title = "Intyg som snart går ut"
     body = render_email(
         "certificate_expiry.html",
@@ -512,7 +533,25 @@ def send_certificate_expiry_summary_email(
         url=build_app_url("/dashboard"),
         label="Öppna dashboard",
     )
-    return send_email(to_email, title, body)
+    return send_email(to_email, title, body, delivery_guard=delivery_guard)
+
+
+_SUPERVISOR_EXPIRY_TITLE = "Påminnelse om att kontrollera intyg"
+
+
+def _supervisor_expiry_body(
+    company: str | None = None, users: Sequence[dict[str, Any]] = (),
+) -> str:
+    return render_email(
+        "supervisor_expiry.html", _SUPERVISOR_EXPIRY_TITLE,
+        url=build_app_url("/foretagskonto"), label="Öppna företagskonto",
+        company=company, users=users,
+    )
+
+
+def send_supervisor_expiry_notice(to_email: str) -> bool:
+    """Skicka enbart portallänken till en äldre, fristående företagsadress."""
+    return send_email(to_email, _SUPERVISOR_EXPIRY_TITLE, _supervisor_expiry_body())
 
 
 def send_supervisor_expiry_summary_email(
@@ -520,20 +559,14 @@ def send_supervisor_expiry_summary_email(
     company_name: str,
     expiring_by_user: Sequence[dict[str, Any]],
     *,
+    delivery_guard: AbstractContextManager[None],
     months: int = 6,
 ) -> bool:
-    """Skicka en neutral påminnelse med länk till företagskontot."""
-
-    # Behåll anropssignaturen men lämna inga kunduppgifter till mejlmallen.
-    del company_name, expiring_by_user, months
-    title = "Påminnelse om att kontrollera intyg"
-    body = render_email(
-        "supervisor_expiry.html",
-        title,
-        url=build_app_url("/foretagskonto"),
-        label="Öppna företagskonto",
-    )
-    return send_email(to_email, title, body)
+    """Skicka intygsuppgifter endast med behörighetskontroll vid överlämningen."""
+    if delivery_guard is None:
+        raise ValueError("En företagssammanfattning kräver behörighetskontroll.")
+    body = _supervisor_expiry_body(company=company_name, users=expiring_by_user)
+    return send_email(to_email, _SUPERVISOR_EXPIRY_TITLE, body, delivery_guard=delivery_guard)
 
 
 def send_pdf_share_email(

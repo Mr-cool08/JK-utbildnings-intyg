@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from calendar import monthrange
 from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 import hmac
@@ -18,13 +20,20 @@ from config_loader import load_environment
 from course_categories import labels_for_slugs
 from functions import company_users_table, companies_table, supervisor_connections_table
 from functions import create_database, get_engine, user_pdfs_table, users_table
+from functions.database import (
+    company_reminder_preferences_table,
+    company_reminder_recipients_table,
+    user_reminder_preferences_table,
+)
 from functions.emails import service as email_service
 from functions.hashing import _is_valid_hash, email_lookup_values, validate_orgnr
 from functions.logging import bootstrap_logging, mask_email, mask_email_reference
+from functions.private_account_lock import lock_private_account_writes
 from functions.reminder_tracking import (
     MAX_DELIVERY_ATTEMPTS,
-    DeliveryState,
+    DeliveryStates,
     claim_deliveries,
+    extra_contact_key,
     finish_deliveries,
     finish_expiry_reminder_run,
     load_delivery_states,
@@ -35,6 +44,7 @@ from functions.supervisors import (
     company_credential_rows,
     company_email_reference_matches,
     get_company_portal_logins,
+    portal_access_references,
     supervisor_link_has_active_person,
     supervisor_people_with_access,
 )
@@ -149,6 +159,8 @@ class CompanyReminderRecipient:
     name: str
     email: str | None
     company_id: int | None
+    enabled: bool
+    months: int | None
 
 
 class SupervisorReminderGroup(TypedDict):
@@ -164,8 +176,14 @@ class ReminderRecipient:
     recipient_name: str
     resolved_email: str | None
     certificates: list[ReminderCertificate]
+    months: int
     company_id: int | None = None
-    portal_bound: bool = False
+    portal_login_id: int | None = None
+    contact_key: str | None = None
+
+    @property
+    def audience(self) -> str:
+        return "private" if self.recipient_type == "private" else "supervisor"
 
     @property
     def delivery_enabled(self) -> bool:
@@ -174,9 +192,7 @@ class ReminderRecipient:
             and email_service.email_delivery_mode(self.resolved_email) != "disabled"
         )
 
-    def ready_certificates(
-        self, states: dict[tuple[str, str, int], DeliveryState],
-    ) -> list[ReminderCertificate]:
+    def ready_certificates(self, states: DeliveryStates) -> list[ReminderCertificate]:
         if self.recipient_id is None or self.resolved_email is None:
             return []
         return [
@@ -184,10 +200,11 @@ class ReminderRecipient:
             if self.state(certificate.key, states) == "ready"
         ]
 
-    def state(self, certificate_key: str, states: dict[tuple[str, str, int], DeliveryState]) -> str:
+    def state(self, certificate_key: str, states: DeliveryStates) -> str:
         if self.resolved_email is None or self.recipient_id is None:
             return "unresolved"
-        entry = states.get((certificate_key, self.recipient_type, self.recipient_id))
+        key = self.contact_key or self.recipient_id
+        entry = states.get((certificate_key, self.recipient_type, key))
         if not entry:
             return "ready"
         if entry.status == "failed":
@@ -196,10 +213,11 @@ class ReminderRecipient:
             return "uncertain"
         return entry.status
 
-    def attempts(self, certificate_key: str, states: dict[tuple[str, str, int], DeliveryState]) -> int:
+    def attempts(self, certificate_key: str, states: DeliveryStates) -> int:
         if self.recipient_id is None:
             return 0
-        entry = states.get((certificate_key, self.recipient_type, self.recipient_id))
+        key = self.contact_key or self.recipient_id
+        entry = states.get((certificate_key, self.recipient_type, key))
         return entry.attempts if entry else 0
 
 
@@ -211,11 +229,10 @@ class ReminderSelection:
     duplicate_guard_minutes: int
     rows_by_owner: dict[str, list]
     recipients: list[ReminderRecipient]
-    states: dict[tuple[str, str, int], DeliveryState]
+    states: DeliveryStates
     skipped_current_month: int
     skipped_duplicate_guard: int
     invalid_email_references: dict[tuple[str, str], InvalidEmailReference]
-    owners_by_supervisor: dict[str, set[str]]
     company_rows_by_reference: dict[str, object]
 
     @property
@@ -267,11 +284,14 @@ def parse_reminder_months(raw_value: str) -> int:
     return months
 
 
-def _get_reminder_months() -> int:
+def get_reminder_months() -> int:
     with get_engine().connect() as conn:
         saved = conn.scalar(select(reminder_settings_table.c.reminder_months))
     value = str(saved) if saved is not None else os.getenv("CERTIFICATE_EXPIRY_REMINDER_MONTHS", "")
     return parse_reminder_months(value.strip() or "6")
+
+
+_get_reminder_months = get_reminder_months
 
 
 def _get_duplicate_guard_minutes() -> int:
@@ -570,7 +590,6 @@ def _build_private_admin_issue(
 def _build_supervisor_admin_issue(
     supervisor_reference: str,
     reason: str,
-    owners_by_supervisor: dict[str, set[str]],
     expiring_rows_by_owner: dict[str, list],
     company_rows_by_reference: dict[str, object],
 ) -> ReminderAdminIssue:
@@ -581,8 +600,7 @@ def _build_supervisor_admin_issue(
         else None
     )
     linked_accounts = []
-    for owner_hash in sorted(owners_by_supervisor.get(supervisor_reference, set())):
-        account_rows = expiring_rows_by_owner.get(owner_hash, [])
+    for owner_hash, account_rows in sorted(expiring_rows_by_owner.items()):
         primary_row = account_rows[0] if account_rows else None
         linked_accounts.append(
             {
@@ -687,7 +705,7 @@ def _send_admin_issue_report(
 _CERTIFICATE_EXCLUSION_REASONS = {
     "missing_date": "Intyget saknar utgångsdatum.",
     "expired": "Intyget har redan gått ut.",
-    "outside_interval": "Intyget går ut på eller efter gränsdatumet.",
+    "outside_interval": "Intyget går ut efter gränsdatumet.",
     "inactive_owner": "Intyget saknar en aktiv ägare.",
     "missing_key": "Intygets utskickshistorik behöver kompletteras.",
     "current_month": "Intyget har redan påmints den här månaden.",
@@ -706,7 +724,7 @@ def _certificate_exclusion(
         return "missing_date"
     if row.expires_on < today:
         return "expired"
-    if row.expires_on >= cutoff_date:
+    if row.expires_on > cutoff_date:
         return "outside_interval"
     if row.user_id is None:
         return "inactive_owner"
@@ -727,10 +745,9 @@ def _fetch_expiring_certificate_rows(
     today: date,
     cutoff_date: date,
     *,
-    now: datetime,
-    duplicate_guard_window: timedelta,
     pdf_ids: tuple[int, ...] | None = None,
-) -> tuple[list, int, int]:
+) -> list[Row]:
+    preferences = user_reminder_preferences_table
     query = (
         select(
             user_pdfs_table.c.id,
@@ -747,18 +764,20 @@ def _fetch_expiring_certificate_rows(
             users_table.c.username,
             users_table.c.email,
             users_table.c.orgnr_normalized,
+            preferences.c.enabled,
+            preferences.c.months,
         )
         .select_from(
             user_pdfs_table.join(
                 users_table,
                 user_pdfs_table.c.personnummer == users_table.c.personnummer,
-            )
+            ).outerjoin(preferences, preferences.c.user_id == users_table.c.id)
         )
         .where(
             user_pdfs_table.c.reminder_key.is_not(None),
             user_pdfs_table.c.expires_on.is_not(None),
             user_pdfs_table.c.expires_on >= today,
-            user_pdfs_table.c.expires_on < cutoff_date,
+            user_pdfs_table.c.expires_on <= cutoff_date,
         )
         .order_by(
             user_pdfs_table.c.expires_on.asc(),
@@ -769,20 +788,7 @@ def _fetch_expiring_certificate_rows(
     if pdf_ids is not None:
         query = query.where(user_pdfs_table.c.id.in_(pdf_ids))
     with get_engine().connect() as conn:
-        rows = conn.execute(query).fetchall()
-
-    eligible_rows = []
-    skipped_current_month = 0
-    skipped_duplicate_guard = 0
-    for row in rows:
-        reason = _certificate_exclusion(row, today, cutoff_date, now, duplicate_guard_window)
-        if reason == "current_month":
-            skipped_current_month += 1
-        elif reason == "duplicate_guard":
-            skipped_duplicate_guard += 1
-        elif reason is None:
-            eligible_rows.append(row)
-    return eligible_rows, skipped_current_month, skipped_duplicate_guard
+        return list(conn.execute(query))
 
 
 def _fetch_connection_rows(personnummer_hashes: set[str]) -> list:
@@ -832,6 +838,7 @@ def _fetch_company_rows(
     if not supervisor_references:
         return []
 
+    preferences = company_reminder_preferences_table
     query = (
         select(
             company_users_table.c.id.label("company_user_id"),
@@ -849,17 +856,19 @@ def _fetch_company_rows(
             companies_table.c.invoice_reference,
             companies_table.c.created_at.label("company_created_at"),
             companies_table.c.updated_at.label("company_updated_at"),
+            preferences.c.enabled,
+            preferences.c.months,
         )
         .select_from(
             company_users_table.outerjoin(
                 companies_table,
                 company_users_table.c.company_id == companies_table.c.id,
-            )
+            ).outerjoin(preferences, preferences.c.company_id == companies_table.c.id)
         )
         .where(company_users_table.c.role == "foretagskonto")
     )
     with get_engine().connect() as conn:
-        if recheck is None:
+        if recheck is None or recheck.recipient_type == "extra":
             references = _company_lookup_references(conn, supervisor_references)
         else:
             # Läs om den ursprungliga inloggningen och alla möjliga ägare
@@ -868,7 +877,7 @@ def _fetch_company_rows(
         matches = company_email_reference_matches(
             conn, company_users_table.c.email, tuple(references), include_legacy_spellings=True,
         )
-        if recheck is not None:
+        if recheck is not None and recheck.recipient_type == "supervisor":
             matches = or_(company_users_table.c.id == recheck.recipient_id, matches)
 
         # Både en klartextadress och dess hash har hashen som sista nyckel.
@@ -889,6 +898,8 @@ def _index_company_rows(company_rows: list) -> dict[str, CompanyReminderRecipien
             name=(row.company_name or row.name or "Företagskonto").strip() or "Företagskonto",
             email=_normalize_delivery_email(row.email),
             company_id=row.company_id,
+            enabled=row.enabled is not False,
+            months=row.months,
         )
         for reference in _iter_email_reference_values(row.email):
             indexed[reference] = base_record
@@ -1068,6 +1079,69 @@ def _update_last_reminder_month(
     return updated_count
 
 
+def _extra_recipients(company_ids: set[int]) -> dict[int, list[tuple[int, str]]]:
+    if not company_ids:
+        return {}
+    extra = company_reminder_recipients_table.c
+    query = select(extra.company_id, extra.id, extra.email).where(
+        extra.company_id.in_(company_ids), extra.status == "active",
+    ).order_by(extra.id)
+    addresses: dict[int, list[tuple[int, str]]] = defaultdict(list)
+    with get_engine().connect() as conn:
+        for row in conn.execute(query):
+            email = _normalize_delivery_email(row.email)
+            if email:
+                addresses[row.company_id].append((row.id, email))
+    return addresses
+
+
+def _owner_recipients(
+    owner: Row,
+    references: set[str],
+    companies: dict[str, CompanyReminderRecipient | None],
+    portal_owners: dict[int, set[str]],
+    extras: dict[int, list[tuple[int, str]]],
+    default_months: int,
+) -> list[ReminderRecipient]:
+    recipients = []
+    if owner.enabled is not False:
+        recipients.append(ReminderRecipient(
+            "private", owner.user_id, owner.personnummer, owner.username,
+            _normalize_delivery_email(owner.email), [], owner.months or default_months,
+        ))
+
+    for reference in _owner_company_references(references, companies):
+        company = companies[reference]
+        if company is None:
+            recipients.append(ReminderRecipient(
+                "supervisor", None, reference, "Företagskonto", None, [], default_months,
+            ))
+            continue
+        allowed = portal_owners.get(company.id)
+        if allowed is not None and owner.personnummer not in allowed:
+            continue
+        months = company.months or default_months
+        if company.enabled:
+            recipients.append(ReminderRecipient(
+                "supervisor", company.id, reference, company.name, company.email, [], months,
+                company.company_id, company.id if allowed is not None else None,
+            ))
+        # Extra mottagare kräver en aktiv portal med åtkomst till just den här personen.
+        if allowed is None or company.company_id is None:
+            continue
+        seen = set(_iter_email_reference_values(company.email or reference))
+        for extra_id, email in extras.get(company.company_id, ()):
+            aliases = email_lookup_values(email)
+            if not seen.isdisjoint(aliases):
+                continue
+            seen.update(aliases)
+            recipients.append(ReminderRecipient(
+                "extra", extra_id, reference, company.name, email, [], months,
+                company.company_id, company.id, extra_contact_key(company.company_id, email),
+            ))
+    return recipients
+
+
 def _build_reminder_selection(
     *,
     today: date,
@@ -1079,22 +1153,16 @@ def _build_reminder_selection(
 ) -> ReminderSelection:
     duplicate_guard_window = timedelta(minutes=duplicate_guard_minutes)
     cutoff_date = _add_months_to_date(today, reminder_months)
-    expiring_rows, skipped_month, skipped_duplicate = _fetch_expiring_certificate_rows(
-        today,
-        cutoff_date,
-        now=now,
-        duplicate_guard_window=duplicate_guard_window,
-        pdf_ids=pdf_ids,
+    # Kontots egen framförhållning kan vara längre än administratörens standard.
+    search_cutoff = max(cutoff_date, _add_months_to_date(today, 24))
+    expiring_rows = _fetch_expiring_certificate_rows(
+        today, search_cutoff, pdf_ids=pdf_ids,
     )
-    expiring_rows_by_owner: dict[str, list] = defaultdict(list)
-    for row in expiring_rows:
-        expiring_rows_by_owner[row.personnummer].append(row)
-
     connections_by_owner: dict[str, set[str]] = defaultdict(set)
     owners_by_supervisor: dict[str, set[str]] = defaultdict(set)
     direct_owners: dict[str, set[str]] = defaultdict(set)
-    if recheck is None or recheck.recipient_type == "supervisor":
-        for row in _fetch_connection_rows(set(expiring_rows_by_owner)):
+    if recheck is None or recheck.audience == "supervisor":
+        for row in _fetch_connection_rows({row.personnummer for row in expiring_rows}):
             connections_by_owner[row.user_personnummer].add(row.supervisor_email)
             owners_by_supervisor[row.supervisor_email].add(row.user_personnummer)
             if recheck is None and row.active_person and _is_valid_hash(row.user_personnummer):
@@ -1115,14 +1183,35 @@ def _build_reminder_selection(
         company_rows, company_recipients, owners_by_supervisor,
         direct_owners if recheck is None else None,
     )
-    references_by_owner = {
-        owner: _owner_company_references(references, company_recipients)
-        for owner, references in connections_by_owner.items()
-    }
+    extras = _extra_recipients({
+        row.company_id for row in company_rows if portal_owners.get(row.company_user_id)
+    })
     invalid_references: dict[tuple[str, str], InvalidEmailReference] = {}
     recipients: dict[tuple[str, int | str], ReminderRecipient] = {}
+    expiring_rows_by_owner: dict[str, list] = defaultdict(list)
+    by_owner: dict[str, list[ReminderRecipient]] = {}
+    skipped_month = skipped_duplicate = 0
 
     for row in expiring_rows:
+        if row.personnummer not in by_owner:
+            by_owner[row.personnummer] = _owner_recipients(
+                row, connections_by_owner[row.personnummer], company_recipients,
+                portal_owners, extras, reminder_months,
+            )
+        targets = [
+            target for target in by_owner[row.personnummer]
+            if row.expires_on <= _add_months_to_date(today, target.months)
+        ]
+        if not targets:
+            continue
+        reason = _certificate_exclusion(row, today, search_cutoff, now, duplicate_guard_window)
+        if reason == "current_month":
+            skipped_month += 1
+        elif reason == "duplicate_guard":
+            skipped_duplicate += 1
+        if reason:
+            continue
+        expiring_rows_by_owner[row.personnummer].append(row)
         certificate = ReminderCertificate(
             key=row.reminder_key,
             owner_hash=row.personnummer,
@@ -1133,53 +1222,28 @@ def _build_reminder_selection(
                 expires_on=row.expires_on.isoformat(),
             ),
         )
-        private_key = ("private", row.user_id)
-        private = recipients.get(private_key)
-        if private is None:
-            private = ReminderRecipient(
-                "private", row.user_id, row.personnummer, row.username,
-                _normalize_delivery_email(row.email), [],
-            )
-            recipients[private_key] = private
-            if private.resolved_email is None:
-                _record_invalid_email_reference(invalid_references, "private", row.email)
-        private.certificates.append(certificate)
-
-        for reference in references_by_owner.get(row.personnummer, ()):
-            company = company_recipients[reference]
-            login_id = company.id if company else None
-            allowed = portal_owners.get(login_id) if login_id is not None else None
-            if allowed is not None and row.personnummer not in allowed:
-                continue
-            email = company.email if company else None
-            # En olöst koppling ska hållas skild från andra personers utskick.
-            supervisor_key = login_id if email and login_id is not None else reference
-            key = ("supervisor", supervisor_key)
-            recipient = recipients.get(key)
-            if recipient is None:
-                recipient = ReminderRecipient(
-                    "supervisor", login_id, reference,
-                    company.name if company else "Företagskonto", email, [],
-                    company_id=company.company_id if company else None,
-                    portal_bound=allowed is not None,
+        for target in targets:
+            key: int | str = target.recipient_reference
+            if target.resolved_email is None:
+                _record_invalid_email_reference(
+                    invalid_references, target.audience,
+                    row.email if target.audience == "private" else target.recipient_reference,
                 )
-                recipients[key] = recipient
-                if email is None:
-                    _record_invalid_email_reference(
-                        invalid_references, "supervisor", reference,
-                    )
+            elif target.recipient_id is not None:
+                key = target.recipient_id
+            recipient = recipients.setdefault((target.recipient_type, key), target)
             recipient.certificates.append(certificate)
 
     states = load_delivery_states(
         _current_reminder_month(today),
-        [row.reminder_key for row in expiring_rows],
+        [row.reminder_key for rows in expiring_rows_by_owner.values() for row in rows],
         earliest_recent=now - duplicate_guard_window,
     )
     return ReminderSelection(
         today, cutoff_date, reminder_months, duplicate_guard_minutes,
         expiring_rows_by_owner, list(recipients.values()), states,
         skipped_month, skipped_duplicate, invalid_references,
-        owners_by_supervisor, company_rows_by_reference,
+        company_rows_by_reference,
     )
 
 
@@ -1214,7 +1278,8 @@ def _manual_confirmation(
                 recipient.recipient_type,
                 recipient.recipient_id,
                 recipient.company_id,
-                recipient.portal_bound,
+                recipient.portal_login_id,
+                recipient.months,
                 recipient.resolved_email,
                 recipient.recipient_name,
                 tuple(sorted(
@@ -1248,7 +1313,7 @@ def _manual_confirmation(
 
 
 def _preview_recipient(
-    recipient: ReminderRecipient, states: dict[tuple[str, str, int], DeliveryState],
+    recipient: ReminderRecipient, states: DeliveryStates,
 ) -> ReminderPreviewRecipient:
     certificates = tuple(
         replace(item.preview, status=recipient.state(item.key, states))
@@ -1280,7 +1345,7 @@ def preview_expiry_reminder_job(
     page = max(1, page)
     page_size = min(50, max(1, page_size))
     sending_enabled = not email_service.should_disable_email_sending()
-    reminder_months = _get_reminder_months()
+    reminder_months = get_reminder_months()
     if not _reminders_enabled():
         return ReminderPreview(
             False, sending_enabled, reminder_months, None, 0, 0, 0, 0, (), None, page, page_size,
@@ -1340,10 +1405,11 @@ def diagnose_expiry_reminder_certificate(
 
     today = today or date.today()
     now = now or datetime.now(timezone.utc)
-    months = _get_reminder_months()
+    months = get_reminder_months()
     guard_minutes = _get_duplicate_guard_minutes()
     exclusion = _certificate_exclusion(
-        row, today, _add_months_to_date(today, months), now, timedelta(minutes=guard_minutes),
+        row, today, _add_months_to_date(today, max(months, 24)), now,
+        timedelta(minutes=guard_minutes),
     )
     if exclusion is not None:
         return ReminderCertificateDiagnostic(
@@ -1359,7 +1425,7 @@ def diagnose_expiry_reminder_certificate(
         if any(certificate.key == row.reminder_key for certificate in recipient.certificates)
     ]
     if not recipients:
-        reason = "Intygets urval har ändrats. Läs in sidan och kontrollera igen."
+        reason = "Ingen aktiv mottagare har valt en påminnelse för det här datumet."
     elif email_service.should_disable_email_sending():
         reason = "Intyget ingår i urvalet. E-postutskick är avstängda i driftmiljön."
     elif any(
@@ -1382,26 +1448,94 @@ def _recipient_issue(
     reason: str | None = None,
 ) -> ReminderAdminIssue:
     reference = recipient.recipient_reference
+    keys = {item.key for item in recipient.certificates}
+    rows = {
+        owner: [row for row in selection.rows_by_owner[owner] if row.reminder_key in keys]
+        for owner in {item.owner_hash for item in recipient.certificates}
+    }
     if recipient.recipient_type == "private":
         if reason is None:
-            reason = _build_private_issue_reason(selection.rows_by_owner[reference][0].email)
-        return _build_private_admin_issue(reference, reason, selection.rows_by_owner)
+            reason = _build_private_issue_reason(rows[reference][0].email)
+        return _build_private_admin_issue(reference, reason, rows)
 
     if reason is None:
         reason = _build_supervisor_issue_reason(
             reference,
             selection.company_rows_by_reference.get(_normalize_reference_key(reference)),
         )
+    if recipient.recipient_type == "extra":
+        reason = f"Extra mottagare {recipient.recipient_id}. {reason}"
     return _build_supervisor_admin_issue(
-        reference, reason, selection.owners_by_supervisor, selection.rows_by_owner,
-        selection.company_rows_by_reference,
+        reference, reason, rows, selection.company_rows_by_reference,
     )
+
+
+def _lock_company_links(
+    conn: Connection, company_id: int, portal_login_id: int | None, people: set[str],
+) -> None:
+    member = company_users_table.c
+    link = supervisor_connections_table.c
+    conn.execute(
+        select(member.id).where(member.company_id == company_id)
+        .order_by(member.id).with_for_update(read=True)
+    ).all()
+    portal = get_company_portal_logins(conn, (company_id,)).get(company_id)
+    if not portal or portal.login_id != portal_login_id:
+        raise ReminderSelectionChanged
+    aliases = portal_access_references(
+        conn, portal.email_reference, company_id=company_id, lock=True,
+    )
+    conn.execute(
+        select(link.id).where(
+            link.supervisor_email.in_(aliases), link.user_personnummer.in_(people),
+        ).order_by(link.id).with_for_update(read=True)
+    ).all()
+
+
+@contextmanager
+def _delivery_guard(
+    recipient: ReminderRecipient, certificates: list[ReminderCertificate],
+    selection: ReminderSelection, now: datetime,
+) -> Iterator[None]:
+    """Håll kopplingar, mottagare och intyg stabila under själva mejlöverlämningen."""
+    company_id = recipient.company_id
+    if recipient.recipient_type != "private" and (
+        company_id is None or recipient.portal_login_id is None
+    ):
+        raise ReminderSelectionChanged
+    with get_engine().connect() as conn:
+        if conn.dialect.name == "sqlite":
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+        else:
+            # Samma låsordning som vid delning av intyg från företagsportalen.
+            people = {item.owner_hash for item in certificates}
+            user = users_table.c
+            pdf = user_pdfs_table.c
+            if company_id is not None:
+                company = companies_table.c
+                conn.execute(select(company.id).where(company.id == company_id).with_for_update())
+            lock_private_account_writes(conn, *people)
+            # Även den första ändringen av påminnelseval låser användarraden.
+            conn.execute(
+                select(user.id).where(user.personnummer.in_(people))
+                .order_by(user.id).with_for_update(read=True)
+            ).all()
+            if company_id is not None:
+                _lock_company_links(conn, company_id, recipient.portal_login_id, people)
+            conn.execute(
+                select(pdf.id).where(pdf.id.in_([item.preview.id for item in certificates]))
+                .order_by(pdf.id).with_for_update(read=True)
+            ).all()
+        if not _recipient_is_current(recipient, certificates, selection, now=now):
+            raise ReminderSelectionChanged
+        yield
 
 
 def _send_reminder_recipient(
     recipient: ReminderRecipient,
     certificates: list[ReminderCertificate],
-    reminder_months: int,
+    selection: ReminderSelection,
+    now: datetime,
 ) -> bool:
     if recipient.resolved_email is None:
         raise ValueError("Mottagaren saknar en giltig e-postadress.")
@@ -1410,8 +1544,14 @@ def _send_reminder_recipient(
             recipient.resolved_email,
             recipient.recipient_name,
             _sort_certificates([item.preview.summary() for item in certificates]),
-            months=reminder_months,
+            months=recipient.months,
+            delivery_guard=_delivery_guard(recipient, certificates, selection, now),
         )
+    elif recipient.portal_login_id is None:
+        # Bara fristående äldre medlemsrader får en neutral påminnelse.
+        if recipient.recipient_type != "supervisor":
+            raise ReminderSelectionChanged
+        sent = email_service.send_supervisor_expiry_notice(recipient.resolved_email)
     else:
         users: dict[str, SupervisorReminderGroup] = {}
         for item in certificates:
@@ -1419,11 +1559,10 @@ def _send_reminder_recipient(
                 item.owner_hash, {"user_name": item.owner_name, "certificates": []},
             )
             entry["certificates"].append(item.preview.summary())
-        # Behörigheten kan dras in efter omkontrollen, även under SMTP-leveransen.
-        # Visa därför intygsdetaljerna först efter inloggning i företagsportalen.
         sent = email_service.send_supervisor_expiry_summary_email(
             recipient.resolved_email, recipient.recipient_name,
-            _sort_supervisor_user_groups(users), months=reminder_months,
+            _sort_supervisor_user_groups(users), months=recipient.months,
+            delivery_guard=_delivery_guard(recipient, certificates, selection, now),
         )
     # Existing callers and test doubles can return None on a successful send.
     return sent is not False
@@ -1452,7 +1591,8 @@ def _recipient_is_current(
             current_recipient.recipient_type == recipient.recipient_type
             and current_recipient.recipient_id == recipient.recipient_id
             and current_recipient.company_id == recipient.company_id
-            and current_recipient.portal_bound == recipient.portal_bound
+            and current_recipient.portal_login_id == recipient.portal_login_id
+            and current_recipient.months == recipient.months
             and current_recipient.resolved_email == recipient.resolved_email
             and current_recipient.recipient_name == recipient.recipient_name
             and {item.preview.id: item for item in current_recipient.certificates}
@@ -1496,7 +1636,7 @@ def _execute_reminder_selection(
     _log_invalid_email_references(selection.invalid_email_references)
     for recipient in selection.recipients:
         if recipient.resolved_email is None or recipient.recipient_id is None:
-            unresolved[recipient.recipient_type] += 1
+            unresolved[recipient.audience] += 1
             if not manual:
                 admin_issues.append(_recipient_issue(selection, recipient))
             continue
@@ -1520,18 +1660,19 @@ def _execute_reminder_selection(
         }
         if not claim_deliveries(
             period, expected_certificates, recipient.recipient_type, recipient.recipient_id,
-            run_id, delivery_time(), guard_since=guard_since,
+            run_id, delivery_time(), guard_since=guard_since, contact_key=recipient.contact_key,
         ):
             skipped_concurrent += 1
             continue
-        if not _recipient_is_current(recipient, certificates, selection, now=now):
+        try:
+            if not _recipient_is_current(recipient, certificates, selection, now=now):
+                raise ReminderSelectionChanged
+            sent = _send_reminder_recipient(recipient, certificates, selection, now)
+        except ReminderSelectionChanged:
             skipped_changed += 1
             error_codes.add("urval_andrat")
             finish_deliveries(run_id, status="released", now=delivery_time())
             continue
-
-        try:
-            sent = _send_reminder_recipient(recipient, certificates, selection.reminder_months)
         except Exception as exc:
             code = exc.code if isinstance(exc, email_service.EmailDeliveryError) else None
             status = "failed" if code in _RETRYABLE_DELIVERY_CODES else "uncertain"
@@ -1553,7 +1694,7 @@ def _execute_reminder_selection(
         else:
             status = "accepted" if sent else "suppressed"
             if sent:
-                sent_emails[recipient.recipient_type] += 1
+                sent_emails[recipient.audience] += 1
             else:
                 suppressed += 1
                 error_codes.add("utskick_avstangda")
@@ -1613,7 +1754,7 @@ def run_expiry_reminder_job(
     run_id = None if manual else start_expiry_reminder_run(now, manual=False, actor_id=None)
     error_code = "ogiltig_konfiguration"
     try:
-        reminder_months = _get_reminder_months() if reminder_months is None else reminder_months
+        reminder_months = get_reminder_months() if reminder_months is None else reminder_months
         duplicate_guard_minutes = (
             _get_duplicate_guard_minutes()
             if duplicate_guard_minutes is None else duplicate_guard_minutes

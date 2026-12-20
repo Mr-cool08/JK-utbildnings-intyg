@@ -1,7 +1,20 @@
 {% extends "layout.html" %}
 {% block content %}
 <p>Hej,</p>
+{% if users %}
+<p>Följande intyg för {{ company }} går snart ut.</p>
+{% for user in users %}
+<p><strong>{{ user.user_name }}</strong></p>
+<ul>
+    {% for certificate in user.certificates %}
+    <li>{{ certificate.display_name }} går ut {{ certificate.expires_on }}.</li>
+    {% endfor %}
+</ul>
+{% endfor %}
+<p>Du får det här mejlet som påminnelsemottagare. Bara den som har en inloggning kan öppna företagskontot.</p>
+{% else %}
 <p>Logga in på företagskontot för att kontrollera intygens giltighetstider.</p>
+{% endif %}
 {% include "action_button.html" %}
 {% endblock %}
 {# Copyright (c) Liam Suorsa and Mika Suorsa #}
